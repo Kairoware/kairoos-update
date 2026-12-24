@@ -1,0 +1,10 @@
+#!/bin/sh
+# Kairo Internet: o navegador do sistema, feito sobre o Chromium. Também move os apps da web (kairo-web)
+if ! command -v chrome >/dev/null; then		# Kairo antigo que ainda não o baixou
+	# Às vezes o servidor passa uns dias sem ele: aí o Firefox atende
+	if command -v firefox >/dev/null; then [ $# -eq 0 ] && [ -n "$(pkg rquery -U %n chromium 2>/dev/null)" ] || exec firefox "$@"; fi
+	exec kairo-loja chromium
+fi
+# Sem chaves do Google, ele mostraria um aviso em toda janela
+export GOOGLE_API_KEY=no GOOGLE_DEFAULT_CLIENT_ID=no GOOGLE_DEFAULT_CLIENT_SECRET=no
+exec chrome --class=kairo-internet --no-first-run --no-default-browser-check --password-store=basic "$@"

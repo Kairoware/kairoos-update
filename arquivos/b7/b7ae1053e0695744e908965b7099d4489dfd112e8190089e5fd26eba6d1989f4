@@ -1,0 +1,31 @@
+"""Dá ao Chromium do sistema o nome Kairo Internet: textos do navegador e entrada no menu (kairo-internet.desktop). Roda como administrador depois que o pacote é instalado ou atualizado.
+Uso: kairo_marca_internet.py [pasta do sistema]. Pode repetir à vontade. Se algo não bater, deixa o arquivo como está: o navegador continua funcionando."""
+import glob, os, re, struct, sys
+NOME = "Kairo Internet"
+# Créditos e avisos legais continuam citando o projeto Chromium
+FICA = re.compile(rb"Chromium ?OS|Chromium Authors|chromium\.org|open[- ]source|c\xc3\xb3digo (aberto|abierto)|Copyright", re.I)
+def textos(b):
+    """Troca o nome num arquivo .pak versão 5: cabeçalho, índice (número, posição), apelidos e os textos em sequência."""
+    ver, cod, n, ap = struct.unpack("<IBxxxHH", b[:12])
+    if ver != 5 or cod != 1: raise ValueError("formato desconhecido")
+    ind = [struct.unpack_from("<HI", b, 12 + 6*i) for i in range(n + 1)]; ini = 12 + 6*(n + 1) + 4*ap
+    if ind[0][1] != ini or ind[-1][1] != len(b) or any(x[1] > y[1] for x, y in zip(ind, ind[1:])): raise ValueError("índice inesperado")
+    dados = [b[ind[i][1]:ind[i + 1][1]] for i in range(n)]; novos = [d if FICA.search(d) else d.replace(b"Chromium", NOME.encode()) for d in dados]
+    if novos == dados: return b
+    pos, idx = ini, b""
+    for (num, _), d in zip(ind, novos + [b""]): idx += struct.pack("<HI", num, pos); pos += len(d)
+    return b[:12] + idx + b[12 + 6*(n + 1):ini] + b"".join(novos)
+def menu(b):
+    """O pacote traz a própria entrada no menu; ela dá lugar a kairo-internet.desktop."""
+    return b if b"\nNoDisplay=true" in b else b.replace(b"[Desktop Entry]\n", b"[Desktop Entry]\nNoDisplay=true\n", 1)
+def trocar(f, conta):
+    try:
+        b = open(f, "rb").read(); n = conta(b)
+        if n == b: return
+        with open(f + ".kairo", "wb") as g: g.write(n); g.flush(); os.fsync(g.fileno())
+        os.chmod(f + ".kairo", 0o644); os.replace(f + ".kairo", f)
+    except (OSError, ValueError, struct.error) as e: print(f"aviso: {f}: {e}")
+def main(raiz=""):
+    for f in glob.glob(raiz + "/usr/local/share/chromium/locales/*.pak"): trocar(f, textos)
+    for f in glob.glob(raiz + "/usr/local/share/applications/chromium*.desktop"): trocar(f, menu)
+if __name__ == "__main__": main(*sys.argv[1:2])

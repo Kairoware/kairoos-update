@@ -1,0 +1,4 @@
+# Mantém em dia os programas da App Store, o Discord, o Flatpak e o Snap. Desliga em App Store, Atualizações
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+23	*/3	*	*	*	root	kairo-python /usr/local/share/kairo/kairo_programas.py >/dev/null 2>&1
+@reboot	root	sleep 240; kairo-python /usr/local/share/kairo/kairo_programas.py >/dev/null 2>&1

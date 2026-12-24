@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Mantém o Discord na última versão. A do pacote linux-discord fica meses atrasada; ele continua instalado porque traz o ícone, o iniciador e as
+bibliotecas, mas o programa em si vem do servidor do Discord, conferido pelo SHA-256 que ele publica. Roda como administrador.
+Uso: kairo_discord.py [--quieto]"""
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+LISTA = os.environ.get("KAIRO_DISCORD_LISTA", "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=linux&arch=x64")
+BASE = os.environ.get("KAIRO_DISCORD_BASE", "/usr/local/kairo-discord"); PACOTE = os.environ.get("KAIRO_DISCORD_PACOTE", "/usr/local/bin/linux-discord")
+# as partes que o Discord carrega ao abrir; as obrigatórias da lista entram também
+PARTES = {"discord_desktop_core", "discord_erlpack", "discord_game_utils", "discord_krisp", "discord_rpc", "discord_spellcheck", "discord_utils", "discord_voice", "discord_zstd"}
+SERVIDOR = re.compile(os.environ.get("KAIRO_DISCORD_SERVIDOR", r"https://([a-z0-9-]+\.)*(discordapp\.net|discord\.com|discordapp\.com)/"))
+class Falha(Exception): pass
+def pedir(u):
+    if not SERVIDOR.match(u): raise Falha("endereço recusado.")
+    return urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "KairoOS"}), timeout=40)
+dito = [None]
+def andar(p, t):
+    if not quieto and dito[0] != (p, t): dito[0] = p, t; print(f"@{p} {t}", flush=True)
+def abrir(arq, destino):
+    """O formato .distro é um tar comprimido com brotli, com tudo dentro de uma pasta."""
+    os.makedirs(destino, exist_ok=True); b = subprocess.Popen(["brotli", "-dc", arq], stdout=subprocess.PIPE); t = subprocess.run(["tar", "-xf", "-", "--strip-components", "1", "-C", destino], stdin=b.stdout, capture_output=True); b.stdout.close()
+    if b.wait() or t.returncode: raise Falha("o pacote do Discord veio num formato desconhecido.")
+def atualizar():
+    try: d = json.loads(pedir(LISTA).read(4 << 20)); h = d["full"]; v = ".".join(str(int(x)) for x in h["host_version"]); quer = PARTES | set(d.get("required_modules") or []); ms = {n: m["full"] for n, m in d["modules"].items() if n in quer and re.fullmatch(r"[a-z0-9_]+", n)}
+    except (KeyError, TypeError, ValueError, AttributeError): raise Falha("a lista de versões do Discord mudou de formato.")
+    casa = os.path.join(BASE, v)
+    if os.path.exists(os.path.join(casa, ".completo")) and os.path.realpath(os.path.join(BASE, "atual")) == os.path.realpath(casa): return v, False
+    os.makedirs(BASE, exist_ok=True); total = sum(int(x.get("package_size") or 0) for x in (h, *ms.values())) or 1; s = os.statvfs(BASE)
+    if s.f_bavail*s.f_frsize < total*5 + 200e6: raise Falha("falta espaço em disco")
+    if not shutil.which("brotli"): subprocess.run(["pkg", "install", "-y", "brotli"], capture_output=True)
+    if not shutil.which("brotli"): raise Falha("não foi possível baixar um componente. Verifique a internet.")
+    novo = tempfile.mkdtemp(prefix=".novo-", dir=BASE); feito = 0
+    try:
+        os.chmod(novo, 0o755)
+        for n, x in [(None, h), *sorted(ms.items())]:
+            arq = os.path.join(novo, ".baixando"); soma = hashlib.sha256()
+            with pedir(x["url"]) as r, open(arq, "wb") as f:
+                while b := r.read(1 << 18): f.write(b); soma.update(b); feito += len(b); andar(10 + min(80, 80*feito//total), "Baixando o Discord " + v)
+            if soma.hexdigest() != x["package_sha256"]: raise Falha("um arquivo do Discord veio danificado. Tente de novo.")
+            abrir(arq, novo if n is None else os.path.join(novo, "modules", n)); os.unlink(arq)
+        andar(92, "Instalando o Discord " + v); p = os.path.join(novo, "resources", "build_info.json")
+        with open(p, encoding="utf-8") as f: i = json.load(f)
+        i.update(newUpdater=False, localModulesRoot=os.path.join(casa, "modules"))          # quem atualiza é o Kairo; as partes já estão aqui
+        with open(p, "w", encoding="utf-8") as f: json.dump(i, f)
+        if not os.path.isfile(os.path.join(novo, "Discord")): raise Falha("o pacote do Discord veio incompleto.")
+        for r, ds, fs in os.walk(novo):          # qualquer conta lê; ninguém comum muda
+            for n in ds: os.chmod(os.path.join(r, n), 0o755)
+            for n in fs:
+                c = os.path.join(r, n)
+                if not os.path.islink(c): os.chmod(c, 0o755 if n in ("Discord", "chrome_crashpad_handler") or os.stat(c).st_mode & 0o100 else 0o644)
+        os.makedirs(os.path.join(novo, "modules", "discord_krisp", "KMS", "logs"), exist_ok=True); open(os.path.join(novo, ".completo"), "w").close()
+        if os.path.isdir(casa): shutil.rmtree(casa)
+        os.rename(novo, casa)
+    finally: shutil.rmtree(novo, ignore_errors=True)
+    antes = os.path.basename(os.path.realpath(os.path.join(BASE, "atual"))); t = os.path.join(BASE, ".atual"); os.path.lexists(t) and os.unlink(t); os.symlink(v, t); os.replace(t, os.path.join(BASE, "atual"))
+    for n in os.listdir(BASE):          # a anterior fica: o Discord pode estar aberto nela
+        if n not in (v, antes, "atual", ".trava"): shutil.rmtree(os.path.join(BASE, n), ignore_errors=True)
+    return v, True
+if __name__ == "__main__":
+    quieto = "--quieto" in sys.argv
+    if not os.path.exists(PACOTE): sys.exit(0)
+    try:
+        os.makedirs(BASE, exist_ok=True); trava = open(os.path.join(BASE, ".trava"), "w")
+        try: fcntl.flock(trava, fcntl.LOCK_EX | (fcntl.LOCK_NB if quieto else 0))
+        except OSError: sys.exit(0)
+        v, mudou = atualizar(); quieto or print(f"Discord {v}" + (" instalado." if mudou else " já é a versão mais recente."))
+    except (Falha, OSError) as e: quieto or print("AVISO: não foi possível buscar o Discord mais novo. " + (str(e) if isinstance(e, Falha) else "Verifique a internet."))

@@ -1,0 +1,179 @@
+"""Bandeja: os programas que continuam em segundo plano (Discord, Telegram, Steam...). Fica atrás da setinha ao lado do relógio.
+Aceita os dois jeitos de um programa pôr um ícone ali: o atual, pelo D-Bus (StatusNotifierItem, com menu dbusmenu), e o antigo, em que o programa
+entrega uma janelinha dele (XEmbed), ainda usado pela Steam e pelos programas do Windows."""
+import ctypes, ctypes.util
+from kairo_comum import *
+
+VIGIA, ITEM, MENU, PROPS = "org.kde.StatusNotifierWatcher", "org.kde.StatusNotifierItem", "com.canonical.dbusmenu", "org.freedesktop.DBus.Properties"
+XML = f"""<node><interface name="{VIGIA}"><method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method><method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method>
+<property name="RegisteredStatusNotifierItems" type="as" access="read"/><property name="IsStatusNotifierHostRegistered" type="b" access="read"/><property name="ProtocolVersion" type="i" access="read"/>
+<signal name="StatusNotifierItemRegistered"><arg type="s"/></signal><signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal><signal name="StatusNotifierHostRegistered"/></interface></node>"""
+TAM = 22
+def do_pixmap(l):
+    """[(largura, altura, ARGB)] vira imagem. Fica com o menor que ainda seja grande o bastante."""
+    try: l = sorted((x for x in l if 0 < x[0] <= 512 and 0 < x[1] <= 512 and len(x[2]) >= x[0]*x[1]*4), key=lambda x: (x[0] < TAM, x[0]))
+    except (TypeError, IndexError): return None
+    if not l: return None
+    w, h, d = l[0]; d = bytes(d[:w*h*4]); r = bytearray(len(d)); r[0::4], r[1::4], r[2::4], r[3::4] = d[1::4], d[2::4], d[3::4], d[0::4]
+    p = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(bytes(r)), GdkPixbuf.Colorspace.RGB, True, 8, w, h, w*4); return p.scale_simple(TAM, max(1, round(h*TAM/w)), GdkPixbuf.InterpType.BILINEAR)
+def tirar_sublinha(t): return Cru(re.sub(r"_(.)", r"\1", t or ""))
+
+class Icone(Gtk.Button):
+    """Um programa que se registrou pelo D-Bus."""
+    def __init__(self, band, nome, caminho):
+        super().__init__(relief=Gtk.ReliefStyle.NONE); classe(self, "item-bandeja"); self.b, self.nome, self.caminho = band, nome, caminho; self.p = {}; self.img = Gtk.Image(); self.add(self.img); self.lendo = False
+        self.sinal = band.con.signal_subscribe(nome, None, None, caminho, None, 0, lambda *a: a[3] in (ITEM, PROPS) and self.ler()); self.connect("clicked", lambda *_: self.ativar()); self.connect("button-press-event", self.apertou); self.add_events(Gdk.EventMask.SCROLL_MASK); self.connect("scroll-event", self.rolou); self.ler()
+    def chamar(self, metodo, args, pronto=None, iface=ITEM, caminho=None):
+        def fim(c, r):
+            try: v = c.call_finish(r)
+            except GLib.Error: v = None
+            pronto and pronto(v)
+        self.b.con.call(self.nome, caminho or self.caminho, iface, metodo, args, None, Gio.DBusCallFlags.NO_AUTO_START, 5000, None, fim)
+    def ler(self):
+        """Relê o ícone e o nome. Vários avisos seguidos viram uma leitura só."""
+        if self.lendo: return
+        self.lendo = True; GLib.timeout_add(60, lambda: self.chamar("GetAll", GLib.Variant("(s)", (ITEM,)), self.chegou, PROPS) and False)
+    def chegou(self, v):
+        self.lendo = False
+        if not v or self.b.itens.get((self.nome, self.caminho)) is not self: return
+        self.p = p = v.unpack()[0]; at = p.get("Status") == "NeedsAttention"; pix = None
+        for n in (("AttentionIcon",) if at else ()) + ("Icon",):
+            pix = self.do_nome(p.get(n + "Name")) or do_pixmap(p.get(n + "Pixmap") or [])
+            if pix: break
+        if pix: self.img.set_from_pixbuf(pix)
+        else: self.img.set_from_icon_name("application-x-executable", Gtk.IconSize.DND); self.img.set_pixel_size(TAM)
+        t = p.get("ToolTip"); t = t[2] if isinstance(t, tuple) and len(t) > 3 and t[2] else ""; self.set_tooltip_text(Cru(t or p.get("Title") or p.get("Id") or "")); (self.get_style_context().add_class if at else self.get_style_context().remove_class)("atencao")
+        self.ligado = p.get("Status") != "Passive"; self.b.mudou()
+    ligado = True
+    def do_nome(self, n):
+        if not n: return None
+        try:
+            if n.startswith("/"): return GdkPixbuf.Pixbuf.new_from_file_at_size(n, TAM, TAM)
+            tema = Gtk.IconTheme.get_default(); d = self.p.get("IconThemePath")
+            if d and os.path.isdir(d):          # o programa trouxe os próprios ícones
+                for e in (".png", ".svg"):
+                    if os.path.exists(os.path.join(d, n + e)): return GdkPixbuf.Pixbuf.new_from_file_at_size(os.path.join(d, n + e), TAM, TAM)
+                if d not in tema.get_search_path(): tema.append_search_path(d)
+            return tema.load_icon(n, TAM, Gtk.IconLookupFlags.FORCE_SIZE)
+        except GLib.Error: return None
+    def onde(self): _, x, y = self.get_window().get_origin(); a = self.get_allocation(); return x + a.x, y + a.y
+    def ativar(self):
+        if self.p.get("ItemIsMenu"): self.menu(); return
+        self.chamar("Activate", GLib.Variant("(ii)", self.onde()), lambda v: self.b.fechar() if v is not None else self.menu())          # quem não sabe abrir mostra o menu
+    def apertou(self, _, e):
+        if e.type != Gdk.EventType.BUTTON_PRESS or e.button == 1: return False
+        if e.button == 3: self.menu(e.copy())
+        elif e.button == 2: self.chamar("SecondaryActivate", GLib.Variant("(ii)", self.onde()))
+        return True
+    def rolou(self, _, e):
+        d = {Gdk.ScrollDirection.UP: 120, Gdk.ScrollDirection.DOWN: -120}.get(e.direction)
+        if d: self.chamar("Scroll", GLib.Variant("(is)", (d, "vertical")))
+        return True
+    # ---------- menu do programa ----------
+    def menu(self, e=None):
+        c = self.p.get("Menu")
+        if not c or c == "/": self.chamar("ContextMenu", GLib.Variant("(ii)", self.onde())); return
+        def pronto(v):
+            if not v or not self.get_mapped(): return
+            m = classe(Gtk.Menu(), "menu-bandeja"); self.encher(m, v.unpack()[1][2], c)
+            if m.get_children(): m.attach_to_widget(self); self.b.abrir_menu(m, self, e)
+        self.chamar("AboutToShow", GLib.Variant("(i)", (0,)), lambda _: self.chamar("GetLayout", GLib.Variant("(iias)", (0, -1, [])), pronto, MENU, c), MENU, c)
+    def encher(self, m, filhos, c):
+        grupo = None; ant = True
+        for f in filhos[:200]:
+            i, p, sub = f[0], f[1], f[2]
+            if p.get("visible") is False: continue
+            if p.get("type") == "separator":
+                if not ant: m.append(Gtk.SeparatorMenuItem())
+                ant = True; continue
+            ant = False; t = tirar_sublinha(p.get("label")); tg = p.get("toggle-type"); lig = p.get("toggle-state") == 1
+            if tg in ("checkmark", "radio"): w = Gtk.CheckMenuItem(label=t, active=lig, draw_as_radio=tg == "radio")
+            else: w = Gtk.MenuItem(label=t)
+            w.set_sensitive(p.get("enabled") is not False)
+            if sub: s = Gtk.Menu(); w.set_submenu(s); self.encher(s, sub, c)
+            else: w.connect("activate", lambda _, i=i: self.chamar("Event", GLib.Variant("(isvu)", (i, "clicked", GLib.Variant("i", 0), Gtk.get_current_event_time())), None, MENU, c))
+            m.append(w)
+    def sair(self): self.b.con.signal_unsubscribe(self.sinal); self.destroy()
+
+class Antigos:
+    """Os ícones XEmbed. A posse da bandeja fica numa conexão X à parte; as janelinhas entram na tela do Kairo por Gtk.Socket."""
+    class Ev(ctypes.Union): _fields_ = [("tipo", ctypes.c_int), ("p", ctypes.c_long*24)]
+    def __init__(self, chegou):
+        self.chegou = chegou; self.d = None
+        try:
+            x = self.x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6"); V, UL, L, I = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long, ctypes.c_int
+            for n, r, a in (("XOpenDisplay", V, [ctypes.c_char_p]), ("XDefaultRootWindow", UL, [V]), ("XDefaultScreen", I, [V]), ("XInternAtom", UL, [V, ctypes.c_char_p, I]), ("XCreateSimpleWindow", UL, [V, UL, I, I, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, UL, UL]), ("XSetSelectionOwner", I, [V, UL, UL, UL]), ("XGetSelectionOwner", UL, [V, UL]),
+                            ("XChangeProperty", I, [V, UL, UL, UL, I, I, V, I]), ("XSendEvent", I, [V, UL, I, L, V]), ("XPending", I, [V]), ("XNextEvent", I, [V, V]), ("XConnectionNumber", I, [V]), ("XFlush", I, [V]), ("XSelectInput", I, [V, UL, L])): f = getattr(x, n); f.restype, f.argtypes = r, a
+            d = self.d = x.XOpenDisplay(None)
+            if not d: return
+            raiz = x.XDefaultRootWindow(d); at = lambda n: x.XInternAtom(d, n.encode(), 0); self.op = at("_NET_SYSTEM_TRAY_OPCODE"); sel = at(f"_NET_SYSTEM_TRAY_S{x.XDefaultScreen(d)}"); w = self.w = x.XCreateSimpleWindow(d, raiz, -10, -10, 1, 1, 0, 0, 0)
+            if x.XGetSelectionOwner(d, sel): self.d = None; return          # outra bandeja já está aberta
+            def prop(n, tipo, v): b = (UL*1)(v); x.XChangeProperty(d, w, at(n), tipo, 32, 0, b, 1)
+            prop("_NET_SYSTEM_TRAY_ORIENTATION", 6, 0); vis = Gdk.Screen.get_default().get_rgba_visual()
+            if vis:
+                try: gi.require_version("GdkX11", "3.0"); from gi.repository import GdkX11; prop("_NET_SYSTEM_TRAY_VISUAL", 32, GdkX11.X11Visual.get_xvisual(vis).visualid)
+                except (ValueError, ImportError, AttributeError, TypeError): pass
+            x.XSetSelectionOwner(d, sel, w, 0)
+            if x.XGetSelectionOwner(d, sel) != w: self.d = None; return
+            e = self.Ev(); m = e.p; m[0] = 33; m[4] = raiz; m[5] = at("MANAGER"); m[6] = 32; m[7] = 0; m[8] = sel; m[9] = w          # ClientMessage: avisa os programas já abertos
+            x.XSendEvent(d, raiz, 0, 1 << 17, ctypes.byref(e)); x.XFlush(d); GLib.io_add_watch(x.XConnectionNumber(d), GLib.IO_IN, self.ver); GLib.timeout_add(1500, self.ver)
+        except (OSError, AttributeError): self.d = None
+    def ver(self, *_):
+        while self.x.XPending(self.d):
+            e = self.Ev(); self.x.XNextEvent(self.d, ctypes.byref(e))
+            if e.tipo == 33 and e.p[5] == self.op and e.p[8] == 0: self.chegou(e.p[9] & 0xffffffff)          # pedido para entrar na bandeja
+        return True
+
+class Bandeja:
+    """botao: a setinha na barra. fila: onde ficam os ícones quando a pessoa prefere vê-los sempre."""
+    def __init__(self, botao, fila, balao):
+        self.itens, self.velhos, self.botao, self.fila, self.balao = {}, [], botao, fila, balao; self.donos = {}; self.con = None; self.na_barra = ler_config().get("bandeja_na_barra") is True
+        v = Gtk.Box(orientation=1, spacing=10); self.grade = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=5, min_children_per_line=3, homogeneous=True, column_spacing=4, row_spacing=4); v.add(self.grade); self.antigas = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER); v.add(self.antigas)
+        self.k = Gtk.CheckButton(label="Mostrar sempre na barra", active=self.na_barra); self.k.connect("toggled", lambda w: self.mudar(w.get_active())); v.add(self.k); self.k.show(); balao(v); botao.connect("clicked", lambda *_: self.pop.alternar())
+        Gio.bus_own_name(Gio.BusType.SESSION, VIGIA, Gio.BusNameOwnerFlags.NONE, self.ligar, None, None); self.x = Antigos(self.entrou)
+    # ---------- registro pelo D-Bus ----------
+    def ligar(self, con, _):
+        self.con = con; self.id = con.register_object("/StatusNotifierWatcher", Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], self.metodo, self.prop, None); con.emit_signal(None, "/StatusNotifierWatcher", VIGIA, "StatusNotifierHostRegistered", None)
+    def prop(self, _c, _s, _o, _i, n): return {"RegisteredStatusNotifierItems": GLib.Variant("as", [a + b for a, b in self.itens]), "IsStatusNotifierHostRegistered": GLib.Variant("b", True), "ProtocolVersion": GLib.Variant("i", 0)}[n]
+    def metodo(self, con, quem, _o, _i, m, args, inv):
+        if m == "RegisterStatusNotifierItem":
+            s = args.unpack()[0]; nome, caminho = (quem, s) if s.startswith("/") else (s, "/StatusNotifierItem")
+            if (nome, caminho) not in self.itens and len(self.itens) < 60:
+                try: ic = Icone(self, nome, caminho)
+                except (TypeError, GLib.Error): inv.return_value(None); return
+                self.itens[nome, caminho] = ic; self.donos[nome, caminho] = Gio.bus_watch_name_on_connection(con, nome, 0, None, lambda *_: self.saiu((nome, caminho))); self.avisar("StatusNotifierItemRegistered", nome + caminho); self.mudou()
+        inv.return_value(None)
+    def avisar(self, s, v): self.con.emit_signal(None, "/StatusNotifierWatcher", VIGIA, s, GLib.Variant("(s)", (v,)))
+    def saiu(self, k):
+        if k in self.itens: Gio.bus_unwatch_name(self.donos.pop(k)); self.itens.pop(k).sair(); self.avisar("StatusNotifierItemUnregistered", k[0] + k[1]); self.mudou()
+    # ---------- ícones antigos ----------
+    def entrou(self, xid):
+        try: from gi.repository import GdkX11; j = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), xid); vis = j.get_visual() if j else None
+        except (ImportError, TypeError): return
+        if not vis: return          # a janela já sumiu
+        s = Gtk.Socket(); s.set_visual(vis); classe(s, "antigo"); s.set_size_request(24, 24); self.antigas.pack_start(s, False, False, 0); self.pop.realize(); s.realize(); s.add_id(xid); s.show(); self.velhos.append(s)
+        s.connect("plug-removed", lambda s: (self.velhos.remove(s) if s in self.velhos else None, self.mudou()) and False); self.mudou()
+    # ---------- aparência ----------
+    def mudar(self, sim): self.na_barra = sim; gravar_config(bandeja_na_barra=sim); self.mudou(); self.fechar()
+    def fechar(self): self.pop.fechar()
+    def mudou(self):
+        """Distribui os ícones entre a barra e a janelinha. Sem nenhum, a setinha some."""
+        vis = [i for i in self.itens.values() if i.ligado]; casa = self.fila if self.na_barra else self.grade
+        for i in self.itens.values():
+            pai = i.get_parent(); pai_ = pai.get_parent() if isinstance(pai, Gtk.FlowBoxChild) else pai; quer = casa if i in vis else None
+            if pai_ is quer: continue
+            if pai: pai.remove(i)
+            if isinstance(pai, Gtk.FlowBoxChild): pai.destroy()
+            if quer is self.fila: quer.pack_start(i, False, False, 0)
+            elif quer: quer.add(i)
+            i.show_all()
+        for f in self.grade.get_children(): f.set_can_focus(False); f.show()
+        n = len(vis) + len(self.velhos); dentro = len(self.velhos) + (0 if self.na_barra else len(vis)); self.fila.set_visible(self.na_barra and bool(vis)); self.botao.set_visible(bool(n)); self.botao.set_tooltip_text("1 programa em segundo plano" if n == 1 else f"{n} programas em segundo plano")
+        (self.botao.get_style_context().add_class if any("atencao" in i.get_style_context().list_classes() for i in vis) else self.botao.get_style_context().remove_class)("atencao")
+        self.grade.set_visible(not self.na_barra and bool(vis)); self.antigas.set_visible(bool(self.velhos))
+        if not n: self.fechar()
+        elif self.pop.get_visible(): self.pop.resize(1, 1); GLib.idle_add(lambda: self.pop.posicionar(True) and False)
+    def abrir_menu(self, m, w, e):
+        def ver(m): m.popup_at_widget(w, Gdk.Gravity.NORTH, Gdk.Gravity.SOUTH, e)
+        if w.get_toplevel() is self.pop: self.pop.com_menu(m, ver)
+        else: m.show_all(); ver(m)

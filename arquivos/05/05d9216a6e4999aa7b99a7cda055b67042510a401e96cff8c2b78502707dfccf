@@ -1,0 +1,28 @@
+#!/bin/sh
+# Discord: conserta o iniciador do pacote linux-discord e traz a última versão do programa (kairo_discord.py). Roda como administrador.
+# O iniciador original esvazia as preferências na segunda vez que abre, e o Discord trava no aviso "there's a new update!".
+f=${1:-/usr/local/bin/linux-discord}
+[ -f "$f" ] || exit 0
+if ! grep -q 'kairo-discord/atual' "$f"; then
+	t=$(mktemp) || exit 1
+	awk '
+	/^# disable automatic/ {
+		print "# aviso de atualização: consertado pelo Kairo OS"
+		print "mkdir -p \"$(dirname \"$DISCORD_CONF\")\""
+		print "if [ ! -s \"$DISCORD_CONF\" ]; then echo \047{\"SKIP_HOST_UPDATE\": true}\047 > \"$DISCORD_CONF\""
+		print "elif ! grep -q SKIP_HOST_UPDATE \"$DISCORD_CONF\"; then sed \0471s/{/{\"SKIP_HOST_UPDATE\": true,/\047 \"$DISCORD_CONF\" > \"$DISCORD_CONF.novo\" && mv -f \"$DISCORD_CONF.novo\" \"$DISCORD_CONF\""
+		print "fi"
+		pula = 1; next
+	}
+	pula { if ($0 ~ /^fi/) pula = 0; next }
+	/^exec / {
+		print "# a versão mais recente, trazida pelo Kairo OS; sem ela, abre a do pacote"
+		print "K=$(readlink -f /usr/local/kairo-discord/atual 2>/dev/null)"
+		print "[ -n \"$K\" ] && [ -x \"$K/Discord\" ] && exec -a \"$0\" \"$K/Discord\" --no-sandbox --no-zygote --ozone-platform=x11 --browser-subprocess-path=\"$K/Discord\" \"$@\""
+	}
+	{ print }' "$f" > "$t"
+	# Só grava se o resto do iniciador continuou inteiro
+	if grep -q 'kairo-discord/atual' "$t" && [ "$(tail -1 "$f")" = "$(tail -1 "$t")" ]; then cat "$t" > "$f"; fi
+	rm -f "$t"
+fi
+[ -n "$1" ] || exec kairo-python /usr/local/share/kairo/kairo_discord.py

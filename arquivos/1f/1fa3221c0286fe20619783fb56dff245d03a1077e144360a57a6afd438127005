@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Programa Linux
+Name[en]=Linux program
+Name[es]=Programa de Linux
+Exec=kairo-linux %f
+Icon=application-x-executable
+NoDisplay=true
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;application/x-executable;application/x-pie-executable;

@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Gerenciador de Tarefas do Kairo OS: o que está aberto, quanto cada um usa e gráficos do computador. Uso: kairo-tarefas [--desempenho]"""
+import collections, pwd, signal, time, unicodedata
+from kairo_comum import *
+gi.require_version("Wnck", "3.0")
+from gi.repository import Pango, Wnck
+
+N = os.cpu_count() or 1; EU = GLib.get_user_name(); PG = os.sysconf("SC_PAGE_SIZE")
+AMIGAVEL = {"Xorg": "Vídeo (X.Org)", "xfwm4": "Gerenciador de janelas", "xfsettingsd": "Preferências da sessão", "xfconfd": "Preferências da sessão", "dbus-daemon": "Comunicação entre programas", "lightdm": "Tela de entrada", "xfce4-notifyd": "Notificações", "thunar": "Arquivos", "Thunar": "Arquivos", "devd": "Aparelhos conectados", "moused": "Mouse", "ntpd": "Relógio pela internet", "syslogd": "Registro do sistema", "wpa_supplicant": "Wi-Fi", "dhclient": "Rede", "cupsd": "Impressoras", "cron": "Tarefas agendadas", "init": "Início do sistema", "kernel": "Núcleo do sistema", "pagedaemon": "Memória virtual", "chrome": "Kairo Internet"}
+KAIRO = {"kairo_shell": "Área de trabalho", "kairo_abertura": "Animação de entrada", "kairo_tarefas": "Gerenciador de Tarefas", "kairo_painel": "Configurações", "kairo_loja": "Kairo App Store", "kairo_drivers": "Assistente de Drivers", "kairo_licencas": "Licenças", "kairo_busca": "Kairo Search", "kairo_web": "Apps da web", "kairo_login": "Tela de entrada", "kairo_saida": "Tela de saída"}
+SESSAO = {"Xorg", "xfwm4", "dbus-daemon", "dbus-run-session", "lightdm", "kairo_shell"}          # encerrar um destes derruba a sessão
+def medida(b, s=""):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if abs(b) < 1000 or u == "TB": return (f"{b:.0f} {u}" if u in ("B", "KB") or b >= 100 else virgula(f"{b:.1f} {u}")) + s
+        b /= 1000
+def segundos(t):
+    """[dias-][horas:]minutos:segundos.centésimos"""
+    d, _, r = t.rpartition("-"); s = 0
+    for p in r.split(":"): s = s*60 + float(p.replace(",", "."))
+    return s + 86400*int(d or 0)
+Proc = collections.namedtuple("Proc", "pid pai dono mem tempo nome args")
+def processos():
+    r = {}
+    if BSD:
+        arg = dict(l.strip().partition(" ")[::2] for l in saida("ps", "-axww", "-o", "pid=", "-o", "args=", prazo=5).splitlines())
+        for l in saida("ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "rss=", "-o", "time=", "-o", "user=", "-o", "comm=", prazo=5).splitlines():
+            p = l.split(None, 5)
+            try:
+                if len(p) == 6 and p[5] not in ("idle", "ps"): r[int(p[0])] = Proc(int(p[0]), int(p[1]), p[4], int(p[2])*1024, segundos(p[3]), p[5], arg.get(p[0], "").strip())
+            except ValueError: pass
+        return r
+    for d in os.listdir("/proc"):          # só para experimentar fora do Kairo OS
+        if not d.isdigit(): continue
+        try:
+            with open(f"/proc/{d}/stat") as f: s = f.read()
+            a, b = s.index("("), s.rindex(")"); c = s[b + 2:].split(); u = os.stat(f"/proc/{d}").st_uid
+            with open(f"/proc/{d}/cmdline") as f: args = f.read().replace("\0", " ").strip()
+            r[int(d)] = Proc(int(d), int(c[1]), pwd.getpwuid(u).pw_name, int(c[21])*PG, (int(c[11]) + int(c[12]))/100, s[a + 1:b], args)
+        except (OSError, ValueError, KeyError): pass
+    return r
+def maquina():
+    """Contadores desde que o computador ligou: processador (geral e por núcleo), memória, disco e rede."""
+    m = {"nucleos": [], "le": 0, "grava": 0, "recebe": 0, "envia": 0, "troca": (0, 0)}
+    if BSD:
+        v = saida("sysctl", "-n", "kern.cp_time", "kern.cp_times", "hw.physmem", "hw.pagesize", "vm.stats.vm.v_free_count", "vm.stats.vm.v_inactive_count", "vm.stats.vm.v_laundry_count").splitlines(); t = [int(x) for x in v[0].split()]; k = [int(x) for x in v[1].split()]; pg = int(v[3])
+        m["cpu"] = sum(t), t[4]; m["nucleos"] = [(sum(k[i:i + 5]), k[i + 4]) for i in range(0, len(k) - 4, 5)]; m["mem"] = int(v[2]) - pg*sum(int(x) for x in v[4:7]), int(v[2])
+        s = [l.split() for l in saida("swapinfo", "-k").splitlines()[1:]]; s = [x for x in s if x and x[0] != "Total" and len(x) > 2]; m["troca"] = sum(int(x[2]) for x in s)*1024, sum(int(x[1]) for x in s)*1024
+        cab = None
+        for l in saida("iostat", "-I", "-x", "-d").splitlines():
+            c = l.split()
+            if c[:1] == ["device"]: cab = c
+            elif cab and len(c) == len(cab) and not re.match(r"(pass|cd|md|fd)\d", c[0]):
+                x = dict(zip(cab, c)); m["le"] += float(x.get("kr/i", 0))*1024; m["grava"] += float(x.get("kw/i", 0))*1024
+        for l in saida("netstat", "-ibn").splitlines():
+            c = l.split()
+            if len(c) > 9 and c[2].startswith("<Link#") and not c[0].startswith("lo"): m["recebe"] += int(c[-5]); m["envia"] += int(c[-2])
+        return m
+    with open("/proc/stat") as f:
+        for l in f:
+            c = l.split()
+            if c[0].startswith("cpu"): t = [int(x) for x in c[1:9]]; (m.__setitem__("cpu", (sum(t), t[3] + t[4])) if c[0] == "cpu" else m["nucleos"].append((sum(t), t[3] + t[4])))
+    with open("/proc/meminfo") as f: i = {l.split(":")[0]: int(l.split()[1])*1024 for l in f}
+    m["mem"] = i["MemTotal"] - i["MemAvailable"], i["MemTotal"]; m["troca"] = i["SwapTotal"] - i["SwapFree"], i["SwapTotal"]
+    with open("/proc/diskstats") as f:
+        for l in f:
+            c = l.split()
+            if re.fullmatch(r"(sd[a-z]|vd[a-z]|nvme\d+n\d+)", c[2]): m["le"] += int(c[5])*512; m["grava"] += int(c[9])*512
+    with open("/proc/net/dev") as f:
+        for l in f:
+            n, _, r = l.partition(":"); c = r.split()
+            if len(c) > 9 and n.strip() != "lo": m["recebe"] += int(c[0]); m["envia"] += int(c[8])
+    return m
+def ligado_ha():
+    try: s = time.time() - int(re.search(r"sec = (\d+)", saida("sysctl", "-n", "kern.boottime"))[1]) if BSD else float(open("/proc/uptime").read().split()[0])
+    except (TypeError, OSError, ValueError): return ""
+    d, s = divmod(int(s), 86400); h, s = divmod(s, 3600); return (f"{d} d " if d else "") + f"{h} h {s//60} min"
+def simples(t): return "".join(c for c in unicodedata.normalize("NFD", t.casefold()) if not unicodedata.combining(c))
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+
+class Grafico(Gtk.DrawingArea):
+    """Área com o último minuto. "topo" fixo (porcentagem) ou o maior valor visto."""
+    def __init__(self, cor, grande=False, topo=None):
+        super().__init__(); self.cor, self.grande, self.topo = cor, grande, topo; self.v = [collections.deque([0]*61, 61) for _ in range(2)]; self.connect("draw", self.pintar)
+    def por(self, a, b=None): self.v[0].append(a); self.v[1].append(b or 0); self.queue_draw()
+    def pintar(self, _, c):
+        w, h = self.get_allocated_width(), self.get_allocated_height(); escuro = ler_modo() != "claro"; t = 1 if escuro else 0; topo = self.topo or max(1024*50, *self.v[0], *self.v[1])*1.15; r = 12 if self.grande else 7
+        c.new_sub_path(); [c.arc(x, y, r, a*math.pi/2, (a + 1)*math.pi/2) for x, y, a in ((w - r, r, -1), (w - r, h - r, 0), (r, h - r, 1), (r, r, 2))]; c.close_path(); c.set_source_rgba(t, t, t, .06); c.fill_preserve(); c.clip()
+        if self.grande:
+            c.set_line_width(1); c.set_source_rgba(t, t, t, .09)
+            for i in range(1, 4): c.move_to(0, round(h*i/4) + .5); c.line_to(w, round(h*i/4) + .5)
+            for i in range(1, 6): c.move_to(round(w*i/6) + .5, 0); c.line_to(round(w*i/6) + .5, h)
+            c.stroke()
+        for n, v in reversed(list(enumerate(self.v))):
+            if n and not any(v): continue
+            ps = [(w*i/60, h - 2 - (h - 6)*min(1, x/topo)) for i, x in enumerate(v)]; r_, g, b = self.cor
+            c.move_to(*ps[0]); [c.line_to(*p) for p in ps[1:]]
+            c.set_source_rgba(r_, g, b, .45 if n else 1); c.set_line_width(2.2 if self.grande else 1.5); c.set_line_join(cairo.LINE_JOIN_ROUND); n and c.set_dash([5, 4]); c.stroke_preserve(); c.set_dash([])
+            if n: c.new_path(); continue
+            c.line_to(w, h); c.line_to(0, h); c.close_path(); f = cairo.LinearGradient(0, 0, 0, h); f.add_color_stop_rgba(0, r_, g, b, .42); f.add_color_stop_rgba(1, r_, g, b, .04); c.set_source(f); c.fill()
+        return False
+class Nucleos(Gtk.DrawingArea):
+    def __init__(self, cor): super().__init__(); self.cor, self.v = cor, []; self.connect("draw", self.pintar)
+    def por(self, v): self.v = v; self.queue_draw()
+    def pintar(self, _, c):
+        w, h = self.get_allocated_width(), self.get_allocated_height(); n = max(1, len(self.v)); e = 5; l = (w - e*(n - 1))/n; t = 1 if ler_modo() != "claro" else 0
+        for i, u in enumerate(self.v): x = i*(l + e); c.rectangle(x, 0, l, h); c.set_source_rgba(t, t, t, .08); c.fill(); a = max(2, h*u); c.rectangle(x, h - a, l, a); c.set_source_rgb(*self.cor); c.fill()
+_modo = ["", 0]
+def ler_modo():
+    if time.monotonic() - _modo[1] > 2: _modo[:] = ler_config()["modo"], time.monotonic()
+    return _modo[0]
+
+G_APP, G_FUNDO, G_SIS = "g-app", "g-fundo", "g-sis"
+GRUPOS = {G_APP: "Aplicativos", G_FUNDO: "Em segundo plano", G_SIS: "Sistema"}
+CORES = {"cpu": (.23, .55, 1), "mem": (.66, .38, 1), "disco": (.16, .78, .55), "rede": (1, .55, .25)}
+class Tarefas(Gtk.Window):
+    # colunas: chave, ícone, nome, processador, memória, dono, pid, texto cpu, texto memória, cor cpu, cor memória, negrito
+    def __init__(self, pagina="processos"):
+        super().__init__(title="Gerenciador de Tarefas"); self.set_default_size(1000, 680); vidrar(self); self.set_position(Gtk.WindowPosition.CENTER); self.set_icon_from_file(os.path.join(AQUI, "icones", "tarefas.png"))
+        self.antes, self.m, self.icones, self.onde, self.vivos = {}, None, {}, {}, {}; self.lendo = False; self.t = 0; self.janelas = {}; self.quer = None
+        h = Gtk.Box(); self.add(h); lado = classe(Gtk.Box(orientation=1, spacing=2), "lado"); lado.set_size_request(216, -1); h.pack_start(lado, False, False, 0)
+        mc = classe(Gtk.Box(spacing=10), "marca"); mc.pack_start(imagem(os.path.join(AQUI, "icones", "tarefas.png"), 34), False, False, 0); mt = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); mc.pack_start(mt, True, True, 0); mt.add(rot("Gerenciador", "suave")); mt.add(rot("de Tarefas", "nome")); lado.pack_start(mc, False, False, 0)
+        self.nav = {}; self.pilha = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=140); h.pack_start(self.pilha, True, True, 0)
+        for k, n, ic, f in (("processos", "Processos", "view-list-symbolic", self.p_processos), ("desempenho", "Desempenho", "utilities-system-monitor", self.p_desempenho)):
+            b = Gtk.Button(); x = Gtk.Box(spacing=11); b.add(x); x.pack_start(imagem([ic, "utilities-system-monitor"], 20), False, False, 0); x.pack_start(rot(n), True, True, 0); b.connect("clicked", lambda _, k=k: self.ir(k)); lado.pack_start(b, False, False, 0); self.nav[k] = b; self.pilha.add_named(f(), k)
+        for n, ic, q in (("Abrir ao entrar", "system-run", ("kairo-painel", "inicio")), ("Configurações", "preferences-system", ("kairo-painel",))):
+            b = Gtk.Button(); x = Gtk.Box(spacing=11); b.add(x); x.pack_start(imagem([ic], 20), False, False, 0); x.pack_start(rot(n), True, True, 0); b.connect("clicked", lambda _, q=q: abrir(*q)); lado.pack_end(b, False, False, 0)
+        self.wn = Wnck.Screen.get_default(); self.wn.force_update(); self.connect("destroy", Gtk.main_quit); self.connect("key-press-event", self.tecla); self.show_all(); self.ir(pagina); self.ler(); GLib.timeout_add(1500, self.ler)
+    def ir(self, k): self.pilha.set_visible_child_name(k); [(b.get_style_context().add_class if n == k else b.get_style_context().remove_class)("atual") for n, b in self.nav.items()]; self.lista.grab_focus() if k == "processos" else None
+    # ---------- leitura ----------
+    def ler(self):
+        """Lê ao lado, para a janela nunca travar."""
+        if self.lendo: return True
+        self.lendo = True; self.janelas = {}
+        for j in self.wn.get_windows():
+            if j.is_skip_tasklist() or j.get_window_type() not in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG): continue
+            p = j.get_pid()
+            if p: self.janelas.setdefault(p, (j.get_class_group_name() or "", j.get_class_instance_name() or "", j.get_name() or ""))
+        def fio():
+            try: r = time.monotonic(), processos(), maquina()
+            except (OSError, ValueError, IndexError, KeyError): r = None
+            GLib.idle_add(self.chegou, r)
+        threading.Thread(target=fio, daemon=True).start(); return True
+    def chegou(self, r):
+        self.lendo = False
+        if not r or not self.get_realized(): return False
+        t, ps, m = r; dt = max(.2, t - self.t); uso = {p: max(0, min(100, (x.tempo - self.antes[p].tempo)/dt/N*100)) if p in self.antes and self.antes[p].nome == x.nome else 0 for p, x in ps.items()}
+        self.processos_(ps, uso); self.medir(m, dt if self.m else None, len(ps)); self.t, self.antes, self.m = t, ps, m; return False
+    # ---------- processos ----------
+    def p_processos(self):
+        v = Gtk.Box(orientation=1, spacing=14, margin=22); h = Gtk.Box(spacing=12); v.pack_start(h, False, False, 0); h.pack_start(rot("Processos", "titulo"), True, True, 0)
+        self.busca = Gtk.SearchEntry(placeholder_text="Procurar", valign=Gtk.Align.CENTER); h.pack_start(self.busca, False, False, 0); self.busca.connect("search-changed", lambda *_: (self.filtro.refilter(), self.abrir_grupos(True)))
+        self.b_fim = classe(Gtk.Button(label="Encerrar tarefa", sensitive=False, valign=Gtk.Align.CENTER), "destructive-action"); self.b_fim.connect("clicked", lambda *_: self.encerrar()); h.pack_start(self.b_fim, False, False, 0)
+        P = GdkPixbuf.Pixbuf; self.dados = Gtk.TreeStore(str, P, str, float, float, str, str, str, str, Gdk.RGBA, Gdk.RGBA, int); self.filtro = self.dados.filter_new(); self.filtro.set_visible_func(self.aparece); self.ordem = Gtk.TreeModelSort(model=self.filtro)
+        a = self.lista = classe(Gtk.TreeView(model=self.ordem, enable_search=False, activate_on_single_click=False, tooltip_column=-1), "lista-tarefas"); a.set_level_indentation(4)
+        def col(nome, n, larg, texto, cor=None, ini=0, cresce=False):
+            c = Gtk.TreeViewColumn(nome); c.set_resizable(cresce); c.set_expand(cresce); c.set_min_width(larg); c.set_sort_column_id(n); c.set_alignment(ini)
+            if n == 2: r = Gtk.CellRendererPixbuf(xpad=4, ypad=5); c.pack_start(r, False); c.add_attribute(r, "pixbuf", 1)
+            r = Gtk.CellRendererText(xalign=ini, xpad=10, ypad=7, ellipsize=Pango.EllipsizeMode.END if cresce else Pango.EllipsizeMode.NONE); c.pack_start(r, True); c.add_attribute(r, "text", texto); n == 2 and c.add_attribute(r, "weight", 11); cor and c.add_attribute(r, "cell-background-rgba", cor); a.append_column(c); return c
+        self.fechados = set(); a.connect("test-collapse-row", lambda w, it, p: self.fechados.add(self.ordem[it][0]) and False); a.connect("test-expand-row", lambda w, it, p: self.fechados.discard(self.ordem[it][0]) and False)
+        self.c_nome = col("Nome", 2, 260, 2, cresce=True); col("Processador", 3, 112, 7, 9, 1); col("Memória", 4, 112, 8, 10, 1); col("Usuário", 5, 96, 5); col("PID", 6, 74, 6, ini=1)
+        for n in (2, 3, 4, 5, 6): self.ordem.set_sort_func(n, self.comparar, n)
+        self.ordem.set_sort_column_id(3, Gtk.SortType.DESCENDING); a.get_selection().connect("changed", self.escolheu); a.connect("button-press-event", self.direito); a.connect("row-activated", lambda w, p, _: w.collapse_row(p) if w.row_expanded(p) else w.expand_row(p, False))
+        r = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC), "conteudo", "quadro"); r.add(a); v.pack_start(r, True, True, 0); self.pe = rot("", "suave", ellipsize=Pango.EllipsizeMode.END); v.pack_start(self.pe, False, False, 0)
+        for k, n in GRUPOS.items(): self.onde[k] = self.dados.append(None, [k, None, n, 0, 0, "", "", "", "", None, None, 700])
+        return v
+    def aparece(self, m, it, _):
+        k = m[it][0]; q = simples(self.busca.get_text().strip()) if hasattr(self, "busca") else ""
+        if k in GRUPOS: return m.iter_has_child(it)
+        if not q: return True
+        def bate(i): return q in simples(m[i][2] or "") or q in (m[i][6] or "")
+        if bate(it): return True
+        f = m.iter_children(it)
+        while f:
+            if bate(f): return True
+            f = m.iter_next(f)
+        p = m.iter_parent(it); return bool(p and m[p][0] not in GRUPOS and bate(p))
+    def comparar(self, m, a, b, n):
+        x, y = m[a], m[b]
+        if x[0] in GRUPOS and y[0] in GRUPOS:          # os grupos não trocam de lugar
+            d = list(GRUPOS).index(x[0]) - list(GRUPOS).index(y[0]); return d if self.ordem.get_sort_column_id()[1] == Gtk.SortType.ASCENDING else -d
+        u, v = (int(x[n] or 0), int(y[n] or 0)) if n == 6 else (simples(x[n] or ""), simples(y[n] or "")) if n in (2, 5) else (x[n], y[n]); return (u > v) - (u < v) or (simples(x[2] or "") < simples(y[2] or "")) - (simples(x[2] or "") > simples(y[2] or ""))
+    def app_de(self, p):
+        """Programa do menu dono da janela, para mostrar o nome e o ícone certos."""
+        g, i, t = self.janelas[p]; k = (g, i)
+        if k not in self.icones:
+            cl = {g.casefold(), i.casefold()} - {""}; app = None
+            for a in Gio.AppInfo.get_all():
+                n = {(a.get_id() or "").removesuffix(".desktop").casefold(), (a.get_startup_wm_class() or "").casefold(), os.path.basename(a.get_executable() or "").casefold()} - {"", "env", "sh", "python3"}
+                if cl & n: app = a; break
+            self.icones[k] = (app.get_name() if app else None, self.pix(app.get_icon() if app else None))
+        n, ic = self.icones[k]; return n or t or g, ic
+    def pix(self, ic):
+        tema = Gtk.IconTheme.get_default(); i = tema.lookup_by_gicon(ic, 24, Gtk.IconLookupFlags.FORCE_SIZE) if ic else None; i = i or tema.lookup_icon("application-x-executable", 24, Gtk.IconLookupFlags.FORCE_SIZE)
+        try: return i.load_icon() if i else None
+        except GLib.Error: return None
+    def nome(self, p):
+        if p.nome.startswith("python"):
+            m = re.search(r"(kairo_\w+)", p.args)
+            if m and m[1] in KAIRO: return KAIRO[m[1]]
+        return AMIGAVEL.get(p.nome, p.nome)
+    def processos_(self, ps, uso):
+        filhos = collections.defaultdict(list); [filhos[x.pai].append(p) for p, x in ps.items()]; dono = {}; apps = {}
+        raizes = [p for p in self.janelas if p in ps]
+        # filhos dentro de um app contam para ele, menos quando também têm janela própria
+        for r in raizes:
+            fila = [r]
+            while fila:
+                q = fila.pop()
+                if q in dono or q != r and q in self.janelas: continue
+                dono[q] = r; apps.setdefault(r, []).append(q); fila += filhos[q]
+        novo = {}          # chave: (pai, valores)
+        def linha(k, pai, ic, nome, cpu, mem, quem, pid, peso=400): novo[k] = (pai, [k, ic, nome, round(cpu, 1), mem, quem, pid, virgula(f"{cpu:.1f}%"), medida(mem), self.calor(cpu/25, "cpu"), self.calor(mem/2e9, "mem"), peso])
+        comum = self.icones.setdefault("", self.pix(None)); s = [0, 0, 0]
+        for r, l in apps.items():
+            nome, ic = self.app_de(r); linha(f"p{r}", G_APP, ic, nome, sum(uso[p] for p in l), sum(ps[p].mem for p in l), ps[r].dono, str(r)); s[0] += 1
+            if len(l) > 1: [linha(f"f{p}", f"p{r}", comum, T(self.nome(ps[p])), uso[p], ps[p].mem, ps[p].dono, str(p)) for p in l]
+        for p, x in ps.items():
+            if p in dono: continue
+            g = G_FUNDO if x.dono == EU else G_SIS; s[1 if g == G_FUNDO else 2] += 1; linha(f"p{p}", g, comum, T(self.nome(x)), uso[p], x.mem, x.dono, str(p))
+        for k in [k for k in self.onde if k not in novo and k not in GRUPOS]:
+            if k in self.onde:
+                it = self.onde.pop(k); f = self.dados.iter_children(it)
+                while f: self.onde.pop(self.dados[f][0], None); f = self.dados.iter_next(f)
+                self.dados.remove(it)
+        for k, (pai, v) in novo.items():
+            it = self.onde.get(k)
+            if it and self.dados[self.dados.iter_parent(it)][0] != pai: self.dados.remove(it); it = None          # ganhou ou perdeu a janela
+            if it: [self.dados.set_value(it, n, x) for n, x in enumerate(v) if n > 1 and self.dados[it][n] != x]
+            elif pai in self.onde: self.onde[k] = self.dados.append(self.onde[pai], v)
+        self.vivos = ps; self.grupo_de = apps; v = self.lista.get_vadjustment(); no_alto = v.get_value() < 5
+        for k, n in zip(GRUPOS, s): self.dados[self.onde[k]][2] = f"{T(GRUPOS[k])} ({n})"
+        self.abrir_grupos(no_alto)
+        self.escolheu()
+    def abrir_grupos(self, topo=False):
+        """Os grupos ficam abertos, menos os que a pessoa fechou. Numa busca, os aplicativos também abrem."""
+        q = self.busca.get_text().strip()
+        for l in self.ordem:
+            if l[0] not in self.fechados and not self.lista.row_expanded(l.path): self.lista.expand_row(l.path, bool(q))
+        if topo: GLib.timeout_add(40, lambda: self.lista.get_vadjustment().set_value(0) and False)          # um grupo que surge acima não empurra a lista
+    def calor(self, f, q): r, g, b = CORES[q]; return Gdk.RGBA(r, g, b, .05 + .5*max(0, min(1, f))**.6)
+    def atual(self):
+        m, it = self.lista.get_selection().get_selected(); k = m[it][0] if it else None; return k if k and k not in GRUPOS else None
+    def escolheu(self, *_):
+        k = self.atual(); self.b_fim.set_sensitive(bool(k)); p = self.vivos.get(int(k[1:])) if k else None; self.pe.set_text(p.args or p.nome if p else "Escolha um item para encerrar. Dois cliques abrem os detalhes de um aplicativo.")
+    def direito(self, w, e):
+        if e.button != 3 or e.type != Gdk.EventType.BUTTON_PRESS: return False
+        c = w.get_path_at_pos(int(e.x), int(e.y))
+        if not c: return False
+        w.get_selection().select_path(c[0]); k = self.atual()
+        if not k: return True
+        p = self.vivos.get(int(k[1:])); m = Gtk.Menu(); jan = [j for j in self.wn.get_windows() if j.get_pid() == int(k[1:])]
+        for t, f in ([("Ir para a janela", lambda: jan[0].activate(Gtk.get_current_event_time()))] if jan else []) + [("Encerrar tarefa", self.encerrar), ("Forçar o encerramento", lambda: self.encerrar(True)), ("Copiar o comando", lambda: p and Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(p.args or p.nome, -1))]: i = Gtk.MenuItem(label=t); i.connect("activate", lambda _, f=f: f()); m.append(i)
+        m.show_all(); m.attach_to_widget(w); m.popup_at_pointer(e); return True
+    def tecla(self, _, e):
+        n = Gdk.keyval_name(e.keyval); ctrl = e.state & Gdk.ModifierType.CONTROL_MASK
+        if ctrl and n in ("f", "F"): self.ir("processos"); self.busca.grab_focus(); return True
+        if n == "Escape" and self.busca.get_text(): self.busca.set_text(""); self.lista.grab_focus(); return True
+        if n == "Delete" and self.pilha.get_visible_child_name() == "processos" and not self.busca.has_focus() and self.atual(): self.encerrar(); return True
+        return False
+    def encerrar(self, forcar=False):
+        k = self.atual(); p = self.vivos.get(int(k[1:])) if k else None
+        if not p: return
+        m, it = self.lista.get_selection().get_selected(); nome = m[it][2]; chave = (re.search(r"kairo_\w+", p.args) or [p.nome])[0] if p.nome.startswith("python") else p.nome
+        if p.pid == os.getpid(): self.destroy(); return
+        grave = chave in SESSAO; det = "Isto fecha todos os programas e encerra a sua sessão." if grave else "Ele pode deixar de funcionar até o computador reiniciar." if p.dono != EU else "O que não foi salvo nele será perdido."
+        if not confirmar(self, f"Encerrar {nome}?", det, "Encerrar", "destructive-action", ("process-stop", "dialog-warning")): return
+        if p.dono != EU:
+            if autorizar(self, "Digite sua senha para encerrar uma tarefa do sistema"): executar(["sudo", "-n", os.environ.get("KAIRO_CONFIG_MOTOR", "/usr/local/libexec/kairo-config-motor"), "encerrar", str(p.pid), "forcar" if forcar else "normal"], lambda *_: None, lambda ok, log: ok or avisar("Não foi possível encerrar.", motivo(log), self))
+            return
+        alvos = self.grupo_de.get(p.pid, [p.pid]) if forcar else [p.pid]
+        def mandar(s):
+            for q in alvos:
+                try: os.kill(q, s)
+                except OSError: pass
+        mandar(signal.SIGKILL if forcar else signal.SIGTERM)
+        def conferir():
+            try: os.kill(p.pid, 0); parado = self.vivos.get(p.pid)
+            except OSError: return False
+            if parado and parado.nome == p.nome and confirmar(self, f"{nome} não respondeu.", "Quer forçar o encerramento?", "Forçar", "destructive-action", ("dialog-warning",)): alvos[:] = self.grupo_de.get(p.pid, [p.pid]); mandar(signal.SIGKILL)
+            return False
+        if not forcar: GLib.timeout_add(4000, conferir)
+    # ---------- desempenho ----------
+    def p_desempenho(self):
+        h = Gtk.Box(spacing=18, margin=22); e = Gtk.Box(orientation=1, spacing=10); e.set_size_request(226, -1); h.pack_start(e, False, False, 0); self.det = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=140); h.pack_start(self.det, True, True, 0); self.q = {}; self.cart = {}
+        modelo = saida("sysctl", "-n", "hw.model") if BSD else next((l.split(":")[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "")
+        for k, n, sub, topo in (("cpu", "Processador", modelo, 100), ("mem", "Memória", "", 100), ("disco", "Disco", "Leitura e, tracejada, gravação", None), ("rede", "Rede", "Recebendo e, tracejada, enviando", None)):
+            b = classe(Gtk.Button(), "cartao", "medidor"); x = Gtk.Box(spacing=12); b.add(x); g = Grafico(CORES[k], topo=topo); g.set_size_request(66, 42); x.pack_start(g, False, False, 0); t = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); x.pack_start(t, True, True, 0); t.add(rot(n, "nome")); r = rot("", "suave", ellipsize=Pango.EllipsizeMode.END); t.add(r); b.connect("clicked", lambda _, k=k: self.ver(k)); e.pack_start(b, False, False, 0); self.cart[k] = b
+            d = Gtk.Box(orientation=1, spacing=14); c = Gtk.Box(spacing=16); d.pack_start(c, False, False, 0); tt = Gtk.Box(orientation=1); c.pack_start(tt, True, True, 0); tt.add(rot(n, "titulo")); sub and tt.add(rot(sub, "suave", ellipsize=Pango.EllipsizeMode.END)); num = rot("", "numero", x=1, valign=Gtk.Align.CENTER); c.pack_end(num, False, False, 0)
+            G = Grafico(CORES[k], True, topo); d.pack_start(G, True, True, 0); f = Gtk.Box(); f.pack_start(rot("60 segundos", "suave"), True, True, 0); f.pack_end(rot("agora", "suave"), False, False, 0); d.pack_start(f, False, False, 0); nu = None
+            if k == "cpu": nu = Nucleos(CORES[k]); nu.set_size_request(-1, 46); d.pack_start(rot("Cada núcleo", "nome"), False, False, 0); d.pack_start(nu, False, False, 0)
+            gr = classe(Gtk.Grid(column_spacing=30, row_spacing=10, column_homogeneous=True), "cartao"); d.pack_start(gr, False, False, 0); self.det.add_named(d, k); self.q[k] = (g, r, G, num, gr, {}, nu)
+        self.ver("cpu"); return h
+    def ver(self, k): self.det.set_visible_child_name(k); [(b.get_style_context().add_class if n == k else b.get_style_context().remove_class)("atual") for n, b in self.cart.items()]
+    def fatos(self, k, l):
+        gr, d = self.q[k][4], self.q[k][5]
+        for i, (n, v) in enumerate(l):
+            if n not in d: b = Gtk.Box(orientation=1); b.add(rot(n, "suave")); d[n] = rot("", "nome", ellipsize=Pango.EllipsizeMode.END); b.add(d[n]); gr.attach(b, i % 3, i//3, 1, 1); b.show_all()
+            d[n].set_text(v)
+    def medir(self, m, dt, qtd):
+        def por(k, a, b, curto, grande): g, r, G, num, *_ = self.q[k]; g.por(a, b); G.por(a, b); r.set_text(curto); num.set_text(grande)
+        u = lambda a, b: max(0, min(1, 1 - (b[1] - a[1])/(b[0] - a[0]))) if b[0] > a[0] else 0
+        cpu = u(self.m["cpu"], m["cpu"])*100 if self.m else 0; por("cpu", cpu, None, f"{cpu:.0f}%", f"{cpu:.0f}%")
+        if self.m: self.q["cpu"][6].por([u(a, b) for a, b in zip(self.m["nucleos"], m["nucleos"])])
+        carga = os.getloadavg()[0]; self.fatos("cpu", [("Núcleos", str(N)), ("Processos", str(qtd)), ("Ligado há", ligado_ha()), ("Fila média", virgula(f"{carga:.2f}"))])
+        a, t = m["mem"]; por("mem", a/t*100, None, f"{medida(a)} de {medida(t)}", f"{a/t*100:.0f}%"); self.fatos("mem", [("Em uso", medida(a)), ("Livre", medida(t - a)), ("Total", medida(t)), ("Troca em disco", f"{medida(m['troca'][0])} de {medida(m['troca'][1])}" if m["troca"][1] else "Desligada")])
+        v = {k: max(0, m[k] - self.m[k])/dt if dt else 0 for k in ("le", "grava", "recebe", "envia")}; s = os.statvfs("/"); tot, liv = s.f_blocks*s.f_frsize, s.f_bavail*s.f_frsize
+        por("disco", v["le"], v["grava"], medida(v["le"] + v["grava"], "/s"), medida(v["le"] + v["grava"], "/s")); self.fatos("disco", [("Leitura", medida(v["le"], "/s")), ("Gravação", medida(v["grava"], "/s")), ("Espaço livre", medida(liv)), ("Espaço total", medida(tot))])
+        por("rede", v["recebe"], v["envia"], medida(v["recebe"] + v["envia"], "/s"), medida(v["recebe"] + v["envia"], "/s")); self.fatos("rede", [("Recebendo", medida(v["recebe"], "/s")), ("Enviando", medida(v["envia"], "/s")), ("Recebido desde que ligou", medida(m["recebe"])), ("Enviado desde que ligou", medida(m["envia"]))])
+if __name__ == "__main__":
+    GLib.set_prgname("kairo-tarefas"); estilo(); Tarefas("desempenho" if "--desempenho" in sys.argv else "processos")
+    GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()

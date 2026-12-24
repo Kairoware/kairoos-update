@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Arquivos: o gestor de arquivos do Kairo OS. Uso: kairo-arquivos [PASTA | computador: | trash:///] | --mostrar ARQUIVO | --servico"""
+import collections, hashlib, shutil, signal, stat, time, unicodedata, urllib.parse, zipfile
+from kairo_comum import *
+from gi.repository import Pango
+
+CASA = GLib.get_home_dir(); COMPUTADOR, LIXEIRA = "computador:", "lixeira:"
+SEM_ELO = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS; COPIADOS = Gdk.Atom.intern("x-special/gnome-copied-files", False)
+def simples(t): return "".join(c for c in unicodedata.normalize("NFD", t.casefold()) if not unicodedata.combining(c))
+def natural(t): return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"(\d+)", simples(t)) if x]
+def medida(b):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if b < 1000 or u == "TB": return f"{b:.0f} {u}" if u in ("B", "KB") or b >= 100 else virgula(f"{b:.1f}") + " " + u
+        b /= 1000
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+def quando(t):
+    if not t: return ""
+    l, h = time.localtime(t), time.localtime(); return time.strftime("%H:%M" if l[:3] == h[:3] else kairo_idioma.CURTA_DATA + "/%Y", l)
+def livre(p, pasta_=None):
+    """Um nome que ainda não existe: "foto (2).jpg"."""
+    if not os.path.lexists(p): return p
+    d, n = os.path.split(p); a, e = (n, "") if (os.path.isdir(p) and not os.path.islink(p) if pasta_ is None else pasta_) else os.path.splitext(n)
+    if a.endswith(".tar"): a, e = a[:-4], ".tar" + e
+    a = re.sub(r" \(\d+\)$", "", a); i = 2
+    while os.path.lexists(p): p = os.path.join(d, f"{a} ({i}){e}"); i += 1
+    return p
+def nome_bom(n): return bool(n) and n not in (".", "..") and "/" not in n and "\0" not in n and len(os.fsencode(n)) < 256
+
+# ---------- copiar e mover ----------
+class Parou(Exception): pass
+class Operacao:
+    """Copia ou move em segundo plano. Nunca troca um arquivo sem perguntar, e só apaga a origem depois que a cópia dela terminou.
+    perguntar(destino) devolve "pular", "ambos", "trocar" ou None para parar; andar(fração, nome) mostra o andamento."""
+    def __init__(self, fontes, destino, mover, perguntar, andar): self.fontes, self.destino, self.mover, self.perguntar, self.andar = fontes, destino, mover, perguntar, andar; self.c = Gio.Cancellable(); self.erros, self.feitos, self.fez = [], [], 0; self.total = 1
+    def rodar(self):
+        try:
+            for f in self.fontes: self.total += tamanho(f, self.c.is_cancelled)
+            for f in self.fontes:
+                real, alvo = os.path.realpath(f), os.path.join(self.destino, os.path.basename(f.rstrip("/")))
+                if os.path.isdir(f) and not os.path.islink(f) and (os.path.realpath(self.destino) + "/").startswith(real + "/"): self.erros.append(T("Uma pasta não cabe dentro dela mesma.")); continue
+                if os.path.lexists(alvo) and os.path.samefile(os.path.dirname(f) or "/", self.destino):
+                    if self.mover: continue          # já está no lugar
+                    alvo = livre(alvo)
+                self.item(f, alvo) and self.feitos.append(alvo)
+        except Parou: pass
+        return self
+    def item(self, f, alvo):
+        """Verdadeiro só quando tudo o que há em f chegou ao destino."""
+        if self.c.is_cancelled(): raise Parou
+        pasta_ = os.path.isdir(f) and not os.path.islink(f); juntar = False; bandeiras = Gio.FileCopyFlags.NOFOLLOW_SYMLINKS | Gio.FileCopyFlags.ALL_METADATA
+        if os.path.lexists(alvo):
+            if pasta_ and os.path.isdir(alvo) and not os.path.islink(alvo): juntar = True
+            else:
+                r = self.perguntar(alvo)
+                if r is None: self.c.cancel(); raise Parou
+                if r == "pular": return False
+                if r == "ambos" or pasta_ or os.path.isdir(alvo) and not os.path.islink(alvo): alvo = livre(alvo, pasta_)          # arquivo não substitui pasta, nem o contrário
+                else: bandeiras |= Gio.FileCopyFlags.OVERWRITE
+        a, b = Gio.File.new_for_path(f), Gio.File.new_for_path(alvo); novo = not os.path.lexists(alvo); self.andar(self.fez/self.total, os.path.basename(f))
+        try:
+            if self.mover and not juntar:
+                try: t = tamanho(f); a.move(b, bandeiras | Gio.FileCopyFlags.NO_FALLBACK_FOR_MOVE, self.c, None); self.fez += t; return True
+                except GLib.Error as e:
+                    if e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED): raise Parou
+                    if not any(e.matches(Gio.io_error_quark(), x) for x in (Gio.IOErrorEnum.NOT_SUPPORTED, Gio.IOErrorEnum.WOULD_RECURSE)): raise          # outro disco: copia e depois apaga
+            if pasta_:
+                if not juntar: os.mkdir(alvo, 0o700)
+                tudo = all([self.item(os.path.join(f, n), os.path.join(alvo, n)) for n in sorted(os.listdir(f))])
+                if not juntar: shutil.copystat(f, alvo, follow_symlinks=False)
+                if self.mover and tudo: os.rmdir(f)
+                return tudo
+            antes = self.fez
+            a.copy(b, bandeiras, self.c, lambda n, _t, *_: self.andar((antes + n)/self.total, os.path.basename(f)))
+            try: self.fez = antes + os.lstat(f).st_size
+            except OSError: pass
+            if self.mover: os.unlink(f)
+            return True
+        except GLib.Error as e:
+            if novo and not pasta_ and os.path.lexists(alvo): os.unlink(alvo)          # sobra de uma cópia que não terminou
+            if e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED): raise Parou
+            self.erros.append(f"{os.path.basename(f)}: {e.message}"); return False
+        except OSError as e: self.erros.append(f"{os.path.basename(f)}: {e.strerror}"); return False
+def tamanho(p, parar=lambda: False):
+    try:
+        s = os.lstat(p)
+        if not stat.S_ISDIR(s.st_mode): return s.st_size
+    except OSError: return 0
+    t = 0
+    for d, _, fs in os.walk(p):
+        if parar(): break
+        for f in fs:
+            try: t += os.lstat(os.path.join(d, f)).st_size
+            except OSError: pass
+    return t
+
+# ---------- lixeira ----------
+def montados():
+    """Discos externos à vista: [(pasta, nome)]."""
+    r = {}
+    for m in Gio.VolumeMonitor.get().get_mounts():
+        p = m.get_root().get_path()
+        if p and p != "/" and not m.is_shadowed(): r[p] = m.get_name()
+    for b in ("/media", "/mnt", "/run/media/" + GLib.get_user_name()):
+        try: [r.setdefault(p, os.path.basename(p)) for p in (os.path.join(b, n) for n in sorted(os.listdir(b))) if os.path.ismount(p)]
+        except OSError: pass
+    return list(r.items())
+def lixeiras():
+    u = os.getuid(); r = [(os.path.join(GLib.get_user_data_dir(), "Trash"), "/")]
+    for m, _ in montados(): r += [(t, m) for t in (f"{m}/.Trash/{u}", f"{m}/.Trash-{u}") if os.path.isdir(t)]
+    return r
+def na_lixeira():
+    """[(arquivo guardado, ficha, lugar de onde veio)]"""
+    r = []
+    for t, base in lixeiras():
+        try: ns = os.listdir(t + "/files")
+        except OSError: continue
+        for n in ns:
+            ficha = f"{t}/info/{n}.trashinfo"; veio = ""
+            try:
+                with open(ficha, encoding="utf-8", errors="replace") as f: m = re.search(r"^Path=(.*)$", f.read(8000), re.M); veio = os.path.join(base, urllib.parse.unquote(m[1])) if m else ""
+            except OSError: pass
+            r.append((f"{t}/files/{n}", ficha, veio))
+    return r
+def apagar(p):
+    if os.path.isdir(p) and not os.path.islink(p):
+        for d, _, _ in os.walk(p):          # pasta só de leitura também sai
+            try: os.chmod(d, 0o700)
+            except OSError: pass
+        shutil.rmtree(p)
+    else: os.unlink(p)
+
+# ---------- leitura das pastas ----------
+Item = collections.namedtuple("Item", "nome caminho pasta tam data tipo icone onde")
+ATRIB = "standard::name,standard::display-name,standard::type,standard::size,standard::content-type,standard::icon,standard::is-hidden,standard::is-backup,time::modified"
+def item_de(i, d, onde="", nome=None):
+    p = os.path.join(d, i.get_name()); t = i.get_content_type() or ""; pasta_ = i.get_file_type() == Gio.FileType.DIRECTORY
+    return Item(nome or i.get_display_name(), p, pasta_, 0 if pasta_ else i.get_size(), i.get_attribute_uint64("time::modified"), "" if pasta_ else t, i.get_icon(), onde)
+def ler_pasta(d, ocultos):
+    r = []; e = Gio.File.new_for_path(d).enumerate_children(ATRIB, Gio.FileQueryInfoFlags.NONE, None)
+    while i := e.next_file(None):
+        if ocultos or not (i.get_is_hidden() or i.get_is_backup()): r.append(item_de(i, d))
+    e.close(None); return r
+def ficha(p, onde="", nome=None):
+    try: return item_de(Gio.File.new_for_path(p).query_info(ATRIB, Gio.FileQueryInfoFlags.NONE, None), os.path.dirname(p), onde, nome)
+    except GLib.Error: return None
+MINIS = os.path.join(GLib.get_user_cache_dir(), "thumbnails", "large")
+def miniatura(p, data, tam):
+    """Imagem pequena da foto, guardada no lugar que os outros programas também usam."""
+    uri = Gio.File.new_for_path(p).get_uri(); g = os.path.join(MINIS, hashlib.md5(uri.encode()).hexdigest() + ".png")
+    try:
+        x = GdkPixbuf.Pixbuf.new_from_file(g)
+        if x.get_option("tEXt::Thumb::MTime") != str(int(data)): raise ValueError
+    except (GLib.Error, ValueError):
+        try:
+            if os.path.getsize(p) > 60e6: return None
+            x = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 256, 256, True); x = x.apply_embedded_orientation() or x; os.makedirs(MINIS, 0o700, exist_ok=True); x.savev(g + ".novo", "png", ["tEXt::Thumb::URI", "tEXt::Thumb::MTime"], [uri, str(int(data))]); os.replace(g + ".novo", g)
+        except (GLib.Error, OSError): return None
+    w, h = x.get_width(), x.get_height(); k = min(1, tam/max(w, h)); x = x.scale_simple(max(1, round(w*k)), max(1, round(h*k)), GdkPixbuf.InterpType.BILINEAR); w, h = x.get_width(), x.get_height()
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h); c = cairo.Context(s); r = min(8, w/4, h/4)          # cantos redondos
+    [c.arc(a, b, r, q*math.pi/2, (q + 1)*math.pi/2) for a, b, q in ((w - r, r, -1), (w - r, h - r, 0), (r, h - r, 1), (r, r, 2))]; c.close_path(); Gdk.cairo_set_source_pixbuf(c, x, 0, 0); c.fill(); return Gdk.pixbuf_get_from_surface(s, 0, 0, w, h)
+
+NOMES_ESPECIAIS = {COMPUTADOR: "Computador", LIXEIRA: "Lixeira", CASA: "Meus arquivos"}
+PACOTES = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz", ".tar.zst", ".7z", ".rar")
+TAMANHOS = (48, 64, 96, 128)
+class Janela(Gtk.Window):
+    # nome mostrado, ícone grande, caminho, é pasta, tamanho, data, nome inteiro, ícone pequeno, tipo
+    def __init__(self, local, marcar=None):
+        super().__init__(title="Arquivos"); self.set_default_size(1060, 680); vidrar(self); self.set_icon_from_file(os.path.join(AQUI, "icones", "arquivos.png")); c = ler_config().get("arquivos"); c = c if isinstance(c, dict) else {}
+        self.modo = c.get("modo") if c.get("modo") in ("grade", "lista") else "grade"; self.tam = c.get("tam") if c.get("tam") in TAMANHOS else 64; self.ocultos = c.get("ocultos") is True; self.ordem = c.get("ordem") if c.get("ordem") in ("nome", "tam", "data", "tipo") else "nome"; self.desc = c.get("desc") is True
+        self.local = None; self.volta, self.frente, self.itens, self.vez, self.marcar = [], [], [], 0, marcar; self.op = self.vigia = None; self.pendente = self.b_espera = 0; self.cache = {}; self.cortados = set(); self.onde_scroll = {}; self.abas, self.aba, self.fechadas = [self.nova_aba()], 0, []
+        h = Gtk.Box(); self.add(h); self.lado = classe(Gtk.Box(orientation=1, spacing=2), "lado"); r = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); r.add(self.lado); r.set_size_request(224, -1); h.pack_start(r, False, False, 0); v = Gtk.Box(orientation=1); h.pack_start(v, True, True, 0)
+        self.fita = classe(Gtk.Box(spacing=4), "fita-abas"); v.pack_start(self.fita, False, False, 0)
+        b = Gtk.Box(spacing=8, margin=14); b.set_margin_top(10); b.set_margin_bottom(10); v.pack_start(b, False, False, 0)
+        def bt(ic, dica, f, *cl): x = classe(Gtk.Button(tooltip_text=dica, valign=Gtk.Align.CENTER), "redondo", *cl); x.add(imagem(ic, 17)); x.connect("clicked", lambda *_: f()); return x
+        self.b_volta = bt(["go-previous-symbolic"], "Voltar", self.voltar); self.b_frente = bt(["go-next-symbolic"], "Avançar", self.avancar); self.b_cima = bt(["go-up-symbolic"], "Pasta de cima", self.subir); [b.pack_start(x, False, False, 0) for x in (self.b_volta, self.b_frente, self.b_cima)]
+        self.trilha = Gtk.Stack(hexpand=True); self.migalhas = classe(Gtk.Box(spacing=0, valign=Gtk.Align.CENTER), "migalhas"); rs = classe(Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, hscrollbar_policy=Gtk.PolicyType.EXTERNAL), "conteudo", "trilha"); rs.add(self.migalhas); self.r_mig = rs; self.trilha.add_named(rs, "migalhas"); self.e_end = Gtk.Entry(); self.trilha.add_named(self.e_end, "campo"); b.pack_start(self.trilha, True, True, 0)
+        ev = Gdk.EventMask.BUTTON_PRESS_MASK; rs.add_events(ev); rs.connect("button-press-event", lambda *_: self.digitar_endereco() or True); self.e_end.connect("activate", lambda e: self.ir_texto(e.get_text())); self.e_end.connect("focus-out-event", lambda *_: self.trilha.set_visible_child_name("migalhas") and False); self.e_end.connect("key-press-event", lambda _, e: e.keyval == Gdk.KEY_Escape and (self.vista().grab_focus(), True)[1])
+        self.busca = Gtk.SearchEntry(placeholder_text="Procurar aqui", width_chars=16, valign=Gtk.Align.CENTER); self.busca.connect("search-changed", lambda *_: self.recarregar(topo=True)); self.busca.connect("stop-search", lambda e: (e.set_text(""), self.vista().grab_focus())); b.pack_start(self.busca, False, False, 0)
+        self.b_modo = bt(["view-list-symbolic"], "Mudar entre ícones e lista", self.trocar_modo); b.pack_start(self.b_modo, False, False, 0); self.b_mais = bt(["open-menu-symbolic", "view-more-symbolic"], "Opções", self.menu_opcoes); b.pack_start(self.b_mais, False, False, 0)
+        self.faixa = Gtk.Box(spacing=10); self.faixa.set_margin_start(16); self.faixa.set_margin_end(16); self.faixa.set_margin_bottom(10); self.faixa.set_no_show_all(True); self.t_faixa = rot("Os arquivos daqui ainda ocupam espaço no disco.", "suave"); self.t_faixa.show(); self.faixa.pack_start(self.t_faixa, True, True, 0); v.pack_start(self.faixa, False, False, 0)
+        for t, f, cl in (("Esvaziar", self.esvaziar, "destructive-action"), ("Restaurar", self.restaurar, "restaurar")): x = classe(Gtk.Button(label=t), cl); x.connect("clicked", lambda _, f=f: f()); x.show(); self.faixa.pack_end(x, False, False, 0); setattr(self, "b_" + f.__name__, x)
+        P = GdkPixbuf.Pixbuf; self.m = Gtk.ListStore(str, P, str, bool, float, float, str, P, str); self.pilha = Gtk.Stack(); v.pack_start(self.pilha, True, True, 0)
+        g = self.grade = classe(Gtk.IconView(model=self.m, selection_mode=Gtk.SelectionMode.MULTIPLE, activate_on_single_click=False, margin=10, row_spacing=4, column_spacing=4, item_padding=8, tooltip_column=-1), "arquivos-grade"); x = Gtk.CellRendererPixbuf(yalign=1); g.pack_start(x, False); g.add_attribute(x, "pixbuf", 1); self.cel_icone = x; self.apagado(g, x, 2)
+        x = Gtk.CellRendererText(xalign=.5, yalign=0, alignment=Pango.Alignment.CENTER, wrap_mode=Pango.WrapMode.WORD_CHAR, wrap_width=104); g.pack_start(x, False); g.add_attribute(x, "text", 0)
+        l = self.tabela = classe(Gtk.TreeView(model=self.m, enable_search=False, rubber_banding=True, tooltip_column=-1), "lista-tarefas"); l.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE); self.cols = {}
+        for k, t, n, larg in (("nome", "Nome", 6, 280), ("data", "Modificado", None, 120), ("tipo", "Tipo", None, 170), ("tam", "Tamanho", None, 100)):
+            c = Gtk.TreeViewColumn(t); c.set_resizable(k != "tam"); c.set_expand(k == "nome"); c.set_min_width(larg); c.set_clickable(True); c.connect("clicked", lambda _, k=k: self.ordenar(k)); self.cols[k] = c; l.append_column(c)
+            if k == "nome": x = Gtk.CellRendererPixbuf(xpad=8, ypad=4); c.pack_start(x, False); c.add_attribute(x, "pixbuf", 7); self.apagado(c, x, 2)
+            x = Gtk.CellRendererText(xpad=8, ypad=7, ellipsize=Pango.EllipsizeMode.END, xalign=1 if k == "tam" else 0); c.pack_start(x, True); k == "tam" and c.set_alignment(1)
+            if k == "nome": c.add_attribute(x, "text", 6)
+            else: c.set_cell_data_func(x, {"data": lambda _c, x, m, i, _: x.set_property("text", quando(m[i][5])), "tam": lambda _c, x, m, i, _: x.set_property("text", "" if m[i][3] else medida(m[i][4])), "tipo": lambda _c, x, m, i, _: x.set_property("text", m[i][8] if self.especial() else T("Pasta") if m[i][3] else Gio.content_type_get_description(m[i][8]) if m[i][8] else "")}[k])
+        g.connect("item-activated", lambda w, p: self.abrir_item(self.m[p][2], self.m[p][3])); l.connect("row-activated", lambda w, p, _: self.abrir_item(self.m[p][2], self.m[p][3])); g.connect("selection-changed", lambda *_: self.contar()); l.get_selection().connect("changed", lambda *_: self.contar())
+        for w, n in ((g, "grade"), (l, "lista")):
+            r = classe(Gtk.ScrolledWindow(), "conteudo", *(["quadro"] if n == "lista" else [])); n == "lista" and r.set_property("margin", 14) or r.set_margin_top(0); r.add(w); self.pilha.add_named(r, n); w.connect("button-press-event", self.clicou); w.has_tooltip = True
+            alvo = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]; ac = Gdk.DragAction.COPY | Gdk.DragAction.MOVE; w.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, alvo, ac); w.enable_model_drag_dest(alvo, ac); w.connect("drag-data-get", lambda _w, _c, d, _i, _t: d.set_uris([Gio.File.new_for_path(p).get_uri() for p in self.escolhidos()])); w.connect("drag-data-received", self.soltaram); w.connect("drag-motion", self.arrastando)
+        self.vazio = Gtk.Box(orientation=1, spacing=12, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER); self.ic_vazio = imagem(["folder-symbolic", "folder"], 56); self.ic_vazio.set_opacity(.5); self.vazio.add(self.ic_vazio); self.t_vazio = rot("", "subtitulo", x=.5); self.vazio.add(self.t_vazio); eb = Gtk.EventBox(visible_window=False); eb.add(self.vazio); eb.connect("button-press-event", self.clicou); eb.drag_dest_set(Gtk.DestDefaults.ALL, [Gtk.TargetEntry.new("text/uri-list", 0, 0)], Gdk.DragAction.COPY | Gdk.DragAction.MOVE); eb.connect("drag-data-received", self.soltaram); self.pilha.add_named(eb, "vazio")
+        r = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); self.pc = Gtk.Box(orientation=1, spacing=14, margin=22); r.add(self.pc); self.pilha.add_named(r, "computador")
+        p = classe(Gtk.Box(spacing=12), "rodape", "pe-arquivos"); v.pack_end(p, False, False, 0); self.pe = rot("", "suave", ellipsize=Pango.EllipsizeMode.END); p.pack_start(self.pe, True, True, 0); self.anda = Gtk.Box(spacing=10, valign=Gtk.Align.CENTER); self.anda.set_no_show_all(True); p.pack_end(self.anda, False, False, 0)
+        self.t_anda = rot("", "suave", ellipsize=Pango.EllipsizeMode.MIDDLE, width_chars=26, max_width_chars=26); self.barra = Gtk.ProgressBar(valign=Gtk.Align.CENTER); self.barra.set_size_request(150, -1); x = Gtk.Button(label="Cancelar"); x.connect("clicked", lambda *_: self.op and self.op.c.cancel()); [(self.anda.pack_start(w, False, False, 0), w.show()) for w in (self.t_anda, self.barra, x)]
+        self.connect("key-press-event", self.tecla); self.connect("delete-event", self.fechar); self.connect("destroy", self.saiu); self.monitor = Gio.VolumeMonitor.get(); self.sinais = [self.monitor.connect(s, lambda *_: self.montar_lado()) for s in ("mount-added", "mount-removed", "volume-added", "volume-removed")]
+        self.montar_lado(); self.show_all(); self.ir(local)
+    # ---------- abas ----------
+    def nova_aba(self): return {"local": None, "volta": [], "frente": [], "rolar": {}, "sel": [], "y": 0}
+    def montar_abas(self):
+        """Uma fita no alto. Cada aba lembra a pasta, o caminho de volta e o que estava selecionado."""
+        for w in self.fita.get_children(): w.destroy()
+        for n, a in enumerate(self.abas):
+            l = a["local"] or CASA; nome = NOMES_ESPECIAIS.get(l) or Cru(os.path.basename(l)) if l != "/" else "Disco do sistema"; q = classe(Gtk.Box(), "aba", *(["atual"] if n == self.aba else [])); b = Gtk.Button(tooltip_text=Cru(l) if l.startswith("/") else None); x = Gtk.Box(spacing=8); b.add(x)
+            x.pack_start(imagem([{COMPUTADOR: "computer", LIXEIRA: "user-trash", CASA: "user-home"}.get(l, "folder"), "folder"], 16), False, False, 0); x.pack_start(rot(nome, ellipsize=Pango.EllipsizeMode.END, max_width_chars=20), True, True, 0); q.pack_start(b, True, True, 0)
+            f = classe(Gtk.Button(tooltip_text="Fechar aba", valign=Gtk.Align.CENTER), "redondo", "fechar-aba"); f.add(imagem(["window-close-symbolic"], 12)); f.connect("clicked", lambda _, a=a: self.fechar_aba(self.abas.index(a))); q.pack_end(f, False, False, 0)
+            b.connect("clicked", lambda _, a=a: self.trocar_aba(self.abas.index(a))); b.connect("button-press-event", lambda _, e, a=a: e.button == 2 and (self.fechar_aba(self.abas.index(a)), True)[1])
+            alvo = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]; b.drag_dest_set(Gtk.DestDefaults.ALL, alvo, Gdk.DragAction.MOVE | Gdk.DragAction.COPY); b.connect("drag-data-received", lambda _w, cx, _x, _y, d, _i, t, a=a: a["local"] != COMPUTADOR and self.largar(d, a["local"], cx, t)); self.fita.pack_start(q, len(self.abas) > 3, len(self.abas) > 3, 0)
+        m = classe(Gtk.Button(tooltip_text="Nova aba", valign=Gtk.Align.CENTER), "redondo", "mini"); m.add(imagem(["list-add-symbolic"], 14)); m.connect("clicked", lambda *_: self.abrir_aba()); self.fita.pack_start(m, False, False, 0); self.fita.show_all()
+    def guardar_aba(self): a = self.abas[self.aba]; a.update(local=self.local, volta=self.volta, frente=self.frente, rolar=self.onde_scroll, sel=self.escolhidos(), y=self.rolagem().get_value())
+    def por_aba(self, n):
+        self.aba = n; a = self.abas[n]; l = a["local"] or CASA; self.volta, self.frente, self.onde_scroll = a["volta"], a["frente"], a["rolar"]; self.local = None; self.marcar = a["sel"] or None
+        if a["y"]: self.onde_scroll[l] = a["y"]
+        self.ir(l, False)
+    def trocar_aba(self, n):
+        if n != self.aba and 0 <= n < len(self.abas): self.guardar_aba(); self.por_aba(n)
+    def abrir_aba(self, l=None, ir=True):
+        """Nova aba ao lado da atual."""
+        a = self.nova_aba(); a["local"] = l or CASA; self.abas.insert(self.aba + 1, a)
+        if ir: self.guardar_aba(); self.por_aba(self.aba + 1)
+        else: self.montar_abas()
+    def fechar_aba(self, n=None):
+        n = self.aba if n is None else n
+        if len(self.abas) == 1: self.close(); return
+        n == self.aba and self.guardar_aba(); a = self.abas.pop(n); self.fechadas.append(a)
+        if n == self.aba: self.por_aba(min(n, len(self.abas) - 1))
+        else: self.aba -= n < self.aba; self.montar_abas()
+    def reabrir_aba(self):
+        if self.fechadas: self.guardar_aba(); self.abas.insert(self.aba + 1, self.fechadas.pop()); self.por_aba(self.aba + 1)
+    # ---------- lugares ----------
+    def especial(self): return self.local in (COMPUTADOR, LIXEIRA)
+    def vista(self): return self.grade if self.modo == "grade" else self.tabela
+    def apagado(self, dono, cel, col):
+        """Ícone recortado fica mais claro até ser colado."""
+        def f(_d, x, m, i, *_): x.set_property("sensitive", m[i][col] not in self.cortados)
+        dono.set_cell_data_func(cel, f)
+    def montar_lado(self):
+        for w in self.lado.get_children(): w.destroy()
+        self.nav = {}
+        mc = classe(Gtk.Box(spacing=10), "marca"); mc.pack_start(imagem(os.path.join(AQUI, "icones", "arquivos.png"), 34), False, False, 0); mc.pack_start(rot("Arquivos", "nome", valign=Gtk.Align.CENTER), True, True, 0); self.lado.pack_start(mc, False, False, 0)
+        def por(l, n, ic, tirar=None):
+            b = Gtk.Button(); x = Gtk.Box(spacing=11); b.add(x); x.pack_start(imagem(ic + ["folder"], 20), False, False, 0); x.pack_start(rot(n, ellipsize=Pango.EllipsizeMode.END), True, True, 0); b.connect("clicked", lambda *_: self.ir(l)); self.nav[l] = b; h = Gtk.Box(spacing=0); h.pack_start(b, True, True, 0); self.lado.pack_start(h, False, False, 0)
+            if tirar: t = classe(Gtk.Button(tooltip_text=tirar[0], valign=Gtk.Align.CENTER), "redondo", "mini"); t.add(imagem([tirar[1]], 14)); t.connect("clicked", lambda *_: tirar[2]()); h.pack_end(t, False, False, 0)
+            if l.startswith("/") or l == LIXEIRA: b.drag_dest_set(Gtk.DestDefaults.ALL, [Gtk.TargetEntry.new("text/uri-list", 0, 0)], Gdk.DragAction.MOVE | Gdk.DragAction.COPY); b.connect("drag-data-received", lambda _w, cx, _x, _y, d, _i, t, l=l: self.largar(d, l, cx, t))
+            b.connect("button-press-event", lambda _, e, l=l: e.button == 2 and (self.abrir_aba(l, False), True)[1])
+        def titulo(t): x = rot(t, "suave", "grupo"); self.lado.pack_start(x, False, False, 0)
+        U = GLib.UserDirectory; por(CASA, "Meus arquivos", ["user-home"]); vistos = {CASA}
+        for d, n, ic in ((U.DIRECTORY_DESKTOP, "Área de Trabalho", "user-desktop"), (U.DIRECTORY_DOCUMENTS, "Documentos", "folder-documents"), (U.DIRECTORY_DOWNLOAD, "Downloads", "folder-download"), (U.DIRECTORY_PICTURES, "Imagens", "folder-pictures"), (U.DIRECTORY_MUSIC, "Música", "folder-music"), (U.DIRECTORY_VIDEOS, "Vídeos", "folder-videos")):
+            p = GLib.get_user_special_dir(d)
+            if p and p not in vistos and os.path.isdir(p): vistos.add(p); por(p, n, [ic])
+        fav = [p for p in self.favoritos() if p not in vistos]
+        if fav: titulo("Favoritos"); [por(p, Cru(os.path.basename(p) or p), ["folder-bookmark", "folder"], ("Tirar dos favoritos", "window-close-symbolic", lambda p=p: self.favoritar(p, False))) for p in fav]
+        titulo("Este computador"); por(COMPUTADOR, "Computador", ["computer"]); ms = {m.get_root().get_path(): m for m in self.monitor.get_mounts()}
+        for p, n in montados():
+            m = ms.get(p); por(p, Cru(n), ["drive-removable-media", "drive-harddisk"], ("Ejetar", "media-eject-symbolic", lambda m=m: self.ejetar(m)) if m and (m.can_eject() or m.can_unmount()) else None)
+        for vo in self.monitor.get_volumes():
+            if vo.get_mount() or not vo.can_mount(): continue
+            b = Gtk.Button(tooltip_text="Clique para abrir"); x = Gtk.Box(spacing=11); b.add(x); x.pack_start(imagem(["drive-removable-media"], 20), False, False, 0); x.pack_start(rot(Cru(vo.get_name()), "suave", ellipsize=Pango.EllipsizeMode.END), True, True, 0); b.connect("clicked", lambda _, vo=vo: self.montar(vo)); self.lado.pack_start(b, False, False, 0)
+        por(LIXEIRA, "Lixeira", ["user-trash-full" if any(self.tem(t + "/files") for t, _ in lixeiras()) else "user-trash", "user-trash"]); self.lado.show_all(); self.marcar_lado()
+    def tem(self, d):
+        try: return bool(os.listdir(d))
+        except OSError: return False
+    def marcar_lado(self): [(b.get_style_context().add_class if l == self.local else b.get_style_context().remove_class)("atual") for l, b in self.nav.items()]
+    BOOK = os.path.join(GLib.get_user_config_dir(), "gtk-3.0", "bookmarks")          # os mesmos das janelas de abrir e salvar
+    def favoritos(self):
+        try:
+            with open(self.BOOK, encoding="utf-8") as f: ps = [Gio.File.new_for_uri(l.split()[0]).get_path() for l in f if l.strip()]
+        except OSError: return []
+        return [p for p in ps if p and os.path.isdir(p)]
+    def favoritar(self, p, sim):
+        u = Gio.File.new_for_path(p).get_uri()
+        try:
+            with open(self.BOOK, encoding="utf-8") as f: l = [x for x in f.read().splitlines() if x.strip() and x.split()[0] != u]
+        except OSError: l = []
+        os.makedirs(os.path.dirname(self.BOOK), exist_ok=True)
+        with open(self.BOOK, "w", encoding="utf-8") as f: f.write("".join(x + "\n" for x in l + ([u] if sim else [])))
+        self.montar_lado()
+    def montar(self, vo):
+        def fim(v, r):
+            try: v.mount_finish(r); m = v.get_mount(); m and self.ir(m.get_root().get_path())
+            except GLib.Error as e: e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.FAILED_HANDLED) or avisar("Não foi possível abrir este disco.", e.message, self)
+        vo.mount(Gio.MountMountFlags.NONE, Gtk.MountOperation(parent=self), None, fim)
+    def ejetar(self, m):
+        p = m.get_root().get_path()
+        if self.local and (self.local + "/").startswith(p + "/"): self.ir(CASA)
+        ej = m.can_eject()
+        def fim(x, r):
+            try: (x.eject_with_operation_finish if ej else x.unmount_with_operation_finish)(r); avisar("Pode retirar o disco.", "", self)
+            except GLib.Error as e: avisar("Não foi possível ejetar.", e.message, self)
+        (m.eject_with_operation if ej else m.unmount_with_operation)(Gio.MountUnmountFlags.NONE, Gtk.MountOperation(parent=self), None, fim)
+    def ir(self, l, historico=True):
+        if l in ("trash:///", "trash:"): l = LIXEIRA
+        elif l not in (COMPUTADOR, LIXEIRA):
+            if "://" in l: l = Gio.File.new_for_uri(l).get_path() or CASA
+            l = os.path.abspath(os.path.expanduser(l))
+            if not os.path.isdir(l): avisar("Esta pasta não existe mais.", l, self); l = CASA
+            if self.local is None or l != self.local:
+                try: os.scandir(l).close()
+                except OSError as e:
+                    avisar("Não foi possível abrir esta pasta.", "Você não tem permissão para ver o que há nela." if isinstance(e, PermissionError) else e.strerror or "", self)
+                    if self.local: return
+                    l = CASA
+        if self.local and self.local != l:
+            self.onde_scroll[self.local] = self.rolagem().get_value()
+            if historico: self.volta.append(self.local); self.frente.clear()
+        self.local = l; self.busca.set_text(""); self.trilha.set_visible_child_name("migalhas"); n = NOMES_ESPECIAIS.get(l); self.set_title(n or Cru(os.path.basename(l) or T("Disco do sistema"))); self.b_volta.set_sensitive(bool(self.volta)); self.b_frente.set_sensitive(bool(self.frente)); self.b_cima.set_sensitive(l.startswith("/")); self.busca.set_sensitive(l.startswith("/")); self.b_modo.set_sensitive(l != COMPUTADOR); self.faixa.set_visible(l == LIXEIRA)
+        self.abas[self.aba]["local"] = l; self.montar_trilha(); self.marcar_lado(); self.montar_abas()
+        if self.vigia: self.vigia.cancel(); self.vigia = None
+        if l != COMPUTADOR:
+            try: self.vigia = Gio.File.new_for_path(l if l != LIXEIRA else lixeiras()[0][0] + "/files").monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None); self.vigia.connect("changed", lambda *_: self.mudou())
+            except GLib.Error: pass
+        self.recarregar(topo=True)
+    def rolagem(self): r = self.pilha.get_visible_child(); return r.get_vadjustment() if isinstance(r, Gtk.ScrolledWindow) else Gtk.Adjustment()
+    def ir_texto(self, t): t = t.strip(); t and self.ir(t); self.vista().grab_focus()
+    def voltar(self):
+        if self.volta: self.frente.append(self.local); self.ir(self.volta.pop(), False)
+    def avancar(self):
+        if self.frente: self.volta.append(self.local); self.ir(self.frente.pop(), False)
+    def subir(self):
+        if not self.local.startswith("/"): return
+        if self.local == "/": self.ir(COMPUTADOR)
+        else: self.marcar = [self.local]; self.ir(os.path.dirname(self.local))
+    def montar_trilha(self):
+        for w in self.migalhas.get_children(): w.destroy()
+        if self.especial(): ps = [(self.local, NOMES_ESPECIAIS[self.local])]
+        else:
+            ps = []; p = self.local; ms = dict(montados())
+            while True:
+                if p == CASA: ps.append((p, "Meus arquivos")); break
+                if p in ms: ps.append((p, Cru(ms[p]))); break
+                if p == "/": ps.append((p, "Disco do sistema")); break
+                ps.append((p, Cru(os.path.basename(p)))); p = os.path.dirname(p)
+        for i, (p, n) in enumerate(reversed(ps)):
+            if i: self.migalhas.pack_start(imagem(["pan-end-symbolic", "go-next-symbolic"], 12), False, False, 0)
+            b = classe(Gtk.Button(), "migalha", *(["atual"] if i == len(ps) - 1 else [])); b.add(rot(n, ellipsize=Pango.EllipsizeMode.END, max_width_chars=26)); b.connect("clicked", lambda _, p=p: self.ir(p)); self.migalhas.pack_start(b, False, False, 0)
+        self.migalhas.show_all(); GLib.idle_add(lambda: (a := self.r_mig.get_hadjustment()).set_value(a.get_upper()) and False)
+    def digitar_endereco(self):
+        if self.especial(): return
+        self.e_end.set_text(self.local); self.trilha.set_visible_child_name("campo"); self.e_end.grab_focus()
+    # ---------- mostrar ----------
+    def guardar(self, **k): [setattr(self, a, b) for a, b in k.items()]; gravar_config(arquivos={"modo": self.modo, "tam": self.tam, "ocultos": self.ocultos, "ordem": self.ordem, "desc": self.desc})
+    def trocar_modo(self): s = self.escolhidos(); self.guardar(modo="lista" if self.modo == "grade" else "grade"); self.mostrar(); self.selecionar(s)
+    def ordenar(self, k): self.guardar(desc=not self.desc if k == self.ordem else k in ("tam", "data"), ordem=k); s = self.escolhidos(); self.mostrar(); self.selecionar(s)
+    def mudou(self):
+        """Algo mudou na pasta: espera um instante para não reler a cada arquivo de uma cópia grande."""
+        if not self.pendente: self.pendente = GLib.timeout_add(450, lambda: (setattr(self, "pendente", 0), self.recarregar()) and False)
+    def recarregar(self, topo=False):
+        self.vez += 1; vez, l, q, oc = self.vez, self.local, self.busca.get_text().strip(), self.ocultos
+        if l == COMPUTADOR: self.computador(); return
+        def fio():
+            erro = None; r = []
+            try:
+                if l == LIXEIRA: r = [i for a, _, v in na_lixeira() if (i := ficha(a, os.path.dirname(v), os.path.basename(v) or None))]
+                elif len(q) > 0: r = self.procurar(l, simples(q), oc, vez)
+                else: r = ler_pasta(l, oc)
+            except GLib.Error as e: erro = e.message
+            GLib.idle_add(self.chegou, vez, r, erro, topo)
+        threading.Thread(target=fio, daemon=True).start()
+    def procurar(self, l, q, ocultos, vez):
+        ps, r = q.split(), []
+        for d, ds, fs in os.walk(l):
+            if vez != self.vez or len(r) >= 1000: break
+            if not ocultos: ds[:] = [x for x in ds if not x.startswith(".")]; fs = [x for x in fs if not x.startswith(".")]
+            for n in ds + fs:
+                if all(p in simples(n) for p in ps) and (i := ficha(os.path.join(d, n), "" if d == l else os.path.relpath(d, l))): r.append(i)
+        return r
+    def chegou(self, vez, r, erro, topo):
+        if vez != self.vez or not self.get_realized(): return False
+        antes = self.escolhidos(); y = 0 if topo else self.rolagem().get_value()
+        if erro and self.local.startswith("/") and not os.path.isdir(self.local): self.ir(CASA); return False
+        self.itens = r; self.mostrar(); alvo = self.marcar or ([] if topo else antes); self.marcar = None; self.selecionar(alvo, bool(alvo and topo)); y = self.onde_scroll.pop(self.local, 0) if topo else y
+        if y: GLib.timeout_add(30, lambda: self.rolagem().set_value(y) and False)
+        return False
+    def pix(self, ic, tam, pasta_=False):
+        k = (ic.to_string() if ic else "", tam)
+        if k not in self.cache:
+            t = Gtk.IconTheme.get_default(); i = (ic and t.lookup_by_gicon(ic, tam, Gtk.IconLookupFlags.FORCE_SIZE)) or t.lookup_icon("folder" if pasta_ else "text-x-generic", tam, Gtk.IconLookupFlags.FORCE_SIZE)
+            try: self.cache[k] = i.load_icon() if i else None
+            except GLib.Error: self.cache[k] = None
+        return self.cache[k]
+    def mostrar(self):
+        ch = {"nome": lambda i: natural(i.nome), "tam": lambda i: i.tam, "data": lambda i: i.data, "tipo": lambda i: i.tipo}[self.ordem]; r = sorted(self.itens, key=lambda i: natural(i.nome)); r.sort(key=ch, reverse=self.desc); r.sort(key=lambda i: not i.pasta); fotos = []
+        for w in (self.grade, self.tabela): w.set_model(None)
+        self.m.clear(); lx = self.especial() or bool(self.busca.get_text().strip())
+        for i in r:
+            n = i.nome if len(i.nome) <= 46 else i.nome[:30] + "…" + i.nome[-12:]; inteiro = i.nome + (f"   ·   {i.onde}" if i.onde else ""); it = self.m.append([n, self.pix(i.icone, self.tam, i.pasta), i.caminho, i.pasta, i.tam, i.data, inteiro, self.pix(i.icone, 22, i.pasta), i.tipo if self.local != LIXEIRA else i.onde])
+            if i.tipo.startswith("image/"): fotos.append((it, i))
+        self.grade.set_item_width(max(110, self.tam + 24)); self.cel_icone.set_property("height", self.tam + 6)
+        for w in (self.grade, self.tabela): w.set_model(self.m)
+        for k, c in self.cols.items(): c.set_sort_indicator(k == self.ordem); c.set_sort_order(Gtk.SortType.DESCENDING if self.desc else Gtk.SortType.ASCENDING)
+        self.cols["tipo"].set_title("Veio de" if self.local == LIXEIRA else "Tipo"); self.b_esvaziar.set_sensitive(bool(r)); f = self.b_modo.get_child(); f.set_from_icon_name("view-grid-symbolic" if self.modo == "lista" else "view-list-symbolic", Gtk.IconSize.BUTTON); f.set_pixel_size(17)
+        if r: self.pilha.set_visible_child_name(self.modo); not self.busca.has_focus() and not self.e_end.has_focus() and self.vista().grab_focus()
+        else: self.t_vazio.set_text("Nada encontrado." if lx and self.local != LIXEIRA else "A Lixeira está vazia." if self.local == LIXEIRA else "Esta pasta está vazia."); self.pilha.set_visible_child_name("vazio")
+        self.contar(); vez = self.vez
+        def minis():
+            for it, i in fotos:
+                if vez != self.vez: return
+                x = miniatura(i.caminho, i.data, self.tam)
+                if x: GLib.idle_add(lambda it=it, x=x, c=i.caminho: self.m.iter_is_valid(it) and self.m[it][2] == c and self.m.set_value(it, 1, x) and False)
+        self.vez = vez = self.vez + 1
+        if fotos: threading.Thread(target=minis, daemon=True).start()
+    def caminhos(self): return self.grade.get_selected_items() if self.modo == "grade" else self.tabela.get_selection().get_selected_rows()[1]
+    def escolhidos(self): return [] if self.local == COMPUTADOR else [self.m[p][2] for p in self.caminhos()]
+    def selecionar(self, ps, ver=False):
+        ps = set(ps); prim = None; s = self.tabela.get_selection(); (self.grade.unselect_all if self.modo == "grade" else s.unselect_all)()
+        if not ps: return
+        for l in self.m:
+            if l[2] in ps: (self.grade.select_path if self.modo == "grade" else s.select_path)(l.path); prim = prim or l.path
+        if prim: (self.grade.set_cursor(prim, None, False), self.grade.scroll_to_path(prim, False, 0, 0)) if self.modo == "grade" and ver else self.tabela.scroll_to_cell(prim, None, False, 0, 0) if ver and self.modo == "lista" else None
+    def contar(self):
+        if self.local == COMPUTADOR: self.pe.set_text(""); return
+        s = [self.m[p] for p in self.caminhos()]; n = len(self.m); t = "1 item" if n == 1 else f"{n} itens"; self.b_restaurar.set_sensitive(bool(s))
+        if s: b = sum(l[4] for l in s if not l[3]); t = ("1 selecionado" if len(s) == 1 else f"{len(s)} selecionados") + (f" ({medida(b)})" if b else "")
+        elif self.local.startswith("/"):
+            try: x = os.statvfs(self.local); t = T(t) + "   ·   " + T(f"{medida(x.f_bavail*x.f_frsize)} livres")
+            except OSError: pass
+        self.pe.set_text(t)
+    def computador(self):
+        self.itens = []; self.m.clear(); [w.destroy() for w in self.pc.get_children()]; self.pc.add(rot("Computador", "titulo")); f = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=12, row_spacing=12, max_children_per_line=3, min_children_per_line=2, homogeneous=True); self.pc.add(f)
+        for p, n, ic in [("/", "Disco do sistema", "drive-harddisk")] + [(p, Cru(n), "drive-removable-media") for p, n in montados()]:
+            try: x = os.statvfs(p); tot, liv = x.f_blocks*x.f_frsize, x.f_bavail*x.f_frsize
+            except OSError: continue
+            b = classe(Gtk.Button(), "cartao", "disco"); h = Gtk.Box(spacing=14); b.add(h); h.pack_start(imagem([ic, "drive-harddisk"], 46), False, False, 0); v = Gtk.Box(orientation=1, spacing=6, valign=Gtk.Align.CENTER); h.pack_start(v, True, True, 0); v.add(rot(n, "nome", ellipsize=Pango.EllipsizeMode.END)); v.add(Gtk.ProgressBar(fraction=min(1, 1 - liv/tot) if tot else 0)); v.add(rot(f"{medida(liv)} livres de {medida(tot)}", "suave")); b.connect("clicked", lambda _, p=p: self.ir(p)); f.add(b)
+        self.pc.add(rot("Suas pastas", "subtitulo")); g = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=10, row_spacing=10, max_children_per_line=6, min_children_per_line=3, homogeneous=True); self.pc.add(g)
+        for l, b in self.nav.items():
+            if not l.startswith("/") or l in dict(montados()): continue
+            n = b.get_child().get_children(); x = classe(Gtk.Button(), "cartao", "disco"); v = Gtk.Box(orientation=1, spacing=8); x.add(v); im = Gtk.Image.new_from_icon_name(n[0].get_icon_name()[0] or "folder", Gtk.IconSize.DIALOG); im.set_pixel_size(48); v.add(im); v.add(rot(Cru(n[1].get_text()), x=.5, ellipsize=Pango.EllipsizeMode.END)); x.connect("clicked", lambda _, l=l: self.ir(l)); g.add(x)
+        self.pc.show_all(); self.pilha.set_visible_child_name("computador"); self.contar()
+    # ---------- ações ----------
+    def abrir_item(self, p, pasta_):
+        if self.local == LIXEIRA: self.propriedades(); return
+        if pasta_: self.ir(p); return
+        if p.endswith(".desktop"):
+            try: abrir_app(Gio.DesktopAppInfo.new_from_filename(p)); return
+            except TypeError: pass
+        try: Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(p).get_uri(), self.get_display().get_app_launch_context())
+        except GLib.Error: avisar("Nenhum programa abre este tipo de arquivo.", Cru(os.path.basename(p)), self)
+    def abrir_escolhidos(self):
+        s = [(self.m[p][2], self.m[p][3]) for p in self.caminhos()]
+        if len(s) == 1: self.abrir_item(*s[0]); return
+        if len(s) > 12 and not confirmar(self, f"Abrir {len(s)} itens de uma vez?", "", "Abrir"): return
+        for p, d in s: self.abrir_aba(p, False) if d else self.abrir_item(p, d)
+    def abrir_com(self):
+        p = self.escolhidos()[0]; d = Gtk.AppChooserDialog.new(self, Gtk.DialogFlags.MODAL, Gio.File.new_for_path(p)); d.set_title(T("Abrir com")); w = d.get_widget(); w.set_show_all(False); w.set_show_other(True); sempre = Gtk.CheckButton(label="Usar sempre para este tipo de arquivo", margin=10); d.get_content_area().add(sempre); sempre.show(); r = d.run(); a = d.get_app_info(); s = sempre.get_active(); d.destroy()
+        if r != Gtk.ResponseType.OK or not a: return
+        t = Gio.File.new_for_path(p).query_info("standard::content-type", 0, None).get_content_type()
+        try: s and a.set_as_default_for_type(t); a.launch([Gio.File.new_for_path(p)], None)
+        except GLib.Error as e: avisar("Não foi possível abrir.", e.message, self)
+    def para_area(self, cortar):
+        """Copiar e recortar no formato que os outros programas entendem."""
+        ps = self.escolhidos()
+        if not ps or self.local == LIXEIRA: return
+        self.cortados = set(ps) if cortar else set(); us = [Gio.File.new_for_path(p).get_uri() for p in ps]; self.area = us, cortar
+        if not hasattr(self, "dono"):
+            self.dono = Gtk.Invisible(); self.dono.connect("selection-get", self.dar); self.dono.connect("selection-clear-event", lambda *_: (self.cortados.clear(), self.vista().queue_draw()) and False)
+            for n, a in enumerate(("x-special/gnome-copied-files", "text/uri-list", "UTF8_STRING", "text/plain")): Gtk.selection_add_target(self.dono, Gdk.SELECTION_CLIPBOARD, Gdk.Atom.intern(a, False), n)
+        Gtk.selection_owner_set(self.dono, Gdk.SELECTION_CLIPBOARD, Gtk.get_current_event_time()); self.vista().queue_draw()
+    def dar(self, _w, d, info, _t):
+        us, cortar = self.area
+        if info == 0: d.set(COPIADOS, 8, (("cut" if cortar else "copy") + "\n" + "\n".join(us)).encode())
+        elif info == 1: d.set_uris(us)
+        else: d.set_text("\n".join(Gio.File.new_for_uri(u).get_path() for u in us), -1)
+    def tem_area(self): return any(Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_is_target_available(Gdk.Atom.intern(a, False)) for a in ("x-special/gnome-copied-files", "text/uri-list"))
+    def colar(self, onde=None):
+        onde = onde or self.local; c = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); d = c.wait_for_contents(COPIADOS); mover = False
+        if d and d.get_data(): v, *us = d.get_data().decode("utf-8", "replace").strip("\0\n ").split("\n"); mover = v == "cut"
+        else: us = c.wait_for_uris() or []
+        ps = [p for u in us if (p := Gio.File.new_for_uri(u.strip()).get_path())]
+        if ps and onde.startswith("/"): self.levar(ps, onde, mover); mover and c.clear()
+    def levar(self, ps, onde, mover, fim=None):
+        if self.op: avisar("Aguarde o fim da operação.", "", self); return
+        if not os.access(onde, os.W_OK): avisar("Você não pode gravar nesta pasta.", "Escolha outra, como a sua pasta de Documentos.", self); return
+        sempre = [None]
+        def perguntar(alvo):
+            if sempre[0]: return sempre[0]
+            r, ev = [None], threading.Event()
+            def x():
+                d = Caixa(f"Já existe “{os.path.basename(alvo)}” aqui.", "O que fazer com ele?", ("dialog-warning",), self, 520); t = Gtk.CheckButton(label="Fazer o mesmo com os próximos"); d.corpo.add(t); [d.add_button(a, b) for a, b in (("Cancelar", 0), ("Pular", 2), ("Substituir", 3))]; classe(d.add_button("Manter os dois", 1), "suggested-action"); d.set_default_response(1); d.show_all(); v = d.run(); r[0] = {1: "ambos", 2: "pular", 3: "trocar"}.get(v); sempre[0] = r[0] if t.get_active() else None; d.destroy(); ev.set(); return False
+            GLib.idle_add(x); ev.wait(); return r[0]
+        ult = [0]
+        def andar(f, n):
+            if time.monotonic() - ult[0] > .08: ult[0] = time.monotonic(); GLib.idle_add(lambda: (self.barra.set_fraction(max(0, min(1, f))), self.t_anda.set_text(Cru(n))) and False)
+        self.trabalhar(Operacao(ps, onde, mover, perguntar, andar), "Não foi possível mover tudo." if mover else "Não foi possível copiar tudo.", fim)
+    def trabalhar(self, op, falha, fim=None):
+        self.op = op; self.barra.set_fraction(0); self.t_anda.set_text("Preparando..."); vis = GLib.timeout_add(350, lambda: self.op is op and self.anda.show() and False)
+        def acabou():
+            self.op = None; self.anda.hide(); op.erros and avisar(falha, Cru("\n".join(op.erros[:4]) + (f"\n… +{len(op.erros) - 4}" if len(op.erros) > 4 else "")), self); self.marcar = [p for p in op.feitos if os.path.dirname(p) == self.local] or None; fim and fim(op); self.recarregar(); self.cortados.clear(); return False
+        threading.Thread(target=lambda: (op.rodar(), GLib.idle_add(acabou)), daemon=True).start()
+    def largar(self, d, l, cx=None, t=0):
+        ps = [p for u in d.get_uris() or [] if (p := Gio.File.new_for_uri(u).get_path())]
+        if not ps or self.op: return
+        if l == LIXEIRA: GLib.idle_add(lambda: self.jogar_fora(ps) and False); return
+        try: mesmo = os.stat(ps[0]).st_dev == os.stat(l).st_dev
+        except OSError: return
+        copia = Gtk.get_current_event_state()[1] & Gdk.ModifierType.CONTROL_MASK or not mesmo          # no mesmo disco, arrastar move; entre discos, copia
+        GLib.idle_add(lambda: self.levar(ps, l, not copia) and False)
+    def pasta_sob(self, w, x, y):
+        r = w.get_dest_item_at_pos(x, y) if isinstance(w, Gtk.IconView) else w.get_dest_row_at_pos(x, y) if isinstance(w, Gtk.TreeView) else None; l = self.m[r[0]] if r and r[0] else None; return l if l and l[3] else None
+    def arrastando(self, w, cx, x, y, t):
+        l = self.pasta_sob(w, x, y) if self.local.startswith("/") else None
+        if isinstance(w, Gtk.IconView): w.set_drag_dest_item(l.path if l else None, Gtk.IconViewDropPosition.DROP_INTO)
+        else: w.set_drag_dest_row(l.path if l else None, Gtk.TreeViewDropPosition.INTO_OR_BEFORE)
+        Gdk.drag_status(cx, (Gdk.DragAction.MOVE if cx.get_actions() & Gdk.DragAction.MOVE else Gdk.DragAction.COPY) if self.local.startswith("/") else 0, t); return True
+    def soltaram(self, w, cx, x, y, d, _i, t):
+        w.stop_emission_by_name("drag-data-received"); l = self.pasta_sob(w, x, y); onde = l[2] if l else self.local; Gtk.drag_finish(cx, True, False, t)
+        if onde.startswith("/"): self.largar(d, onde)
+    def jogar_fora(self, ps=None):
+        ps = ps or self.escolhidos()
+        if self.local == LIXEIRA and ps: self.apagar_de_vez(ps); return
+        ruins = []
+        for p in ps:
+            try: Gio.File.new_for_path(p).trash(None)
+            except GLib.Error as e: ruins.append((p, e.message))
+        if ruins and confirmar(self, "A Lixeira não aceitou estes itens. Apagar de vez?", Cru("\n".join(os.path.basename(p) for p, _ in ruins[:5])), "Apagar", "destructive-action", ("dialog-warning",)): self.apagar_ja([p for p, _ in ruins])
+        self.montar_lado(); self.recarregar()
+    def apagar_de_vez(self, ps=None):
+        ps = ps or self.escolhidos()
+        if ps and confirmar(self, "Apagar 1 item de vez?" if len(ps) == 1 else f"Apagar {len(ps)} itens de vez?", "Não há como recuperar depois.", "Apagar", "destructive-action", ("dialog-warning",)): self.apagar_ja(ps)
+    def apagar_ja(self, ps):
+        fichas = {a: f for a, f, _ in na_lixeira()} if self.local == LIXEIRA else {}
+        class Apagar:
+            erros, feitos, c = [], [], Gio.Cancellable()
+            def rodar(o):
+                o.erros = []
+                for p in ps:
+                    if o.c.is_cancelled(): break
+                    try: apagar(p); p in fichas and os.path.exists(fichas[p]) and os.unlink(fichas[p])
+                    except OSError as e: o.erros.append(f"{os.path.basename(p)}: {e.strerror}")
+        self.trabalhar(Apagar(), "Não foi possível apagar tudo.", lambda _: self.montar_lado())
+    def esvaziar(self):
+        ps = [a for a, _, _ in na_lixeira()]
+        if ps and confirmar(self, "Esvaziar a Lixeira?", "Os arquivos dela são apagados de vez.", "Esvaziar", "destructive-action", ("user-trash",)): self.apagar_ja(ps)
+    def restaurar(self):
+        s = set(self.escolhidos()); erros = []
+        for a, f, v in na_lixeira():
+            if a not in s: continue
+            v = v or os.path.join(CASA, os.path.basename(a))
+            try: os.makedirs(os.path.dirname(v), exist_ok=True); shutil.move(a, livre(v)); os.path.exists(f) and os.unlink(f)
+            except (OSError, shutil.Error) as e: erros.append(f"{os.path.basename(v)}: {getattr(e, 'strerror', None) or e}")
+        erros and avisar("Não foi possível restaurar tudo.", Cru("\n".join(erros[:4])), self); self.montar_lado(); self.recarregar()
+    def perguntar(self, titulo, valor, botao, stem=False):
+        d = Caixa(titulo, "", ("document-edit", "text-editor"), self).botoes("Cancelar", botao); e = Gtk.Entry(text=valor, activates_default=True, width_chars=40); d.corpo.add(e); d.show_all(); e.grab_focus()
+        n = len(os.path.splitext(valor)[0]) if stem else -1; GLib.idle_add(lambda: e.select_region(0, n) and False); r = d.run(); t = e.get_text().strip(); d.destroy(); return t if r == 1 else None
+    def renomear(self):
+        ps = self.escolhidos()
+        if len(ps) != 1 or self.local == LIXEIRA: return
+        p = ps[0]; v = os.path.basename(p); n = self.perguntar("Novo nome", v, "Renomear", not os.path.isdir(p))
+        if not n or n == v: return
+        novo = os.path.join(os.path.dirname(p), n)
+        if not nome_bom(n) or os.path.lexists(novo) and not (n.casefold() == v.casefold() and os.path.samefile(p, novo)): avisar("Este nome não pode ser usado.", "Já existe um item com ele ou há um caractere inválido.", self); return
+        try: os.rename(p, novo); self.marcar = [novo]; self.recarregar()
+        except OSError as e: avisar("Não foi possível renomear.", e.strerror or "", self)
+    def novo(self, tipo):
+        if not self.local.startswith("/"): return
+        base = os.path.basename(livre(os.path.join(self.local, T("Nova pasta") if tipo == "pasta" else T("Novo texto") + ".txt"))); n = self.perguntar("Nova pasta" if tipo == "pasta" else "Novo texto", base, "Criar", tipo != "pasta")
+        if n is None: return
+        p = os.path.join(self.local, n)
+        if not nome_bom(n) or os.path.lexists(p): avisar("Este nome não pode ser usado.", "Já existe um item com ele ou há um caractere inválido.", self); return
+        try: os.mkdir(p) if tipo == "pasta" else open(p, "x").close(); self.marcar = [p]; self.recarregar()
+        except OSError as e: avisar("Não foi possível criar.", e.strerror or "", self)
+    def compactar(self):
+        ps = self.escolhidos(); alvo = livre(os.path.join(self.local, (os.path.splitext(os.path.basename(ps[0]))[0] if len(ps) == 1 else os.path.basename(self.local) or "kairo") + ".zip")); jan = self
+        class Zip:
+            erros, feitos, c = [], [], Gio.Cancellable()
+            def rodar(o):
+                o.erros = []; o.feitos = []; tot = max(1, sum(tamanho(p, o.c.is_cancelled) for p in ps)); fez = 0
+                try:
+                    with zipfile.ZipFile(alvo + ".parte", "x", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+                        for p in ps:
+                            raiz = os.path.dirname(p); todos = [p] if not os.path.isdir(p) or os.path.islink(p) else [os.path.join(d, n) for d, ds, fs in os.walk(p) for n in fs + ([""] if not fs and not ds else [])]
+                            for f in todos:
+                                if o.c.is_cancelled(): raise Parou
+                                if os.path.islink(f.rstrip("/")) and not os.path.exists(f): continue
+                                z.write(f, os.path.relpath(f, raiz) + ("/" if f.endswith("/") else "")); fez += os.path.getsize(f); GLib.idle_add(lambda x=fez/tot, n=os.path.basename(f): (jan.barra.set_fraction(min(1, x)), jan.t_anda.set_text(Cru(n))) and False)
+                    os.rename(alvo + ".parte", alvo); o.feitos = [alvo]
+                except (OSError, ValueError, Parou) as e:
+                    if os.path.exists(alvo + ".parte"): os.unlink(alvo + ".parte")
+                    isinstance(e, Parou) or o.erros.append(getattr(e, "strerror", None) or str(e))
+        self.trabalhar(Zip(), "Não foi possível compactar.")
+    def extrair(self):
+        p = self.escolhidos()[0]; n = os.path.basename(p); fim = next(x for x in sorted(PACOTES, key=len, reverse=True) if n.lower().endswith(x)); alvo = livre(os.path.join(self.local, n[:-len(fim)] or n)); jan = self
+        class Tirar:
+            erros, feitos, c = [], [], Gio.Cancellable()
+            def rodar(o):
+                o.erros = []; o.feitos = []
+                try:
+                    os.mkdir(alvo); GLib.idle_add(lambda: jan.t_anda.set_text(Cru(n)) and False)
+                    x = subprocess.Popen([shutil.which("bsdtar") or "tar", "-xkf", p, "-C", alvo], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace"); l = []; threading.Thread(target=lambda: l.append(x.stderr.read()[-300:]), daemon=True).start()
+                    while x.poll() is None:
+                        if o.c.is_cancelled(): x.kill(); x.wait(); break
+                        GLib.idle_add(lambda: jan.barra.pulse() and False); time.sleep(.15)
+                    if o.c.is_cancelled() or x.returncode and not os.listdir(alvo): apagar(alvo); o.c.is_cancelled() or o.erros.append((l or [""])[0].strip().split("\n")[-1])
+                    else: o.feitos = [alvo]; x.returncode and o.erros.append(T("Alguns arquivos podem ter ficado de fora."))
+                except OSError as e: o.erros.append(e.strerror or str(e))
+        self.trabalhar(Tirar(), "Não foi possível extrair tudo.")
+    def propriedades(self):
+        ps = self.escolhidos() or ([self.local] if self.local.startswith("/") else [])
+        if not ps: return
+        p = ps[0]; um = len(ps) == 1
+        try: s = os.stat(p) if os.path.exists(p) else os.lstat(p); i = Gio.File.new_for_path(p).query_info(ATRIB, 0 if os.path.exists(p) else SEM_ELO, None)
+        except (OSError, GLib.Error) as e: avisar("Não foi possível ler este item.", str(e), self); return
+        d = Caixa(Cru(os.path.basename(p) or p) if um else f"{len(ps)} itens", "", ("document-properties", "dialog-information"), self, 480); g = Gtk.Grid(column_spacing=18, row_spacing=9); d.corpo.add(g); tm = rot("calculando...")
+        l = [("Tipo", "Pasta" if os.path.isdir(p) else Cru(Gio.content_type_get_description(i.get_content_type())))] if um else []; l += [("Local", Cru(os.path.dirname(p))), ("Tamanho", tm)]
+        if um: l += [("Modificado", Cru(time.strftime("%c", time.localtime(s.st_mtime)))), ("Permissões", Cru(stat.filemode(s.st_mode)))] + ([("Aponta para", Cru(os.readlink(p)))] if os.path.islink(p) else [])
+        for y, (n, v) in enumerate(l): g.attach(rot(n, "suave"), 0, y, 1, 1); g.attach(v if isinstance(v, Gtk.Widget) else rot(v, wrap=True, max_width_chars=38, selectable=True, wrap_mode=Pango.WrapMode.WORD_CHAR), 1, y, 1, 1)
+        if um and stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid() and self.local != LIXEIRA:
+            x = Gtk.CheckButton(label="Pode ser executado como programa", active=bool(s.st_mode & 0o100)); d.corpo.add(x)
+            def mudar(w):
+                try: os.chmod(p, (os.stat(p).st_mode | 0o110) if w.get_active() else os.stat(p).st_mode & ~0o111)
+                except OSError as e: avisar("Não foi possível mudar.", e.strerror or "", d)
+            x.connect("toggled", mudar)
+        vivo = [True]; threading.Thread(target=lambda: (t := sum(tamanho(x, lambda: not vivo[0]) for x in ps), GLib.idle_add(lambda: vivo[0] and tm.set_text(medida(t)) and False)), daemon=True).start()
+        classe(d.add_button("OK", 1), "suggested-action"); d.set_default_response(1); d.show_all(); d.connect("response", lambda w, _: (vivo.__setitem__(0, False), w.destroy()))
+    def papel(self, p):
+        gravar_config(papel=p); aplicar_tema(); avisar_shell()
+    def atalho_mesa(self, ps):
+        for p in ps:
+            try: os.symlink(p, livre(os.path.join(pasta("mesa"), os.path.basename(p))))
+            except OSError as e: avisar("Não foi possível criar.", e.strerror or "", self)
+    # ---------- menus e teclas ----------
+    def menu(self, itens, e=None, b=None):
+        m = classe(Gtk.Menu(), "menu-arquivos")
+        for it in itens:
+            if it is None: m.append(Gtk.SeparatorMenuItem()); continue
+            t, f, *r = it
+            if isinstance(f, list): i = Gtk.MenuItem(label=t); s = Gtk.Menu(); i.set_submenu(s); [s.append(x) for x in f]
+            elif r and isinstance(r[0], bool): i = Gtk.CheckMenuItem(label=t, active=r[0]); i.connect("toggled", lambda _, f=f: f())
+            else: i = Gtk.MenuItem(label=t); i.connect("activate", lambda _, f=f: f())
+            r and r[-1] is None and i.set_sensitive(False); m.append(i)
+        m.show_all(); m.attach_to_widget(self); m.popup_at_pointer(e) if e else m.popup_at_widget(b, Gdk.Gravity.SOUTH_EAST, Gdk.Gravity.NORTH_EAST, Gtk.get_current_event())
+    def rotulos_ordem(self):
+        r = []; g = None
+        for k, t in (("nome", "Nome"), ("data", "Modificado"), ("tipo", "Tipo"), ("tam", "Tamanho")): i = Gtk.RadioMenuItem(label=T(t), group=g); g = g or i; i.set_active(k == self.ordem); i.connect("activate", lambda w, k=k: w.get_active() and k != self.ordem and self.ordenar(k)); r.append(i)
+        i = Gtk.CheckMenuItem(label="Inverter a ordem", active=self.desc); i.connect("toggled", lambda *_: self.ordenar(self.ordem)); return r + [Gtk.SeparatorMenuItem(), i]
+    def menu_opcoes(self):
+        d = self.local.startswith("/"); fav = d and self.local in self.favoritos()
+        self.menu([*([("Nova pasta", lambda: self.novo("pasta")), ("Novo texto", lambda: self.novo("texto")), None] if d else []), ("Nova aba", self.abrir_aba), ("Nova janela", lambda: abrir("kairo-arquivos", self.local)), ("Ordenar por", self.rotulos_ordem()), ("Ícones maiores", lambda: self.zoom(1)), ("Ícones menores", lambda: self.zoom(-1)), ("Mostrar arquivos ocultos", self.alternar_ocultos, self.ocultos), *([None, ("Tirar dos favoritos" if fav else "Pôr nos favoritos", lambda: self.favoritar(self.local, not fav)), ("Abrir terminal aqui", self.terminal), ("Propriedades", lambda: (self.selecionar([]), self.propriedades()))] if d else [])], b=self.b_mais)
+    def terminal(self): abrir("xfce4-terminal", "--working-directory=" + self.local)
+    def alternar_ocultos(self): self.guardar(ocultos=not self.ocultos); self.recarregar()
+    def zoom(self, n):
+        i = max(0, min(len(TAMANHOS) - 1, TAMANHOS.index(self.tam) + n))
+        if TAMANHOS[i] != self.tam: self.guardar(tam=TAMANHOS[i], modo="grade"); self.mostrar()
+    def clicou(self, w, e):
+        if e.button in (8, 9) and e.type == Gdk.EventType.BUTTON_PRESS: (self.voltar if e.button == 8 else self.avancar)(); return True
+        if e.button == 2 and e.type == Gdk.EventType.BUTTON_PRESS and w in (self.grade, self.tabela):          # botão do meio numa pasta: nova aba
+            c = w.get_path_at_pos(int(e.x), int(e.y)); c = c[0] if isinstance(c, tuple) else c
+            if c and self.m[c][3] and self.local != LIXEIRA: self.abrir_aba(self.m[c][2], False); return True
+        if e.button != 3 or e.type != Gdk.EventType.BUTTON_PRESS: return False
+        c = w.get_path_at_pos(int(e.x), int(e.y)) if w in (self.grade, self.tabela) else None; c = c[0] if isinstance(c, tuple) else c
+        if c and c not in self.caminhos(): self.selecionar([self.m[c][2]])
+        elif not c: self.selecionar([])
+        self.contexto(e); return True
+    def contexto(self, e=None):
+        ps = self.escolhidos(); um = len(ps) == 1; cola = [] if self.tem_area() else [None]
+        if self.local == LIXEIRA: l = [("Restaurar", self.restaurar), ("Apagar de vez", self.apagar_de_vez), None, ("Propriedades", self.propriedades)] if ps else [("Esvaziar a Lixeira...", self.esvaziar, *([] if self.itens else [None]))]
+        elif ps:
+            p = ps[0]; d = os.path.isdir(p); t = "" if d or not um else next((x[8] for x in self.m if x[2] == p), "")
+            l = [("Abrir", self.abrir_escolhidos), *([("Abrir em nova aba", lambda: self.abrir_aba(p)), ("Abrir em nova janela", lambda: abrir("kairo-arquivos", p))] if um and d else []), *([("Abrir com...", self.abrir_com)] if um and not d else []), *([("Abrir a pasta dele", lambda: (setattr(self, "marcar", [p]), self.ir(os.path.dirname(p))))] if um and os.path.dirname(p) != self.local else []), None, ("Recortar", lambda: self.para_area(True)), ("Copiar", lambda: self.para_area(False)), *([("Colar nesta pasta", lambda: self.colar(p), *cola)] if um and d else []), None,
+                 *([("Renomear...", self.renomear)] if um else []), ("Compactar", self.compactar), *([("Extrair aqui", self.extrair)] if um and p.lower().endswith(PACOTES) else []), ("Criar atalho na área de trabalho", lambda: self.atalho_mesa(ps)), *([("Usar como papel de parede", lambda: self.papel(p))] if t.startswith("image/") else []), *([("Pôr nos favoritos", lambda: self.favoritar(p, True))] if um and d and p not in self.favoritos() else []), None, ("Mover para a Lixeira", self.jogar_fora), None, ("Propriedades", self.propriedades)]
+        else: l = [("Nova pasta", lambda: self.novo("pasta")), ("Novo texto", lambda: self.novo("texto")), None, ("Colar", self.colar, *cola), ("Selecionar tudo", self.tudo), None, ("Ordenar por", self.rotulos_ordem()), ("Mostrar arquivos ocultos", self.alternar_ocultos, self.ocultos), None, ("Abrir terminal aqui", self.terminal), ("Propriedades", self.propriedades)]
+        self.menu(l, e, None if e else self.b_mais)
+    def tudo(self): self.grade.select_all() if self.modo == "grade" else self.tabela.get_selection().select_all()
+    def tecla(self, _, e):
+        n = Gdk.keyval_name(Gdk.keyval_to_lower(e.keyval)); st = e.state & Gtk.accelerator_get_default_mod_mask(); C, S, A = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.MOD1_MASK; d = self.local.startswith("/")
+        gerais = {(C, "l"): self.digitar_endereco, (C, "f"): self.busca.grab_focus, (C, "n"): lambda: abrir("kairo-arquivos", self.local), (C, "w"): self.fechar_aba, (C, "t"): self.abrir_aba, (C | S, "t"): self.reabrir_aba, (C, "Tab"): lambda: self.trocar_aba((self.aba + 1) % len(self.abas)), (C, "Page_Down"): lambda: self.trocar_aba((self.aba + 1) % len(self.abas)), (C | S, "iso_left_tab"): lambda: self.trocar_aba((self.aba - 1) % len(self.abas)), (C | S, "ISO_Left_Tab"): lambda: self.trocar_aba((self.aba - 1) % len(self.abas)), (C, "Page_Up"): lambda: self.trocar_aba((self.aba - 1) % len(self.abas)), **{(C, str(i)): (lambda i=i: self.trocar_aba(i - 1 if i < 9 else len(self.abas) - 1)) for i in range(1, 10)}, (A, "Left"): self.voltar, (A, "Right"): self.avancar, (A, "Up"): self.subir, (0, "F5"): lambda: (self.montar_lado(), self.recarregar()), (C, "h"): self.alternar_ocultos, (C | S, "n"): lambda: self.novo("pasta"), (C, "plus"): lambda: self.zoom(1), (C, "equal"): lambda: self.zoom(1), (C, "minus"): lambda: self.zoom(-1), (0, "F6"): self.digitar_endereco}
+        f = gerais.get((int(st), n)) or gerais.get((st, n))
+        if f: f(); return True
+        if isinstance(self.get_focus(), Gtk.Entry): return False
+        lista = {(C, "c"): lambda: self.para_area(False), (C, "x"): lambda: self.para_area(True), (C, "v"): lambda: d and self.colar(), (C, "a"): self.tudo, (0, "Delete"): self.jogar_fora, (S, "Delete"): self.apagar_de_vez, (0, "F2"): self.renomear, (0, "BackSpace"): self.voltar, (A, "Return"): self.propriedades, (0, "Menu"): self.contexto, (S, "F10"): self.contexto, (0, "Escape"): lambda: self.busca.set_text("") if self.busca.get_text() else self.selecionar([])}
+        f = self.local != COMPUTADOR and (lista.get((int(st), n)) or lista.get((st, n)))
+        if f: f(); return True
+        if n == "Return" and not st and self.vista().has_focus() and self.escolhidos(): self.abrir_escolhidos(); return True
+        if d and st in (0, S) and e.string and e.string.isprintable() and n not in ("space",): self.busca.grab_focus_without_selecting(); self.busca.set_position(-1); return self.busca.event(e)          # digitar já procura
+        return False
+    def fechar(self, *_):
+        if self.op: avisar("Aguarde o fim da operação.", "Fechar agora deixaria a cópia pela metade.", self); return True
+        return False
+    def saiu(self, *_):
+        self.vez += 1; [self.monitor.disconnect(s) for s in self.sinais]; self.vigia and self.vigia.cancel(); Gtk.main_quit()
+
+def servico():
+    """Atende os programas que pedem "mostrar na pasta" (org.freedesktop.FileManager1)."""
+    I = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.FileManager1">' + "".join(f'<method name="{m}"><arg type="as" direction="in"/><arg type="s" direction="in"/></method>' for m in ("ShowFolders", "ShowItems", "ShowItemProperties")) + "</interface></node>").interfaces[0]
+    laco = GLib.MainLoop(); fim = [GLib.timeout_add_seconds(30, laco.quit)]
+    def chamada(_c, _s, _o, _i, m, p, inv):
+        for u in p.unpack()[0][:10]:
+            if u.startswith("file://"): abrir("kairo-arquivos", *(["--mostrar"] if m != "ShowFolders" else []), u)
+        inv.return_value(None); GLib.source_remove(fim[0]); fim[0] = GLib.timeout_add_seconds(30, laco.quit)
+    Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.FileManager1", 0, lambda c, _: c.register_object("/org/freedesktop/FileManager1", I, chamada, None, None), None, lambda *_: laco.quit()); laco.run()
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["--servico"]: servico(); sys.exit()
+    import locale
+    try: locale.setlocale(locale.LC_ALL, "")
+    except locale.Error: pass
+    GLib.set_prgname("kairo-arquivos"); estilo(); marcar = None; mostrar_ = a[:1] == ["--mostrar"]; l = a[mostrar_] if len(a) > mostrar_ else CASA
+    if l.startswith("file://"): l = Gio.File.new_for_uri(l).get_path() or CASA
+    if mostrar_ or l.startswith("/") and os.path.isfile(l): marcar = [os.path.abspath(l)]; l = os.path.dirname(marcar[0])
+    Janela(l, marcar); GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()

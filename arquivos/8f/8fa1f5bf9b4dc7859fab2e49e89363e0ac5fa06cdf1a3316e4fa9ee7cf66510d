@@ -1,0 +1,74 @@
+"""Idioma das telas do Kairo. O código é escrito em português; aqui os textos são trocados na hora de aparecer.
+Dicionários em idiomas/<língua>.json: {"texto em português": "tradução"}. {} marca um pedaço que muda, como em "{} programas". Sem tradução, fica o português.
+Língua sem dicionário próprio usa o inglês. Para não traduzir um texto da pessoa (nome de arquivo, por exemplo), use Cru("...")."""
+import functools, json, os, re
+# código do sistema: nome na própria língua. A ordem é a das listas
+IDIOMAS = [("pt_BR", "Português (Brasil)"), ("pt_PT", "Português (Portugal)"), ("en_US", "English (United States)"), ("en_GB", "English (United Kingdom)"), ("es_ES", "Español (España)"), ("es_MX", "Español (México)"), ("fr_FR", "Français"), ("de_DE", "Deutsch"), ("it_IT", "Italiano"), ("nl_NL", "Nederlands"), ("pl_PL", "Polski"), ("ro_RO", "Română"), ("sv_SE", "Svenska"), ("tr_TR", "Türkçe"), ("el_GR", "Ελληνικά"), ("ru_RU", "Русский"), ("uk_UA", "Українська")]
+def do_ambiente():
+    l = next((os.environ[v] for v in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(v)), "pt_BR"); return l.split(".")[0]
+LINGUA = do_ambiente(); CURTA = {"pt": "pt", "es": "es", "C": "pt", "": "pt"}.get(LINGUA[:2] if LINGUA[:1] != "C" else "C", "en")
+class Cru(str): """Texto da pessoa: aparece como está."""
+_d, _m = {}, []
+def carregar(curta):
+    """Lê o dicionário e prepara os textos com pedaços que mudam, dos mais específicos para os mais gerais."""
+    global _d, _m
+    _d, _m = {}, []; T_.cache_clear()
+    if curta == "pt": return
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "idiomas", curta + ".json"), encoding="utf-8") as f: _d = json.load(f)
+    except (OSError, ValueError): return
+    for k, v in _d.items():
+        if "{}" in k: _m.append((sum(c.isalnum() for c in k), re.compile("(.*?)".join(map(re.escape, k.split("{}"))) + r"\Z", re.S), k.split("{}")[0], v))
+    _m.sort(key=lambda x: -x[0])
+def achar(n):
+    c = n[0].swapcase() + n[1:]          # "não foi possível" e "Não foi possível" são o mesmo texto
+    if n in _d: return _d[n]
+    if c in _d: r = _d[c]; return (r[0].upper() if n[0].isupper() else r[0].lower()) + r[1:]
+    for peso, r, ini, v in _m:
+        if ini and not n.startswith(ini): continue
+        m = r.match(n)
+        if not m or peso < 4 and not all(re.search(r"\d", x) for x in m.groups()): continue          # modelo curto, como "{} de {}", só vale para números
+        g = [T_(x) for x in m.groups()]; p = v.split("{}"); return "".join(a + b for a, b in zip(p, g + [""]*len(p)))
+@functools.lru_cache(4096)
+def T_(s):
+    n = s.strip()
+    if len(s) > 1200 or not any(c.isalpha() for c in n): return s
+    r = achar(n)
+    if r is None and n[0].isalpha():
+        r = achar(n[0].swapcase() + n[1:]); r = r and (r[0].upper() if n[0].isupper() else r[0].lower()) + r[1:]
+    if r is not None: return s.replace(n, r, 1)          # os espaços em volta continuam
+    if "\n" in n: return "\n".join(map(T_, s.split("\n")))
+    m = re.match(r"(.+?[.!?:]) (?=[A-ZÀ-Ú])(.+)", n, re.S)          # duas frases que o código juntou
+    if m and (a := T_(m[1]), b := T_(m[2])) != (m[1], m[2]): return a + " " + b
+    return s
+def T(s): return s if not _d or not isinstance(s, str) or isinstance(s, Cru) else Cru(T_(s))          # já traduzido: não passa duas vezes
+def marcado(s): return re.sub(r"(>|^)([^<>]+)(?=<|$)", lambda m: m[1] + T(m[2]), s) if _d and isinstance(s, str) else s
+def ligar(Gtk, Pango):
+    """Faz o GTK passar os textos por T(). Só liga quando o idioma pede."""
+    if CURTA == "pt" or getattr(Gtk, "_kairo", False): return
+    Gtk._kairo = True; carregar(CURTA); W = Gtk.Widget; CAMPOS = ("label", "title", "placeholder_text", "tooltip_text")
+    def nascer(cl):
+        antes = cl.__init__
+        def novo(self, *a, **k):
+            for c in CAMPOS:
+                if c in k: k[c] = T(k[c])
+            antes(self, *a, **k)
+        cl.__init__ = novo
+    # cada peça tem o seu próprio começo: trocar só o da classe-mãe não bastaria
+    for n in ("Box", "Button", "CheckButton", "ComboBoxText", "Dialog", "DrawingArea", "Entry", "EventBox", "Image", "Label", "LinkButton", "MenuButton", "MenuItem", "CheckMenuItem", "ProgressBar", "RadioButton", "Scale", "SearchEntry", "Switch", "ToggleButton", "Window"): nascer(getattr(Gtk, n))
+    def trocar(cl, nome, pos=0, f=T):
+        o = getattr(cl, nome)
+        def novo(self, *a, **k): a = list(a); len(a) > pos and a.__setitem__(pos, f(a[pos])); return o(self, *a, **k)
+        setattr(cl, nome, novo)
+    for cl, n in ((Gtk.Label, "set_text"), (Gtk.Label, "set_label"), (Gtk.Button, "set_label"), (Gtk.MenuItem, "set_label"), (Gtk.Window, "set_title"), (W, "set_tooltip_text"), (Gtk.Entry, "set_placeholder_text"), (Gtk.ProgressBar, "set_text"), (Gtk.ComboBoxText, "append_text"), (Gtk.TreeViewColumn, "set_title"), (Gtk.Dialog, "add_button"), (Gtk.FileFilter, "set_name"), (Pango.Layout, "set_text")): trocar(cl, n)
+    trocar(Gtk.ComboBoxText, "append", 1); trocar(Gtk.Label, "set_markup", 0, marcado); trocar(Pango.Layout, "set_markup", 0, marcado)
+    col = Gtk.TreeViewColumn.__init__; Gtk.TreeViewColumn.__init__ = lambda self, title="", *a, **k: col(self, T(title), *a, **k)
+    novo = Gtk.FileChooserNative.new; Gtk.FileChooserNative.new = staticmethod(lambda t, p, a, s, n: novo(T(t), p, a, T(s), T(n)))
+def virgula(s): return s if CURTA == "en" else s.replace(".", ",")
+def data(ano=False, t=None):
+    """Data por extenso, na ordem de cada língua."""
+    import time
+    t = t or time.localtime(); f = {"pt": "%A, %d de %B" + " de %Y"*ano, "es": "%A, %d de %B" + " de %Y"*ano}.get(LINGUA[:2]) or ("%A, %B %d" + ", %Y"*ano if LINGUA == "en_US" else "%A, %d %B" + " %Y"*ano)
+    s = time.strftime(f, t).replace(" 0", " "); return Cru(s[:1].upper() + s[1:])
+CURTA_DATA = "%m/%d" if LINGUA == "en_US" else "%d.%m" if LINGUA[:2] in ("de", "pl", "ru", "uk", "tr", "ro") else "%d/%m"
+if CURTA != "pt": carregar(CURTA)

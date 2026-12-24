@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Kairo Internet
+Comment=Navegue na internet
+Comment[en]=Browse the internet
+Comment[es]=Navega por internet
+Keywords=navegador;browser;web;site;internet;chromium;
+Exec=kairo-internet %U
+Icon=/usr/local/share/kairo/icones/internet.png
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=kairo-internet

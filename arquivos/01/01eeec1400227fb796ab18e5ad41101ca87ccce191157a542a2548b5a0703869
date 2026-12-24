@@ -1,0 +1,52 @@
+#!/bin/sh
+# Abre a Steam na conta de quem a chamou (kairo-steam). $1 = tela gráfica; $2 = endereço steam:// (opcional)
+[ "$(id -u)" -ge 1000 ] || exit 1
+export DISPLAY="$1" PATH=/usr/local/bin:/usr/local/sbin:/bin:/usr/bin:/sbin:/usr/sbin
+export PROTON_USE_WOW64=1	# dispensa bibliotecas de 32 bits, que esta base não tem
+shift; case "${1:-}" in ""|steam://*) ;; *) exit 1 ;; esac
+# O lançador do servidor abre o cliente de 32 bits, que a Steam abandonou, e não escolhe o modo dos jogos. O do Kairo vem primeiro
+S=/usr/local/kairo-steam/bin; [ -x $S/steam ] || S=/usr/local/steam-utils/bin
+cd "$HOME" || exit 1
+G=$HOME/.cache/kairo-steam; mkdir -p "$G"; eu=$(id -u)	# registros e recados, fora da vista
+# O barramento da pessoa mostra o ícone da Steam na bandeja; sem ele, abre um só para a Steam
+if [ -n "$DBUS_SESSION_BUS_ADDRESS" ]; then BARR=; else BARR="dbus-run-session --"; fi
+R=.steam/steam; aberta() { [ -s .steam/steam.pid ] && kill -0 "$(cat .steam/steam.pid)" 2>/dev/null; }
+# Já aberta: só repassa o endereço, sem mexer no registro dela
+if aberta; then exec $BARR $S/steam "$@" >/dev/null 2>&1; fi
+# Dois cliques seguidos não podem abrir duas: a segunda estragaria a primeira
+exec 9>"$G/trava"; if command -v lockf >/dev/null; then lockf -s -t 0 9 || exit 0; fi
+exec >"$G/steam.log" 2>&1
+if [ ! -d $R/ubuntu12_32 ]; then
+	( $S/lsu-bootstrap --allow-stealing-my-passwords,-browser-history-and-ssh-keys ) | zenity --progress --pulsate --auto-close --no-cancel --title=Steam --text="Baixando a Steam pela primeira vez..."
+	if [ ! -d $R/ubuntu12_32 ]; then zenity --error --title=Steam --text="Não foi possível baixar a Steam. Verifique a internet e tente de novo."; exit 1; fi
+fi
+rm -f $R/.steam-disable-steamrt64-client
+# Em placas AMD a janela pode nunca aparecer com o DRI3 da camada Linux
+kldstat -q -m amdgpu && export LIBGL_DRI3_DISABLE=1
+conta() { grep -c "$1" "$2" 2>/dev/null || true; }
+# Acompanha os primeiros 3 minutos do navegador interno (antes dele, a Steam pode estar baixando, sem prazo). Às vezes o navegador interno emperra ao criar a janela, e abrir de novo resolve
+vigia() {
+	g=$1; b=$(conta RetryCreateBrowser $R/logs/steamui_html.txt); b=${b:-0}; t=0
+	while [ $t -lt 180 ] && kill -0 "$g" 2>/dev/null; do
+		sleep "${PASSO:-10}"; pgrep -u "$eu" -f steamwebhelper >/dev/null && t=$((t + 10)); n=$(conta RetryCreateBrowser $R/logs/steamui_html.txt); n=${n:-0}; [ "$n" -ge "$b" ] || b=0
+		q=$(conta 'Segmentation fault' "$G/steam.log")
+		if [ $((n - b)) -gt 20 ]; then m=emperrou; elif [ "${q:-0}" -ge 4 ]; then m=caiu; else continue; fi
+		echo "kairo: a Steam $m"; echo $m > "$G/motivo"; kill -TERM "-$g"; sleep 5; kill -KILL "-$g" 2>/dev/null; return
+	done
+}
+for vez in 1 2 3; do
+	rm -f "$G/motivo"; inicio=$(date +%s)
+	# Grupo próprio: ao sair, a Steam encerra o grupo inteiro, e este programa precisa continuar
+	ruby -e 'Process.setpgid(0, 0); exec(*ARGV)' $BARR $S/steam "$@" 9>&- & p=$!
+	sleep 1; vigia $p 9>&- & v=$!
+	wait $p; r=$?; kill $v 2>/dev/null; wait $v 2>/dev/null
+	m=$(cat "$G/motivo" 2>/dev/null); [ -z "$m" ] || { $S/lsu-kill; $S/lsu-umount; }
+	[ "$m" = emperrou ] || break
+done
+# Fechou logo ao abrir ou não parou de cair: mostra o motivo em vez de sumir
+if [ -n "$m" ] || [ $(($(date +%s) - inicio)) -lt 25 ]; then
+	{ echo "A Steam não conseguiu abrir (código $r $m). Mande este texto para quem cuida do Kairo OS."; echo; tail -60 "$G/steam.log"; } > "$G/steam-erro.txt"
+	zenity --text-info --title="A Steam não abriu" --width=760 --height=460 --filename="$G/steam-erro.txt"
+	exit 1
+fi
+exit 0

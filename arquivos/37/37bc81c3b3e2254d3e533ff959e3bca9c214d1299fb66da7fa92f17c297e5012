@@ -1,0 +1,6 @@
+#!/bin/sh
+# Abre a Steam na conta da própria pessoa. Aceita um endereço steam://
+[ -x /usr/local/steam-utils/bin/steam ] || exec kairo-loja steam
+xhost "+si:localuser:$(id -un)" >/dev/null
+command -v notify-send >/dev/null && notify-send -i steam "Abrindo a Steam" "Pode levar um minuto."
+exec /usr/local/libexec/kairo-steam-sessao "$DISPLAY" "$@"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kairo App Store
+Comment=Instalar, remover e atualizar programas
+Comment[en]=Install, remove and update apps
+Comment[es]=Instalar, quitar y actualizar programas
+Exec=kairo-loja
+Icon=/usr/local/share/kairo/icones/loja.png
+Categories=System;
+Keywords=loja;store;apps;aplicativos;instalar;programas;baixar;
+StartupWMClass=kairo-loja

@@ -1,0 +1,28 @@
+#!/bin/sh
+# Até a 0.19 a Steam rodava numa conta separada (steam). Leva os jogos e o login dela para a conta da pessoa e apaga a conta antiga.
+# Roda como administrador, uma vez. $1 = para quem. Nada é apagado antes de estar no lugar novo.
+V=${KAIRO_VELHA:-/home/steam}; quem=${1:-$SUDO_USER}
+pw usershow steam >/dev/null 2>&1 || exit 0
+[ -n "$quem" ] && [ "$quem" != root ] || quem=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "steam" {print $1; exit}')
+printf '%s\n' "$quem" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' && [ "$quem" != steam ] && [ "$(id -u "$quem" 2>/dev/null || echo 0)" -ge 1000 ] || exit 0
+casa=$(getent passwd "$quem" | cut -d: -f6); [ -d "$casa" ] || exit 0
+if [ -d "$V/.steam/steam" ] && [ ! -e "$casa/.steam" ]; then
+	echo "Levando a Steam para a conta de $quem: os jogos e o login continuam."
+	pkill -TERM -u steam; n=0; while pgrep -u steam >/dev/null && [ $n -lt 15 ]; do sleep 1; n=$((n + 1)); done; pkill -KILL -u steam; sleep 1
+	[ ! -x /usr/local/kairo-steam/bin/lsu-umount ] || su -m steam -c "env HOME=$V /usr/local/kairo-steam/bin/lsu-umount" >/dev/null 2>&1
+	# Com algo montado ali dentro, mover poderia levar pastas do sistema junto
+	mount -p | awk '{print $2}' | grep "^$V/" | sort -r | while read -r p; do umount "$p" || umount -f "$p"; done
+	if mount -p | awk '{print $2}' | grep -q "^$V/"; then echo "AVISO: a Steam ainda está em uso. Reinicie e atualize de novo para levar os jogos."; exit 0; fi
+	if [ "$(stat -f %d "$V")" != "$(stat -f %d "$casa")" ]; then echo "AVISO: os jogos da Steam ficaram em $V, porque estão em outro disco."; exit 0; fi
+	rm -f "$V/.steam/steam.pid"; mv "$V/.steam" "$casa/.steam" || exit 0
+	for d in .local/share/Steam .i386-wine-pkg .local/share/vulkan .config/unity3d .local/share/Paradox\ Interactive; do
+		[ -e "$V/$d" ] && [ ! -e "$casa/$d" ] && mkdir -p "$(dirname "$casa/$d")" && chown "$quem" "$(dirname "$casa/$d")" && mv "$V/$d" "$casa/$d" && chown -hR "$quem" "$casa/$d"
+	done
+	# Endereços completos que ainda apontam para a pasta antiga
+	find "$casa/.steam" -type l | while IFS= read -r l; do a=$(readlink "$l"); case "$a" in "$V"/*) ln -sfn "$casa${a#"$V"}" "$l" ;; esac; done
+	find "$casa/.steam/steam" -maxdepth 3 \( -name '*.vdf' -o -name '*.cfg' \) -type f -size -4096k -exec grep -lF "$V/" {} + 2>/dev/null | while IFS= read -r f; do sed "s|$V/|$casa/|g" "$f" > "$f.novo" && cat "$f.novo" > "$f"; rm -f "$f.novo"; done
+	chown -hR "$quem" "$casa/.steam"
+fi
+# A conta antiga sai; o que sobrou na pasta dela fica, para a pessoa olhar
+if [ ! -d "$V/.steam/steam" ]; then pw userdel -n steam && rm -f /var/lib/AccountsService/users/steam; find "$V" -maxdepth 1 -type f \( -name '.kairo-*' -o -name 'steam.log' -o -name 'steam-erro.txt' -o -name 'jogo-erro.txt' -o -name '.Xauthority' \) -exec rm -f {} + ; rmdir "$V" 2>/dev/null || [ ! -d "$V" ] || chown -hR "$quem" "$V"; fi
+exit 0

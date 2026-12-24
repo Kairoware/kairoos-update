@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Boas-vindas
+Name[en]=Welcome
+Name[es]=Bienvenida
+Comment=Primeiros passos no Kairo OS
+Comment[en]=First steps in Kairo OS
+Comment[es]=Primeros pasos en Kairo OS
+Exec=kairo-boas-vindas
+Icon=/usr/local/share/kairo/icones/kairo.png
+Categories=System;
+Keywords=ajuda;começar;tutorial;dicas;
+StartupWMClass=kairo-boas-vindas

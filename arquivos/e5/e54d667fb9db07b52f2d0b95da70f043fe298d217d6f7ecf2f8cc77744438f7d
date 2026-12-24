@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Licenças
+Name[en]=Licenses
+Name[es]=Licencias
+Comment=Licenças do Kairo OS, do Xfce e dos outros programas
+Comment[en]=Licenses of Kairo OS, Xfce and the other programs
+Comment[es]=Licencias de Kairo OS, de Xfce y de los demás programas
+Exec=kairo-licencas
+Icon=text-x-copying
+Categories=System;
+Keywords=licença;sobre;xfce;gpl;bsd;código;fonte;
+StartupWMClass=kairo-licencas

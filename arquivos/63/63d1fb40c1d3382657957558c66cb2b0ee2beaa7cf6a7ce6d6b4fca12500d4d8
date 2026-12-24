@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Arquivos
+Name[en]=Files
+Name[es]=Archivos
+Comment=Suas pastas, discos e a Lixeira
+Comment[en]=Your folders, disks and the Trash
+Comment[es]=Tus carpetas, discos y la Papelera
+Exec=kairo-arquivos %u
+Icon=/usr/local/share/kairo/icones/arquivos.png
+Categories=System;FileManager;
+Keywords=pastas;explorar;documentos;files;folders;carpetas;
+MimeType=inode/directory;
+StartupWMClass=kairo-arquivos

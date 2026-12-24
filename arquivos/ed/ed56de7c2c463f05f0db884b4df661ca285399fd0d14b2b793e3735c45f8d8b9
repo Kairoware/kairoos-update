@@ -1,0 +1,52 @@
+"""Teclados do Kairo: a lista, a troca entre eles e o que está em uso. Vale para a sessão, a tela de entrada e o instalador."""
+import ctypes, ctypes.util, re, subprocess
+# código (xkb: layout ou layout-variante), nome, sigla na barra, mapa do modo texto. Quem não escreve letras latinas ganha um segundo teclado, para as senhas
+LISTA = [("br", "Português (Brasil, ABNT2)", "BR", "br"), ("br-nodeadkeys", "Português (Brasil, sem teclas mortas)", "BR", "br.noacc"), ("br-dvorak", "Português (Brasil, Dvorak)", "BR", "br"), ("pt", "Português (Portugal)", "PT", "pt"),
+    ("us", "Inglês (EUA)", "US", "us"), ("us-intl", "Inglês (EUA, internacional)", "US", "us.intl.acc"), ("us-altgr-intl", "Inglês (EUA, internacional com AltGr)", "US", "us"), ("us-dvorak", "Inglês (EUA, Dvorak)", "US", "us.dvorak"), ("us-colemak", "Inglês (EUA, Colemak)", "US", "colemak.acc"), ("us-mac", "Inglês (EUA, Mac)", "US", "us"),
+    ("gb", "Inglês (Reino Unido)", "GB", "uk"), ("ie", "Inglês (Irlanda)", "IE", "uk"), ("ca", "Francês (Canadá)", "CA", "ca-fr"), ("es", "Espanhol (Espanha)", "ES", "es"), ("latam", "Espanhol (América Latina)", "LA", "latinamerican"), ("es-cat", "Catalão", "CA", "es"),
+    ("fr", "Francês (França, AZERTY)", "FR", "fr"), ("fr-bepo", "Francês (BÉPO)", "FR", "fr"), ("be", "Belga", "BE", "be"), ("ch", "Alemão (Suíça)", "CH", "ch"), ("ch-fr", "Francês (Suíça)", "CH", "ch-fr"), ("de", "Alemão", "DE", "de"), ("de-nodeadkeys", "Alemão (sem teclas mortas)", "DE", "de.noacc"), ("at", "Alemão (Áustria)", "AT", "de"),
+    ("it", "Italiano", "IT", "it"), ("nl", "Holandês", "NL", "nl"), ("dk", "Dinamarquês", "DK", "dk"), ("no", "Norueguês", "NO", "no"), ("se", "Sueco", "SE", "se"), ("fi", "Finlandês", "FI", "fi"), ("is", "Islandês", "IS", "is"),
+    ("pl", "Polonês", "PL", "pl"), ("cz", "Tcheco", "CZ", "cz"), ("sk", "Eslovaco", "SK", "sk"), ("hu", "Húngaro", "HU", "hu"), ("ro", "Romeno", "RO", "us"), ("hr", "Croata", "HR", "hr"), ("si", "Esloveno", "SI", "si"), ("ee", "Estoniano", "EE", "ee"), ("lv", "Letão", "LV", "us"), ("lt", "Lituano", "LT", "lt"), ("tr", "Turco (Q)", "TR", "tr"), ("tr-f", "Turco (F)", "TR", "tr"),
+    ("gr", "Grego", "GR", "us"), ("ru", "Russo", "RU", "us"), ("ru-phonetic", "Russo (fonético)", "RU", "us"), ("ua", "Ucraniano", "UA", "us"), ("by", "Bielorrusso", "BY", "us"), ("bg", "Búlgaro", "BG", "us"), ("bg-phonetic", "Búlgaro (fonético)", "BG", "us"), ("rs", "Sérvio (cirílico)", "RS", "us"), ("rs-latin", "Sérvio (latino)", "RS", "us"), ("mk", "Macedônio", "MK", "us"),
+    ("il", "Hebraico", "IL", "us"), ("ara", "Árabe", "AR", "us"), ("ge", "Georgiano", "GE", "us"), ("am", "Armênio", "AM", "us"), ("kz", "Cazaque", "KZ", "us")]
+NOMES = {i: n for i, n, _, _ in LISTA}; SIGLAS = {i: s for i, _, s, _ in LISTA}; TEXTO = {i: t for i, _, _, t in LISTA}
+NAO_LATINOS = {"gr", "ru", "ru-phonetic", "ua", "by", "bg", "bg-phonetic", "rs", "mk", "il", "ara", "ge", "am", "kz"}
+TROCAS = [("win_space_toggle", "Windows + Espaço"), ("alt_shift_toggle", "Alt + Shift"), ("ctrl_shift_toggle", "Ctrl + Shift")]
+MAXIMO = 4          # o vídeo não guarda mais que quatro ao mesmo tempo
+# teclado mais comum de cada idioma, para o instalador sugerir
+DO_IDIOMA = {"pt_BR": "br", "pt_PT": "pt", "en_US": "us", "en_GB": "gb", "es_ES": "es", "es_MX": "latam", "fr_FR": "fr", "de_DE": "de", "it_IT": "it", "nl_NL": "nl", "pl_PL": "pl", "ro_RO": "ro", "sv_SE": "se", "tr_TR": "tr", "el_GR": "gr", "ru_RU": "ru", "uk_UA": "ua"}
+def validos(l):
+    """Só teclados conhecidos, sem repetir, e sempre um com letras latinas, senão a senha não poderia ser digitada."""
+    r = list(dict.fromkeys(x for x in l if isinstance(x, str) and x in NOMES))[:MAXIMO]
+    if r and all(x in NAO_LATINOS for x in r): r = r[:MAXIMO - 1] + ["us"]
+    return r
+def escolhidos(c): t = c.get("teclados"); return validos(t if isinstance(t, list) else [c.get("teclado", "br")]) or ["br"]          # "teclado" é de antes da 0.20
+def troca(c): t = c.get("troca"); return t if t in dict(TROCAS) else TROCAS[0][0]
+def xkb(l): return ",".join(x.partition("-")[0] for x in l), ",".join(x.partition("-")[2] for x in l)
+def aplicar(l, t=TROCAS[0][0]):
+    lay, var = xkb(l); cmd = ["setxkbmap", "-layout", lay, "-variant", var, "-option", ""] + (["-option", "grp:" + t] if len(l) > 1 else [])
+    try: return subprocess.run(cmd, capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError): return False
+def do_sistema():
+    """Os teclados que a tela já está usando."""
+    try: s = subprocess.run(["setxkbmap", "-query"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError): return ["br"]
+    p = dict(re.findall(r"^(layout|variant):\s*(\S*)", s, re.M)); v = p.get("variant", "").split(","); l = p.get("layout", "br").split(",")
+    return validos([a + ("-" + v[i] if i < len(v) and v[i] else "") for i, a in enumerate(l)]) or ["br"]
+def escrever(c): return f"{','.join(escolhidos(c))} {troca(c)}\n"
+def ler(t):
+    """(teclados, atalho) do texto que cada conta deixa para a tela de entrada. Nada passa sem estar na lista."""
+    a, _, b = t.strip().partition(" "); l = validos(a.split(",")); return (l, troca({"troca": b})) if l else None
+class Grupo:
+    """Qual dos teclados está em uso agora."""
+    def __init__(self):
+        self.d = None
+        try:
+            x = self.x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6"); x.XOpenDisplay.restype = ctypes.c_void_p; x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x.XkbGetState.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p]; x.XkbLockGroup.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]; x.XFlush.argtypes = [ctypes.c_void_p]; self.d = x.XOpenDisplay(None)
+        except (OSError, AttributeError): pass
+    def ver(self):
+        if not self.d: return 0
+        b = ctypes.create_string_buffer(64); return b.raw[0] if self.x.XkbGetState(self.d, 0x100, b) == 0 else 0
+    def por(self, n):
+        if self.d: self.x.XkbLockGroup(self.d, 0x100, n); self.x.XFlush(self.d)

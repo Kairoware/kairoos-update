@@ -1,0 +1,17 @@
+#!/bin/sh
+# Leva a foto, a cor e o papel de parede da conta para a tela de entrada, que não enxerga a pasta pessoal. O lightdm chama como administrador ao entrar e ao sair.
+# A leitura é feita com a conta da própria pessoa: um elo para um arquivo proibido não revela nada. Nunca pode falhar, senão impediria o login.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin; export PATH
+D=/var/db/kairo-contas; u=${1:-$USER}
+printf '%s\n' "$u" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' || exit 0
+id=$(id -u "$u" 2>/dev/null) && [ "$id" -ge 1000 ] || exit 0
+casa=$(getent passwd "$u" | cut -d: -f6); [ -n "$casa" ] || exit 0
+mkdir -p "$D" && chmod 755 "$D" || exit 0
+for f in foto papel cor tela teclado; do
+	env SHELL=/bin/sh timeout 5 su -m "$u" -c "cat '$casa/.cache/kairo/login/$f'" </dev/null 2>/dev/null | head -c 6000000 > "$D/$u.$f.novo"
+	if [ -s "$D/$u.$f.novo" ]; then chmod 644 "$D/$u.$f.novo"; mv -f "$D/$u.$f.novo" "$D/$u.$f"
+	else rm -f "${D:?}/${u:?}.${f:?}.novo" "${D:?}/${u:?}.${f:?}"; fi
+done
+# A resolução vale para a tela de entrada inteira: fica a da última pessoa. Só linhas "saída modo" passam
+if [ -s "$D/$u.tela" ]; then grep -E '^[A-Za-z0-9-]{1,24} [0-9]{3,5}x[0-9]{3,5}$' "$D/$u.tela" | head -8 > "$D/tela.novo"; chmod 644 "$D/tela.novo"; mv -f "$D/tela.novo" "$D/tela"; /usr/local/libexec/kairo-tela-inicial guardar; fi
+exit 0

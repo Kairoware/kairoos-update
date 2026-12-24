@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Assistente de Drivers
+Name[en]=Driver Assistant
+Name[es]=Asistente de Controladores
+Comment=Encontra e instala drivers que faltam
+Comment[en]=Finds and installs missing drivers
+Comment[es]=Encuentra e instala controladores que faltan
+Exec=kairo-drivers
+Icon=/usr/local/share/kairo/icones/drivers.png
+Categories=Settings;System;
+StartupWMClass=kairo-drivers
+Keywords=driver;drivers;hardware;placa;video;wifi;rede;som;webcam;assistant;

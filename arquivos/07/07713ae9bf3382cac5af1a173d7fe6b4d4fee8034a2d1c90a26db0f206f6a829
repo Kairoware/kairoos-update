@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Steam
+Comment=Loja e biblioteca de jogos
+Comment[en]=Game store and library
+Comment[es]=Tienda y biblioteca de juegos
+TryExec=/usr/local/steam-utils/bin/steam
+Exec=kairo-steam %u
+Icon=steam
+Categories=Game;
+MimeType=x-scheme-handler/steam;

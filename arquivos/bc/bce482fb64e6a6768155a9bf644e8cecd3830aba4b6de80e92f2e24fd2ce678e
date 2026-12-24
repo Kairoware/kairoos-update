@@ -1,0 +1,10 @@
+# Terminal do Kairo OS. Ajustes pessoais vão em ~/.shrc, lido no fim.
+export UNAME_KAIRO="Kairo OS $(cat /usr/local/share/kairo/versao 2>/dev/null)"
+# Só no uso interativo: scripts e instaladores continuam vendo o nome técnico, do qual dependem
+uname() { UNAME_s=KairoOS UNAME_v="$UNAME_KAIRO" command uname "$@"; }
+alias ls='ls -G' ll='ls -lh' ..='cd ..' ajuda=help
+for c in neofetch fastfetch; do command -v $c >/dev/null || alias $c=kfetch; done; unset c
+# A logo e o resumo do computador, uma vez por janela. "kfetch desligar" tira
+if [ -t 1 ] && [ -n "$DISPLAY" ] && [ -z "$KAIRO_FETCH" ]; then export KAIRO_FETCH=1; [ -e "$HOME/.config/kairo/sem-kfetch" ] || kfetch; fi
+[ -f "$HOME/.shrc" ] && . "$HOME/.shrc"
+PS1='\u@\h:\w \$ '

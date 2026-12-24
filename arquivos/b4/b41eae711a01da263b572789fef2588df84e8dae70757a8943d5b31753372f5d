@@ -1,0 +1,17 @@
+[Default Applications]
+inode/directory=kairo-arquivos.desktop;thunar.desktop;
+x-scheme-handler/http=kairo-internet.desktop;firefox.desktop;
+x-scheme-handler/https=kairo-internet.desktop;firefox.desktop;
+text/html=kairo-internet.desktop;firefox.desktop;
+application/x-ms-dos-executable=kairo-windows.desktop
+application/x-msdownload=kairo-windows.desktop
+application/vnd.microsoft.portable-executable=kairo-windows.desktop
+application/x-msi=kairo-windows.desktop
+application/vnd.debian.binary-package=kairo-deb.desktop
+application/x-deb=kairo-deb.desktop
+application/vnd.flatpak.ref=kairo-deb.desktop
+application/vnd.snap=kairo-deb.desktop
+application/vnd.appimage=kairo-linux.desktop
+application/x-iso9660-appimage=kairo-linux.desktop
+application/x-executable=kairo-linux.desktop
+application/x-pie-executable=kairo-linux.desktop

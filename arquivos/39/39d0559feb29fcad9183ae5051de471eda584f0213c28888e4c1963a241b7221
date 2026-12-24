@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Gerenciador de Tarefas
+Name[en]=Task Manager
+Name[es]=Administrador de Tareas
+Comment=Veja o que está aberto e quanto cada programa usa
+Comment[en]=See what is open and how much each app uses
+Comment[es]=Mira qué está abierto y cuánto usa cada programa
+Exec=kairo-tarefas
+Icon=/usr/local/share/kairo/icones/tarefas.png
+Categories=System;Monitor;
+Keywords=tarefas;processos;memória;processador;encerrar;task;manager;
+StartupWMClass=kairo-tarefas
