@@ -1,0 +1,17 @@
+#!/bin/sh
+# Roda como administrador depois que os arquivos do Kairo mudam (atualização ou "Enviar para o Kairo Dev"). Pode rodar várias vezes.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes
+/usr/local/libexec/kairo-identidade
+# Programas que versões mais novas passaram a usar
+falta=; for p in xinput xhost; do pkg info -e $p || falta="$falta $p"; done
+# No VirtualBox, traz o vídeo que muda de tamanho sem reiniciar. O módulo do núcleo continua desligado até o Assistente de Drivers ligar
+[ "$(kenv -q smbios.system.product)" != VirtualBox ] || pkg info -e virtualbox-ose-additions-72 || falta="$falta virtualbox-ose-additions-72"
+[ -z "$falta" ] || pkg install $falta || echo "AVISO: não foi possível baixar:$falta. Tente de novo com internet."
+service kairo_drivers video
+# A conta dos jogos é interna: não aparece em nenhuma tela de entrada
+if pw usershow steam >/dev/null 2>&1; then mkdir -p /var/lib/AccountsService/users; printf '[User]\nSystemAccount=true\n' > /var/lib/AccountsService/users/steam; fi
+# O lightdm só lê a configuração quando começa
+c=/usr/local/etc/lightdm/lightdm.conf.d/50-kairo.conf; p=$(cat /var/run/lightdm.pid 2>/dev/null)
+if [ -n "$p" ] && [ -n "$(find $c -newer /var/run/lightdm.pid 2>/dev/null)" ]; then echo "AVISO: a tela de entrada nova aparece depois de reiniciar o computador."; fi
+[ ! -d /usr/local/steam-utils ] || /usr/local/libexec/kairo-loja-motor lancador || echo "AVISO: o lançador da Steam não foi atualizado."
+exit 0

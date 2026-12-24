@@ -1,0 +1,13 @@
+#!/bin/sh
+# O lightdm chama antes de mostrar a tela de entrada: põe a resolução que a última pessoa escolheu. Sem escolha, numa máquina virtual, a mesma usada ao ligar.
+# Nunca pode falhar, senão a tela de entrada não abriria.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin; export PATH
+t=$(timeout 5 xrandr -q 2>/dev/null) || exit 0
+por() { printf '%s\n' "$t" | awk -v s="$1" -v m="$2" '$2 == "connected" {d = ($1 == s)} /^[^ ]/ && $2 != "connected" {d = 0} d && $1 == m {achou = 1} END {exit !achou}' && timeout 5 xrandr --output "$1" --mode "$2"; }
+if [ -s /var/db/kairo-contas/tela ]; then
+	while read -r s m; do por "$s" "$m"; done < /var/db/kairo-contas/tela
+elif [ "$(sysctl -n kern.vm_guest)" != none ]; then
+	m=$(sed -n 's/^efi_max_resolution="\{0,1\}\([0-9]*x[0-9]*\).*/\1/p' /boot/loader.conf | tail -1); s=$(printf '%s\n' "$t" | awk '$2 == "connected" {print $1; exit}')
+	[ -z "$m" ] || [ -z "$s" ] || por "$s" "$m"
+fi
+exit 0

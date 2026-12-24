@@ -1,0 +1,6 @@
+# Contas internas que nenhuma tela de entrada mostra
+[UserList]
+minimum-uid=1000
+minimum-user-id=1000
+hidden-users=nobody nobody4 noaccess steam
+hidden-shells=/bin/false /usr/sbin/nologin /sbin/nologin

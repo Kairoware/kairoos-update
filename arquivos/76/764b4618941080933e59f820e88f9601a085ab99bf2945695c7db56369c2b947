@@ -1,0 +1,54 @@
+"""Foto da conta: um retrato, um dos desenhos do Kairo ou a inicial do nome."""
+import colorsys
+from kairo_comum import *
+from kairo_marca import marca
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import PangoCairo
+FACE = os.path.expanduser("~/.face")
+def estrela(c, r, n=5, d=.45):
+    for i in range(2*n): a = -math.pi/2 + i*math.pi/n; q = r if i % 2 == 0 else r*d; c.line_to(q*math.cos(a), q*math.sin(a))
+    c.close_path(); c.fill()
+def lua(c): c.push_group(); c.arc(0, 0, 58, 0, 7); c.fill(); c.set_operator(cairo.OPERATOR_DEST_OUT); c.arc(26, -16, 50, 0, 7); c.fill(); c.set_operator(cairo.OPERATOR_OVER); c.pop_group_to_source(); c.paint()
+def sol(c):
+    c.arc(0, 0, 32, 0, 7); c.fill(); c.set_line_width(9)
+    for i in range(8): a = i*math.pi/4; c.move_to(46*math.cos(a), 46*math.sin(a)); c.line_to(64*math.cos(a), 64*math.sin(a))
+    c.stroke()
+def montanha(c): [c.line_to(*p) for p in ((-72, 48), (-22, -38), (6, 8), (24, -18), (72, 48))]; c.close_path(); c.fill(); c.arc(42, -42, 12, 0, 7); c.fill()
+def onda(c):
+    c.set_line_width(11)
+    for y in (-30, 4, 38): c.move_to(-66, y); c.curve_to(-44, y-26, -22, y-26, 0, y); c.curve_to(22, y+26, 44, y+26, 66, y)
+    c.stroke()
+def folha(c): c.rotate(.75); c.move_to(0, -66); c.curve_to(54, -30, 48, 34, 0, 58); c.curve_to(-48, 34, -54, -30, 0, -66); c.fill(); c.set_line_width(8); c.move_to(0, 40); c.line_to(0, 76); c.stroke()
+def coracao(c): c.move_to(0, 56); c.curve_to(-92, -8, -56, -66, 0, -26); c.curve_to(56, -66, 92, -8, 0, 56); c.fill()
+def raio(c): [c.line_to(*p) for p in ((14, -68), (-42, 12), (-6, 12), (-16, 68), (42, -14), (6, -14))]; c.close_path(); c.fill()
+def gato(c):
+    [c.line_to(*p) for p in ((-52, -58), (-52, 4), (52, 4), (52, -58), (22, -34), (-22, -34))]; c.close_path(); c.fill(); c.save(); c.scale(1, .88); c.arc(0, 8, 54, 0, 7); c.restore(); c.fill(); c.set_source_rgba(0, 0, 0, .55)
+    for x in (-20, 20): c.arc(x, 0, 7, 0, 7); c.fill()
+    c.move_to(-7, 18); c.line_to(7, 18); c.line_to(0, 26); c.fill()
+def planeta(c): c.arc(0, 0, 38, 0, 7); c.fill(); c.set_line_width(8); c.save(); c.rotate(-.42); c.scale(1, .30); c.new_path(); c.arc(0, 0, 70, 0, 7); c.restore(); c.stroke()
+AVATARES = [("Kairo", "#101830", "#2a3c78", None), ("Estrela", "#f7a325", "#ef5d60", lambda c: estrela(c, 64)), ("Lua", "#3a3f9e", "#7d5be0", lua), ("Sol", "#ffb02e", "#ff7a3d", sol), ("Montanha", "#2f80c9", "#49b3a6", montanha), ("Onda", "#1597c9", "#2a5bd7", onda),
+            ("Folha", "#3fae5a", "#12836f", folha), ("Coração", "#f0587f", "#b93fb0", coracao), ("Raio", "#6a55f2", "#c24ee0", raio), ("Gato", "#f08a4b", "#c9436d", gato), ("Planeta", "#25305f", "#a14fc0", planeta), ("Brilho", "#17a4a4", "#3b6fe8", lambda c: estrela(c, 70, 4, .32))]
+def avatar(i, tam=256):
+    """Desenho quadrado: quem mostra recorta em círculo."""
+    _, a, b, f = AVATARES[i]; s = cairo.ImageSurface(cairo.FORMAT_ARGB32, tam, tam); c = cairo.Context(s); c.scale(tam/256, tam/256); g = cairo.LinearGradient(0, 0, 256, 256); g.add_color_stop_rgb(0, *rgb(a)); g.add_color_stop_rgb(1, *rgb(b)); c.set_source(g); c.paint()
+    if f: c.translate(128, 128); c.set_source_rgba(1, 1, 1, .95); c.set_line_cap(cairo.LINE_CAP_ROUND); c.set_line_join(cairo.LINE_JOIN_ROUND); f(c)
+    else: marca(c, 132, 128, 128)
+    s.flush(); return Gdk.pixbuf_get_from_surface(s, 0, 0, tam, tam)
+def quadrado(caminho, tam=256):
+    """Recorta o meio da foto, já na posição certa quando a câmera gravou deitada."""
+    p = GdkPixbuf.Pixbuf.new_from_file(caminho).apply_embedded_orientation(); l = min(p.get_width(), p.get_height()); return p.new_subpixbuf((p.get_width()-l)//2, (p.get_height()-l)//2, l, l).scale_simple(tam, tam, GdkPixbuf.InterpType.BILINEAR)
+def ler_foto(c):
+    try: return quadrado(c)
+    except (GLib.Error, TypeError, AttributeError): return None
+def nome_da_conta(): n = GLib.get_real_name(); return n if n and n != "Unknown" else GLib.get_user_name()
+class Rosto(Gtk.DrawingArea):
+    def __init__(self, tam, foto=None, nome="?", cor=None): super().__init__(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER); self.set_size_request(tam, tam); self.por(foto, nome, cor); self.connect("draw", self.pintar)
+    def por(self, foto, nome, cor=None): self.foto, self.letra, self.cor = foto, (nome.strip() or "?")[0].upper(), cor or cor_destaque(); self.queue_draw()
+    def meu(self): self.por(ler_foto(FACE), nome_da_conta()); return self
+    def pintar(self, w, c):
+        t = min(w.get_allocated_width(), w.get_allocated_height()); r = t/2; c.arc(r, r, r - 1.5, 0, 2*math.pi); c.save(); c.clip()
+        if self.foto: k = t/self.foto.get_width(); c.scale(k, k); Gdk.cairo_set_source_pixbuf(c, self.foto, 0, 0); c.paint()
+        else:
+            h, l, s = colorsys.rgb_to_hls(*rgb(self.cor)); g = cairo.LinearGradient(0, 0, t, t); g.add_color_stop_rgb(0, *colorsys.hls_to_rgb(h, min(.62, l + .05), s)); g.add_color_stop_rgb(1, *colorsys.hls_to_rgb((h + .09) % 1, max(.30, l - .10), s)); c.set_source(g); c.paint()
+            y = self.create_pango_layout(""); y.set_markup(f'<span font="Noto Sans {max(6, t*.30):.0f}">{GLib.markup_escape_text(self.letra)}</span>'); lw, lh = y.get_pixel_size(); c.move_to(r - lw/2, r - lh/2); c.set_source_rgb(1, 1, 1); PangoCairo.show_layout(c, y)
+        c.restore(); c.new_path(); c.arc(r, r, r - 1.5, 0, 2*math.pi); c.set_source_rgba(1, 1, 1, .5); c.set_line_width(max(1, t/60)); c.stroke()

@@ -1,0 +1,47 @@
+"""Cor de destaque e cor das janelas. Tudo é desenhado em azul; aqui o azul vira a cor escolhida, sem perder a leitura do texto."""
+import colorsys, re
+BASE = "#3a7bea"
+DESTAQUES = [("Azul", BASE), ("Violeta", "#7c5cf0"), ("Rosa", "#e0508f"), ("Vermelho", "#dc3f4d"), ("Laranja", "#e8702a"), ("Amarelo", "#d9a016"), ("Verde", "#2f9e5b"), ("Turquesa", "#159aa3"), ("Grafite", "#66728a")]
+JANELAS = [("Padrão", ""), ("Cor de destaque", "destaque"), ("Grafite", "#808080"), ("Violeta", "#7a55c8"), ("Vinho", "#b04466"), ("Terra", "#a8703f"), ("Floresta", "#3f8f62"), ("Petróleo", "#2f8f9c")]
+# Papel de cada azul que aparece nos estilos. fundo = leva texto branco; claro e escuro = é o próprio texto; suave = só o tom muda
+FUNDO = "#3a7bea #4b8df8 #1477c9 #4f5fe0 #1c86dc #6070ee #3aa7f5 #6a74f0 #2f7df0 #3a86f0 #4f8df5 #4d95f7 #2f86ff #6a5cf5 #4a98ff #7f72ff #0f6fc0 #4a4fd6 #a03fc4".split()
+SUAVE = "#2b4a86 #cfe0ff #5b9cff #7fc4ff #5aa5ff #e3eafb".split(); CLARO = "#78b4ff #8fc2ff #3f8cf5".split(); ESCURO = "#1c62d1 #1660c4".split()
+NEUTRO = "#131a30 #0f1528 #182140 #edf1fb #aab5d1 #1b2546 #f1f4fb #e8edf8 #18213a #55607c #142350 #f3f7ff #141d36 #060b20 #111a3a #0b1230 #edf2ff #8591b2".split()
+
+def rgb(h): return tuple(int(h[i:i+2], 16)/255 for i in (1, 3, 5))
+def hexa(c): return "#%02x%02x%02x" % tuple(round(max(0, min(1, x))*255) for x in c)
+def valida(h): return isinstance(h, str) and re.fullmatch(r"#[0-9a-f]{6}", h) is not None
+def brilho(c): return sum(k*(x/12.92 if x <= .04045 else ((x + .055)/1.055)**2.4) for k, x in zip((.2126, .7152, .0722), c))
+def contraste(a, b): a, b = sorted((brilho(a), brilho(b)), reverse=True); return (a + .05)/(b + .05)
+def tingir(h, alvo, papel):
+    """Leva um azul do desenho original para o tom do alvo."""
+    (t, l, s), (ta, la, sa), (tb, lb, sb) = (colorsys.rgb_to_hls(*rgb(x)) for x in (h, alvo, BASE)); t = (ta + (t - tb)*.8) % 1; s = min(1, s*sa/sb)
+    if papel == "fundo": l = max(.18, min(.72, l + (la - lb)*.7))
+    c = colorsys.hls_to_rgb(t, l, s)
+    while papel == "fundo" and contraste(c, (1, 1, 1)) < 3.1 and l > .1: l -= .01; c = colorsys.hls_to_rgb(t, l, s)
+    while papel == "claro" and contraste(c, rgb("#182140")) < 6 and l < .95: l += .01; c = colorsys.hls_to_rgb(t, l, s)
+    while papel == "escuro" and contraste(c, (1, 1, 1)) < 5 and l > .05: l -= .01; c = colorsys.hls_to_rgb(t, l, s)
+    return hexa(c)
+def neutro(c, janela):
+    """Fundo, borda ou texto: guarda a claridade e troca só o tom. Cores que não são azuladas (o vermelho do fechar) ficam."""
+    if not janela: return c
+    t, l, s = colorsys.rgb_to_hls(*c)
+    if s < .02 or not .5 < t < .76: return c
+    ta, _, sa = colorsys.rgb_to_hls(*rgb(janela))
+    if .85 < l < .995: l -= .055 if sa > .05 else .03; s = max(s, .55)          # fundo claro: quase branco esconderia a cor
+    return colorsys.hls_to_rgb(ta, l, min(1, s*min(1.25, sa*2)))
+def trocar_css(css, destaque, janela):
+    m = {}
+    if janela: m.update({h: hexa(neutro(rgb(h), janela)) for h in NEUTRO})
+    if destaque != BASE: m.update({h: tingir(h, destaque, p) for p, hs in (("fundo", FUNDO), ("suave", SUAVE), ("claro", CLARO), ("escuro", ESCURO)) for h in hs})
+    return re.sub(r"#[0-9a-f]{6}\b", lambda x: m.get(x[0], x[0]), css) if m else css
+def do_papel(pix):
+    """A cor viva que mais aparece no papel de parede."""
+    p = pix.scale_simple(48, 30, 2); d, n, passo = p.get_pixels(), p.get_n_channels(), p.get_rowstride(); caixas = [[0, 0, 0, 0] for _ in range(24)]
+    for y in range(30):
+        for x in range(48):
+            i = y*passo + x*n; c = tuple(v/255 for v in d[i:i+3]); t, l, s = colorsys.rgb_to_hls(*c); peso = s*(1 - abs(2*l - 1)); b = caixas[int(t*24) % 24]; b[0] += peso
+            for k in range(3): b[k+1] += c[k]*peso
+    b = max(caixas, key=lambda b: b[0])
+    if b[0] < 8: return "#66728a"
+    t, l, s = colorsys.rgb_to_hls(*(v/b[0] for v in b[1:])); return hexa(colorsys.hls_to_rgb(t, max(.45, min(.6, l)), max(.55, s)))

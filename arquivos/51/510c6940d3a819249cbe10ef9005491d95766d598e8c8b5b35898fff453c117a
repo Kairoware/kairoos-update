@@ -1,0 +1,8 @@
+[Seat:*]
+greeter-session=kairo-login
+display-setup-script=/usr/local/libexec/kairo-tela-inicial
+user-session=kairo
+greeter-hide-users=false
+allow-guest=false
+session-setup-script=/usr/local/libexec/kairo-drivers-ok
+session-cleanup-script=/usr/local/libexec/kairo-conta-login
