@@ -35,23 +35,27 @@ acao=$1; p=$2
 case "$acao" in instalar|remover|linux-tirar) printf '%s\n' "$p" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9_.+-]*' || erro "nome de programa inválido." ;; esac
 # O Chromium do sistema se chama Kairo Internet: refaz o nome sempre que o pacote é trocado
 marca() { [ ! -d /usr/local/share/chromium ] || kairo-python /usr/local/share/kairo/kairo_marca_internet.py; }
+# Uma instalação em segundo plano impediria esta
+case "$acao" in sistema|sozinho|lancador|catalogo) ;; *) /usr/local/libexec/kairo-completar esperar ;; esac
 case "$acao" in
 catalogo)  exec /usr/local/libexec/kairo-fluir pkg update ;;
 instalar)
 	case "$p" in linux-steam-utils) steam; exit ;; linux-*) camada; echo "@60 Baixando o programa" ;; esac
-	/usr/local/libexec/kairo-fluir pkg install "$p" || exit 1
+	/usr/local/libexec/kairo-reserva "$p" || exit 1
 	[ "$p" != linux-discord ] || /usr/local/libexec/kairo-discord-consertar
 	[ "$p" != chromium ] || marca ;;
 # Kairo Internet, que move os apps da web (kairo_web.py). As ISOs novas já o trazem
-web)       /usr/local/libexec/kairo-fluir pkg install chromium && marca ;;
+web)       /usr/local/libexec/kairo-reserva chromium && marca ;;
 atualizar)
 	/usr/local/libexec/kairo-fluir pkg update && /usr/local/libexec/kairo-fluir pkg upgrade || exit 1
-	marca; /usr/local/libexec/kairo-discord-consertar
+	marca
 	/usr/local/libexec/kairo-atualizar-motor aplicar || falhou=1
 	[ ! -d /usr/local/steam-utils ] || lancador || echo "AVISO: o lançador da Steam não foi atualizado."
 	[ ! -d /compat/kairo ] || /usr/local/libexec/kairo-pacotes-motor atualizar || echo "AVISO: os programas Flatpak e Snap não foram atualizados agora."
-	rm -f /var/db/kairo/programas.json
+	rm -f /var/db/kairo/programas.json; /usr/local/libexec/kairo-completar
 	exit ${falhou:-0} ;;
+# Só o Kairo OS, sem esperar os programas
+sistema)   exec /usr/local/libexec/kairo-atualizar-motor aplicar ;;
 # Atualização automática dos programas (kairo_programas.py)
 sozinho)
 	mkdir -p /var/db/kairo; case "$p" in sim) rm -f /var/db/kairo/programas-manual ;; nao) : > /var/db/kairo/programas-manual ;; *) erro "valor inválido." ;; esac ;;

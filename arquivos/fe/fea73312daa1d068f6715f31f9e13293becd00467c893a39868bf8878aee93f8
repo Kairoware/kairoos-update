@@ -7,7 +7,7 @@ import kairo_pacotes as fora          # Flathub e Snap Store
 import kairo_web as web          # sites que abrem como programas
 
 MOTOR = os.environ.get("KAIRO_LOJA_MOTOR", "/usr/local/libexec/kairo-loja-motor")
-STEAM = "linux-steam-utils"; SEMPRE = {STEAM, "linux-chrome"}      # aparecem mesmo quando o servidor está sem eles
+STEAM = "linux-steam-utils"; SEMPRE = {STEAM, "linux-chrome", "chromium"}      # aparecem mesmo quando o servidor está sem eles
 def proton():
     """Endereço do Proton que combina com o wine-proton instalado; versões diferentes não funcionam juntas."""
     v = re.search(r"wine-(\d+)", saida("/usr/local/wine-proton/bin/wine", "--version", prazo=15) or saida("/usr/local/wine-proton/bin/wine64", "--version", prazo=15))
@@ -350,6 +350,7 @@ class Loja(Gtk.Window):
                 if kairo:
                     c = classe(Gtk.Box(orientation=1, spacing=6), "cartao"); c.add(rot(f"Kairo OS {kairo['versao']}", "secao")); c.add(rot(f"Você usa a versão {kairo['atual']}. Download de " + f"{max(kairo['tamanho']/1048576, .1):.1f} MB.".replace(".", ",", 1), "suave"))
                     for t in kairo["novidades"][:12]: c.add(rot("• " + str(t), wrap=True))
+                    k = classe(Gtk.Button(label="Atualizar o Kairo OS", halign=Gtk.Align.START, margin_top=6, sensitive=not self.agora), "principal"); k.connect("clicked", lambda *_: self.pedir("sistema", None)); c.add(k)
                     cx.pack_start(c, False, False, 0); cx.reorder_child(c, 2); c.show_all()
                 base = [x for x in nomes if x.startswith("FreeBSD-")]; progs = [x for x in nomes if x not in base]
                 n = len(nomes) + bool(kairo); est.set_text("Tudo está atualizado." if not n else "1 atualização disponível." if n == 1 else f"{n} atualizações disponíveis."); self.nav[("atualizacoes", None)].rotulo.set_text(f"Atualizações ({n})" if n else "Atualizações"); b.set_sensitive(bool(n) and not self.agora)
@@ -376,7 +377,7 @@ class Loja(Gtk.Window):
         if self.agora or not self.fila: return
         if not self.autorizar(): self.fila.clear(); return      # a autorização pode ter vencido durante uma instalação longa
         self.agora = acao, pac = self.fila.pop(0); nome = self.apps[pac].nome if pac in self.apps else self.fora_nomes.get(pac, pac or "")
-        self.titulo = {"instalar": f"Instalando {nome}", "web": f"Instalando {nome}", "remover": f"Removendo {nome}", "atualizar": "Atualizando o Kairo OS", "catalogo": "Buscando a lista de programas", "windows": "Instalando o suporte a Windows", "linux": "Instalando a camada Linux", "linux-tirar": f"Removendo {nome}", "linux-deb": f"Instalando {os.path.basename(nome)}", **{f"{t}-{x}": f"{y} {os.path.basename(nome)}" for t in LOJAS for x, y in (("instalar", "Instalando"), ("remover", "Removendo"))}}[acao]
+        self.titulo = {"instalar": f"Instalando {nome}", "web": f"Instalando {nome}", "remover": f"Removendo {nome}", "atualizar": "Atualizando tudo", "sistema": "Atualizando o Kairo OS", "catalogo": "Buscando a lista de programas", "windows": "Instalando o suporte a Windows", "linux": "Instalando a camada Linux", "linux-tirar": f"Removendo {nome}", "linux-deb": f"Instalando {os.path.basename(nome)}", **{f"{t}-{x}": f"{y} {os.path.basename(nome)}" for t in LOJAS for x, y in (("instalar", "Instalando"), ("remover", "Removendo"))}}[acao]
         self.pe.set_no_show_all(False); self.pe.show(); self.andar(0, self.titulo)
         executar(["sudo", "-n", MOTOR, acao] + ([pac.split(":", 1)[1] if acao.split("-")[0] in LOJAS else pac] if pac else []), lambda f, t: self.andar(f, self.titulo + t), self.fim)
     def andar(self, f, t): self.pe_txt.set_text(t + (f"  (mais {len(self.fila)} na fila)" if self.fila else "")); self.pe_bar.set_fraction(min(f, 1)); self.pe_pct.set_text(f"{f*100:.0f}%")
@@ -385,7 +386,7 @@ class Loja(Gtk.Window):
         if ok and acao == "web": web.instalar(pac[4:])
         if not ok:
             det = motivo(log)
-            avisar({"instalar": "Não foi possível instalar.", "web": "Não foi possível instalar.", "remover": "Não foi possível remover.", "atualizar": "A atualização não terminou.", "catalogo": "Não foi possível buscar a lista de programas."}.get(acao, "Não foi possível concluir."), det, self)
+            avisar({"instalar": "Não foi possível instalar.", "web": "Não foi possível instalar.", "remover": "Não foi possível remover.", "atualizar": "A atualização não terminou.", "sistema": "A atualização não terminou.", "catalogo": "Não foi possível buscar a lista de programas."}.get(acao, "Não foi possível concluir."), det, self)
         else:
             av = [l[7:] for l in log if l.startswith("AVISO: ")]
             if av: avisar("Concluído, com um aviso.", "\n".join(av), self)

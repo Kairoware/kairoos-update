@@ -12,11 +12,14 @@ grupo() { [ -z "$quem" ] || [ "$quem" = root ] || pw groupmod "$1" -m "$quem"; }
 vigiar() {
 	[ -f "/boot/modules/$1.ko" ] || erro "o driver foi baixado, mas não traz o módulo $1 para esta versão do sistema."
 	mkdir -p $D; rm -f $D/desligados $D/tentativas $D/falhas; sysrc kairo_drivers_list+=" $1" >/dev/null || erro "não foi possível ativar o driver."
+	case " $(sysrc -qn kairo_drivers_list) " in *" $1 "*) ;; *) erro "a mudança não ficou gravada em /etc/rc.conf." ;; esac
+	fsync /etc/rc.conf
 }
 nvidia() {
 	baixar "$1"
 	if [ -f /boot/modules/nvidia-modeset.ko ]; then vigiar nvidia-modeset; else vigiar nvidia; fi
 }
+case "$1" in instalar) /usr/local/libexec/kairo-completar esperar ;; esac
 case "$1" in
 catalogo) exec /usr/local/libexec/kairo-fluir pkg update ;;
 instalar)
@@ -45,11 +48,13 @@ instalar)
 		kldload -n "$m" || erro "o sistema recusou o driver $m."; sysrc kld_list+=" $m" >/dev/null ;;
 	*) erro "driver desconhecido." ;;
 	esac
+	# Até o próximo início, o Assistente pede para reiniciar. Depois dele, mostra o que aconteceu
+	case "$2" in modulo:*|webcam|mesa|nvidia-linux) ;; *) mkdir -p $D; echo "$2" >> $D/esperando ;; esac
 	echo "@100 Pronto" ;;
 religar)
 	# Depois de uma falha: volta a tentar os drivers que a proteção desligou
 	[ -s $D/desligados ] || erro "não há driver desligado."
-	for m in $(cat $D/desligados); do [ ! -f "/boot/modules/$m.ko" ] || sysrc kairo_drivers_list+=" $m" >/dev/null; done; rm -f $D/desligados $D/tentativas $D/falhas ;;
+	for m in $(cat $D/desligados); do [ ! -f "/boot/modules/$m.ko" ] || sysrc kairo_drivers_list+=" $m" >/dev/null; done; rm -f $D/desligados $D/tentativas $D/falhas; echo religar >> $D/esperando ;;
 desligar)
 	case "$2" in i915kms|amdgpu|radeonkms|nvidia-modeset|nvidia|vboxguest) sysrc kairo_drivers_list-=" $2" >/dev/null; rm -f $D/falhas ;; *) erro "driver desconhecido." ;; esac ;;
 *) erro "ação desconhecida." ;;
