@@ -1,0 +1,103 @@
+#!/bin/sh
+# Configurações: parte que roda como administrador. Só aceita as ações abaixo. Senhas chegam pela entrada padrão, nunca como argumento.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+export ASSUME_ALWAYS_YES=yes LC_ALL=C.UTF-8
+erro() { echo "ERRO: $*"; exit 1; }
+confere() { printf '%s\n' "$2" | grep -Eqx "$1" || erro "$3"; }
+IP='([0-9]{1,3}\.){3}[0-9]{1,3}'
+ip_ok() { confere "$IP" "$1" "endereço inválido: $1"; for o in $(echo "$1" | tr . ' '); do [ "$o" -le 255 ] || erro "endereço inválido: $1"; done; }
+placa_ok() { confere '[a-z][a-z0-9_]*[0-9]+' "$1" "placa de rede inválida."; ifconfig "$1" >/dev/null 2>&1 || erro "placa de rede não encontrada."; }
+conta_ok() { confere '[a-z][a-z0-9_]{0,15}' "$1" "nome de usuário inválido. Use letras minúsculas e números."; }
+pessoa_ok() { conta_ok "$1"; u=$(id -u "$1" 2>/dev/null) || erro "usuário não encontrado."; [ "$u" -ge 1000 ] && [ "$u" -lt 60000 ] && [ "$1" != steam ] || erro "esta conta é do sistema."; }
+# Troca ou acrescenta nome=valor em /etc/sysctl.conf
+guardar() { touch /etc/sysctl.conf; grep -v "^$1=" /etc/sysctl.conf > /etc/sysctl.conf.novo; echo "$1=$2" >> /etc/sysctl.conf.novo; mv /etc/sysctl.conf.novo /etc/sysctl.conf; }
+reiniciar_rede() { service netif restart "$1"; service routing restart; }
+liga() { case "$1" in sim|nao) ;; *) erro "valor inválido." ;; esac; [ "$1" = sim ] && echo YES || echo NO; }
+W=${KAIRO_WPA:-/etc/wpa_supplicant.conf}
+# Espera a rede aceitar e dar um endereço. Sem isto, uma senha errada parecia ter funcionado
+aguardar() { n=0; while [ $n -lt 25 ]; do ifconfig wlan0 2>/dev/null | grep -q 'inet [1-9]' && ifconfig wlan0 | grep -q 'status: associated' && return 0; sleep 1; n=$((n + 1)); done; return 1; }
+rede_ok() { [ -n "$rede" ] && [ ${#rede} -le 32 ] || erro "nome de rede inválido."; case "$rede" in *\"*|*\\*) erro "este nome de rede tem símbolos que ainda não são aceitos." ;; esac; touch "$W"; chmod 600 "$W"; }
+# Copia o arquivo sem a rede de mesmo nome
+sem_rede() { awk -v r="	ssid=\"$rede\"" '/^network=\{/{b="";d=1} d{b=b $0 "\n"; if($0==r)x=1; if($0=="}"){if(!x)printf "%s",b;d=0;x=0} next} {print}' "$W"; }
+por_arquivo() { chmod 600 "$W.novo"; mv "$W.novo" "$W"; }
+acao=$1; shift
+case "$acao" in
+idioma-entrada)	# idioma da tela de entrada
+	confere '[a-z]{2}_[A-Z]{2}' "$1" "idioma inválido."; [ -d "/usr/share/locale/$1.UTF-8" ] || erro "este idioma não existe no sistema."
+	sysrc lightdm_env="LANG=$1.UTF-8" >/dev/null || erro "não foi possível gravar." ;;
+encerrar)	# Gerenciador de Tarefas: processo de outra conta ou do sistema
+	confere '[0-9]{1,7}' "$1" "tarefa inválida."; [ "$1" -gt 1 ] || erro "esta tarefa faz parte do núcleo do sistema."
+	set -- "$1" "$2" "$(ps -o ppid= -p "$1" | tr -d ' ')" "$(ps -o comm= -p "$1")"; [ -n "$3" ] || erro "esta tarefa já terminou."
+	case "$4" in kernel|init|pagedaemon|syncer|bufdaemon|vnlru|geom|intr|zfskern|devd|lightdm|Xorg) erro "o computador precisa desta tarefa para funcionar." ;; esac
+	[ "$2" = forcar ] && s=KILL || s=TERM; kill -$s "$1" || erro "não foi possível encerrar." ;;
+resolucao) confere '[0-9]{3,4}x[0-9]{3,4}' "$1" "resolução inválida."; sysrc -f /boot/loader.conf "efi_max_resolution=$1" >/dev/null ;;
+nome)
+	confere '[A-Za-z0-9]([A-Za-z0-9-]{0,30}[A-Za-z0-9])?' "$1" "nome inválido. Use letras, números e hífen."
+	sysrc hostname="$1" >/dev/null && hostname "$1"; grep -q "127.0.0.1.*[[:space:]]$1\$" /etc/hosts || printf '127.0.0.1\t%s\n' "$1" >> /etc/hosts ;;
+rede-auto) placa_ok "$1"; sysrc "ifconfig_$1=DHCP" >/dev/null; sysrc -x defaultrouter 2>/dev/null; reiniciar_rede "$1" ;;
+rede-fixa)
+	placa_ok "$1"; ip_ok "$2"; ip_ok "$3"; ip_ok "$4"
+	sysrc "ifconfig_$1=inet $2 netmask $3" defaultrouter="$4" >/dev/null || erro "não foi possível gravar."; reiniciar_rede "$1" ;;
+dns-auto) rm -f /etc/resolvconf.conf; resolvconf -u ;;
+dns)
+	ip_ok "$1"; [ -z "$2" ] || ip_ok "$2"
+	printf '# Escrito pelas Configurações do Kairo\nname_servers="%s"\nresolv_conf_local_only=NO\n' "$1${2:+ $2}" > /etc/resolvconf.conf; resolvconf -u ;;
+reconectar) placa_ok "$1"; reiniciar_rede "$1" ;;
+wifi-ligar)
+	confere '[a-z][a-z0-9_]*[0-9]+' "$1" "placa inválida."; case " $(sysctl -n net.wlan.devices) " in *" $1 "*) ;; *) erro "placa sem fio não encontrada." ;; esac
+	touch /etc/wpa_supplicant.conf; chmod 600 /etc/wpa_supplicant.conf
+	sysrc "wlans_$1=wlan0" ifconfig_wlan0="WPA DHCP" >/dev/null; service netif start wlan0 ;;
+wifi-desligar)
+	for d in $(sysctl -n net.wlan.devices); do sysrc -x "wlans_$d" 2>/dev/null; done; service netif stop wlan0 >/dev/null 2>&1; ifconfig wlan0 destroy 2>/dev/null; true ;;
+wifi-ver)	# Só leitura: por isso o sudo o libera sem senha. As redes salvas e as que estão no ar
+	[ ! -r "$W" ] || sed -n 's/^	ssid="\(.*\)"$/salva|\1/p' "$W"
+	! ifconfig wlan0 >/dev/null 2>&1 || { ifconfig wlan0 up; timeout 12 ifconfig wlan0 scan 2>/dev/null || ifconfig wlan0 list scan; } ;;
+wifi-usar)	# Uma rede já salva passa a ser a preferida
+	IFS= read -r rede; rede_ok; grep -qxF "	ssid=\"$rede\"" "$W" || erro "esta rede não está salva."
+	awk -v r="	ssid=\"$rede\"" '/^	priority=/{next} {print} $0==r{print "	priority=10"}' "$W" > "$W.novo"; por_arquivo; service netif restart wlan0
+	aguardar || erro "não foi possível entrar em $rede. Chegue mais perto ou, se a senha mudou, esqueça a rede e entre de novo." ;;
+wifi-esquecer) IFS= read -r rede; rede_ok; sem_rede > "$W.novo"; por_arquivo; service netif restart wlan0; true ;;
+wifi-entrar)
+	IFS= read -r rede; IFS= read -r senha; rede_ok
+	# Tira a rede de mesmo nome, se já existir, e grava a nova, que passa a ser a preferida
+	sem_rede | grep -v '^	priority=' > "$W.novo"
+	if [ -n "$senha" ]; then
+		[ ${#senha} -ge 8 ] && [ ${#senha} -le 63 ] || erro "a senha do Wi-Fi precisa ter de 8 a 63 caracteres."
+		chave=$(printf '%s\n' "$senha" | wpa_passphrase "$rede" | awk -F= '/^\tpsk=/{print $2}'); [ -n "$chave" ] || erro "senha inválida."
+		printf 'network={\n\tssid="%s"\n\tpriority=10\n\tpsk=%s\n}\n' "$rede" "$chave" >> "$W.novo"
+	else printf 'network={\n\tssid="%s"\n\tpriority=10\n\tkey_mgmt=NONE\n}\n' "$rede" >> "$W.novo"; fi
+	cp -p "$W" "$W.antes"; por_arquivo; service netif restart wlan0
+	aguardar || { mv "$W.antes" "$W"; service netif restart wlan0; erro "não foi possível entrar em $rede. Confira a senha e tente de novo."; }
+	rm -f /etc/wpa_supplicant.conf.antes ;;	# a cópia guardaria senhas à toa
+fuso)
+	confere '[A-Za-z_]+(/[A-Za-z0-9_+-]+){1,2}' "$1" "fuso inválido."; [ -f "/usr/share/zoneinfo/$1" ] || erro "fuso não encontrado."
+	cp "/usr/share/zoneinfo/$1" /etc/localtime && echo "$1" > /var/db/zoneinfo ;;
+hora-auto) v=$(liga "$1"); sysrc ntpd_enable="$v" ntpd_sync_on_start="$v" >/dev/null; if [ "$v" = YES ]; then service ntpd restart; else service ntpd onestop; fi; true ;;
+hora) confere '20[0-9]{10}' "$1" "data inválida."; date "$1" >/dev/null || erro "data inválida." ;;
+som-saida) confere '[0-9]{1,2}' "$1" "saída inválida."; sysctl "hw.snd.default_unit=$1" >/dev/null || erro "saída de som não encontrada."; guardar hw.snd.default_unit "$1" ;;
+firewall)
+	if [ "$(liga "$1")" = YES ]; then
+		portas=""; [ "$(sysrc -n sshd_enable)" != YES ] || portas="22/tcp"
+		sysrc firewall_type=workstation firewall_quiet=YES firewall_myservices="$portas" firewall_allowservices=any firewall_enable=YES >/dev/null || erro "não foi possível gravar."
+		service ipfw start >/dev/null || { sysrc firewall_enable=NO >/dev/null; service ipfw onestop >/dev/null; erro "o firewall não iniciou."; }
+	else service ipfw onestop >/dev/null; sysrc firewall_enable=NO >/dev/null; fi ;;
+acesso)
+	v=$(liga "$1"); sysrc sshd_enable="$v" >/dev/null; if [ "$v" = YES ]; then service sshd start; else service sshd onestop; fi
+	[ "$(sysrc -n firewall_enable)" != YES ] || exec "$0" firewall sim; true ;;
+senha) pessoa_ok "$1"; IFS= read -r s; [ ${#s} -ge 4 ] || erro "a senha precisa ter pelo menos 4 caracteres."; printf '%s\n' "$s" | pw usermod "$1" -h 0 || erro "não foi possível trocar a senha." ;;
+nome-pessoa) pessoa_ok "$1"; case "$2" in ""|*[:,\"\\]*) erro "nome inválido." ;; esac; pw usermod "$1" -c "$2" ;;
+conta-criar)
+	conta_ok "$1"; ! pw usershow "$1" >/dev/null 2>&1 || erro "já existe um usuário com esse nome."; IFS= read -r nome; IFS= read -r s
+	case "$nome" in ""|*[:,\"\\]*) erro "nome inválido." ;; esac; [ ${#s} -ge 4 ] || erro "a senha precisa ter pelo menos 4 caracteres."
+	g=video; [ "$(liga "$2")" = NO ] || g=wheel,operator,video
+	printf '%s\n' "$s" | pw useradd -n "$1" -c "$nome" -m -M 700 -G "$g" -s /bin/sh -h 0 || erro "não foi possível criar a conta." ;;
+conta-remover) pessoa_ok "$1"; [ "$1" != "$SUDO_USER" ] || erro "você não pode remover a conta em uso."; pw userdel "$1" || erro "não foi possível remover."; for x in foto papel cor tela; do rm -f "/var/db/kairo-contas/${1:?}.$x"; done; echo "AVISO: os arquivos continuam em /home/$1." ;;
+entrar-direto)
+	f=/usr/local/etc/lightdm/lightdm.conf.d/60-entrar-direto.conf
+	if [ "$1" = nao ]; then rm -f $f; else pessoa_ok "$1"; printf '[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\n' "$1" > $f; fi ;;
+limpar) pkg clean -a; pkg autoremove ;;
+impressoras)
+	/usr/local/libexec/kairo-instalar cups cups-filters system-config-printer || erro "não foi possível baixar. Verifique a internet."
+	pw groupmod cups -m "$SUDO_USER" 2>/dev/null; sysrc cupsd_enable=YES >/dev/null; service cupsd start; service devd restart >/dev/null ;;
+*) erro "ação desconhecida." ;;
+esac

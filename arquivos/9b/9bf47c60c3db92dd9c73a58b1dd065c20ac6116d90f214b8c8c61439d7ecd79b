@@ -1,0 +1,102 @@
+#!/bin/sh
+# kpm: gerenciador de pacotes do Kairo OS (Kairo Package Manager). Usa os mesmos pacotes da App Store.
+MOTOR=${KPM_MOTOR:-/usr/local/libexec/kairo-loja-motor}
+n=; z=; [ -t 1 ] && { n=$(printf '\033[1;36m'); z=$(printf '\033[0m'); }
+raiz() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+erro() { echo "kpm: $*" >&2; exit 1; }
+ajuda() { cat <<F
+${n}kpm${z}, o gerenciador de pacotes do Kairo OS
+
+  kpm instalar NOME...    instala programas (ou um arquivo .pkg)
+  kpm remover NOME...     remove programas
+  kpm buscar TEXTO        procura no servidor
+  kpm listar [TEXTO]      mostra o que está instalado
+  kpm info NOME           detalhes de um programa
+  kpm update              busca as listas dos servidores e diz o que há de novo
+  kpm atualizar           instala as novidades do sistema e dos programas
+  kpm atualizar sistema   atualiza só o Kairo OS, que é mais rápido
+  kpm limpar              remove sobras e downloads antigos
+  kpm arquivos NOME       arquivos que um programa instalou
+  kpm dono ARQUIVO        de qual programa é um arquivo
+  kpm verificar           procura arquivos danificados
+
+Também aceita: install, remove, search, list, upgrade. E o comando apt, para quem vem do Linux: sudo apt update.
+Para o Flathub e a Snap Store, use os comandos flatpak e snap.
+F
+}
+nomes() { for p; do printf '%s\n' "$p" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9_.+-]*' || erro "nome inválido: $p"; done; }
+precisa() { [ "$1" -gt 0 ] || { ajuda; exit 1; }; }
+catalogo() { [ -n "$(pkg rquery -U '%n' pkg 2>/dev/null)" ] || { echo "Baixando a lista de programas..."; raiz /usr/local/libexec/kairo-lista; } || erro "sem acesso ao servidor. Verifique a internet."; }
+instalado() { pkg info -e "$1" 2>/dev/null; }
+tabela() { awk -F'|' '{ printf "%-30s %-16s %s\n", substr($1,1,30), substr($2,1,16), substr($3,1,70) }'; }
+# As partes do próprio Kairo OS, na mesma lista que a App Store usa
+protegido() { case "$1" in FreeBSD-*) return 0 ;; esac; case "$(sed -n 's/^PROTEGIDOS="\(.*\)"$/\1/p' "$MOTOR" 2>/dev/null)" in *" $1 "*) return 0 ;; esac; return 1; }
+
+cmd=${1:-ajuda}; [ $# -gt 0 ] && shift
+# Só um programa pode instalar por vez: espera a instalação em segundo plano do sistema
+case "$cmd:${1:-}" in atualizar:sistema|upgrade:sistema) ;; instalar:*|install:*|add:*|remover:*|remove:*|delete:*|atualizar:*|update:*|listas:*|upgrade:*) [ ! -x /usr/local/libexec/kairo-completar ] || /usr/local/libexec/kairo-completar esperar | sed 's/^@[0-9]* *//;/^$/d' ;; esac
+case "$cmd" in
+instalar|install|add)
+	precisa $#; comuns=""
+	for p; do
+		case "$p" in
+		*.pkg) [ -f "$p" ] || erro "arquivo não encontrado: $p"; echo "Atenção: só instale arquivos .pkg de quem você confia."; raiz pkg add "$p" || exit 1 ;;
+		linux-*) nomes "$p"; raiz "$MOTOR" instalar "$p" || exit 1 ;;		# precisa antes da camada Linux
+		*) nomes "$p"; comuns="$comuns $p" ;;
+		esac
+	done
+	[ -z "$comuns" ] || { catalogo; raiz /usr/local/libexec/kairo-lista && raiz pkg install -U $comuns; } ;;
+remover|remove|delete)
+	precisa $#; nomes "$@"
+	for p; do
+		instalado "$p" || erro "$p não está instalado."
+		! protegido "$p" || erro "$p faz parte do Kairo OS e não pode ser removido."
+	done
+	# O que mais sairia junto? Nada do sistema pode ir de carona
+	for j in $(pkg query '%rn' "$@" 2>/dev/null | sort -u); do
+		! protegido "$j" || erro "o Kairo OS precisa deste programa ($j depende dele)."
+	done
+	for j in $(raiz env ASSUME_ALWAYS_YES=yes pkg delete -n "$@" 2>/dev/null | sed -n 's/^[[:space:]]*\([A-Za-z0-9][^: ]*\):.*/\1/p'); do
+		! protegido "$j" || erro "isso também removeria $j, que faz parte do Kairo OS."
+	done
+	raiz pkg delete "$@" ;;
+buscar|search)
+	precisa $#; catalogo
+	r=$(pkg rquery -U '%n|%v|%c' | grep -v '^FreeBSD-' | grep -iF -- "$*" | sort -u); [ -n "$r" ] || { echo "Nada encontrado para \"$*\"."; exit 1; }
+	# Primeiro os que têm o texto no nome
+	printf '%s\n' "$r" | awk -F'|' -v t="$*" '{ a = tolower($1); b = tolower(t); i = index(a, b); print (a == b ? 0 : i == 1 ? 1 : i ? 2 : 3) "|" $0 }' | sort -t'|' -k1,1n -k2,2 | cut -d'|' -f2- | head -40 | tabela
+	t=$(printf '%s\n' "$r" | wc -l); [ "$t" -le 40 ] || echo "... e mais $((t - 40)). Use um texto mais específico." ;;
+listar|list)
+	pkg query -a '%n|%v|%c' | grep -v '^FreeBSD-' | grep -iF -- "$*" | sort -f | tabela
+	echo; echo "$(pkg query -a '%n' | grep -vc '^FreeBSD-') programas e bibliotecas instalados." ;;
+info|detalhes)
+	precisa $#; nomes "$1"; f='Nome:      %n\nVersão:    %v\nTamanho:   %sh\nSite:      %w\n\n%e\n'
+	if instalado "$1"; then echo "${n}Instalado${z}"; pkg query "$f" "$1"; else catalogo; r=$(pkg rquery -U "$f" "$1"); [ -n "$r" ] || erro "não conheço \"$1\". Tente: kpm buscar $1"; echo "Não instalado"; printf '%s\n' "$r"; fi ;;
+update|listas)	# como o "apt update": só busca as listas
+	echo "Buscando as listas nos servidores..."
+	raiz true || exit 1; raiz /usr/local/libexec/kairo-lista agora >/dev/null 2>&1 & l=$!; n1=0
+	while kill -0 $l 2>/dev/null; do sleep 1; n1=$((n1 + 1)); [ $((n1 % 10)) -ne 0 ] || echo "  organizando a lista nova, há $n1 segundos. Só acontece quando o servidor mudou..."; done
+	wait $l || erro "não foi possível falar com o servidor de programas. Verifique a internet."
+	k=$(/usr/local/libexec/kairo-atualizar-motor ver 2>/dev/null); a=$(cat /usr/local/share/kairo/versao)
+	case "$k" in
+	'{"'*) echo "Kairo OS:   versão $(printf '%s\n' "$k" | sed 's/^{"versao": "\([0-9.]*\)".*/\1/') disponível (você usa a $a)" ;;
+	'{}') echo "Kairo OS:   em dia ($a)"; k= ;;
+	*) echo "Kairo OS:   o servidor de atualizações não respondeu"; k= ;;
+	esac
+	l=$(pkg version -RUl '<' 2>/dev/null | awk '{print $1}' | sed 's/-[^-]*$//'); b=$(printf '%s\n' "$l" | grep -c '^FreeBSD-'); p=$(printf '%s\n' "$l" | grep -v '^FreeBSD-' | grep -c .)
+	[ "$b" -eq 0 ] && echo "Núcleo:     em dia" || echo "Núcleo:     há atualização, componentes: $b"
+	[ "$p" -eq 0 ] && echo "Programas:  em dia" || { echo "Programas:  $p para atualizar"; printf '%s\n' "$l" | grep -v '^FreeBSD-' | head -15 | sed 's/^/  /'; [ "$p" -le 15 ] || echo "  e mais $((p - 15))"; }
+	[ -z "$k" ] && [ "$b" -eq 0 ] && [ "$p" -eq 0 ] || echo "Para instalar tudo: ${n}sudo kpm upgrade${z}" ;;
+atualizar|upgrade)
+	[ "${1:-}" = sistema ] || { raiz /usr/local/libexec/kairo-lista agora && raiz pkg upgrade -U || exit 1; }
+	raiz /usr/local/libexec/kairo-atualizar-motor aplicar | sed "s/^@[0-9]* //"
+	[ "${1:-}" = sistema ] || [ ! -d /compat/kairo ] || raiz /usr/local/libexec/kairo-pacotes-motor atualizar ;;
+limpar|clean) raiz pkg autoremove && raiz pkg clean ;;
+arquivos|files) precisa $#; nomes "$1"; instalado "$1" || erro "$1 não está instalado."; pkg query '%Fp' "$1" ;;
+dono|which) precisa $#; r=$(pkg which -q "$1" 2>/dev/null); [ -n "$r" ] && echo "$r" || erro "nenhum programa instalou $1." ;;
+verificar|check)	# o Kairo Internet é o Chromium com outro nome: essas diferenças são nossas
+	raiz pkg check -sa 2>&1 | grep -Ev 'share/(chromium/locales/|applications/chromium)'; raiz pkg check -da ;;
+ajuda|help|-h|--help) ajuda ;;
+versao|--version) echo "kpm $(cat /usr/local/share/kairo/versao)" ;;
+*) echo "Comando desconhecido: $cmd"; ajuda; exit 1 ;;
+esac

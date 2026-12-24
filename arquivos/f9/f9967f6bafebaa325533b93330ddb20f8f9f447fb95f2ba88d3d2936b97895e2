@@ -1,0 +1,44 @@
+#!/bin/sh
+# Assistente de Drivers: lê o hardware. Só leitura e sem argumentos; por isso o sudo o libera sem senha (a lista de USB exige administrador).
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+s() { echo "== $1"; }
+s maquina
+echo "vm=$(sysctl -n kern.vm_guest)"; echo "produto=$(kenv -q smbios.system.product)"; echo "cpu=$(sysctl -n hw.model)"
+echo "video=$(sysctl -n hw.pci.default_vgapci_unit)"; echo "lista=$(sysrc -qn kairo_drivers_list 2>/dev/null)"
+echo "desligados=$(cat /var/db/kairo-drivers/desligados 2>/dev/null)"
+echo "falhas=$(cat /var/db/kairo-drivers/falhas 2>/dev/null | tr '\n' ' ')"
+# O que foi instalado depois que o computador ligou ainda depende de reiniciar
+e=/var/db/kairo-drivers/esperando; [ -z "$(find $e -newer /var/run/dmesg.boot 2>/dev/null)" ] || echo "espera=$(tr '\n' ' ' < $e)"
+[ ! -e /var/db/kairo-drivers/trocando ] || echo "trocando=sim"
+echo "seguro=$(kenv -q boot_safe)$(kenv -q kld_disable)"; [ ! -e /dev/dri/card0 ] || echo "placa=sim"
+s registro; cat /var/db/kairo-drivers/registro 2>/dev/null; [ ! -s /var/db/kairo-drivers/registro.antes ] || { echo "Início anterior:"; cat /var/db/kairo-drivers/registro.antes; }
+s mensagens; dmesg | grep -iE 'drm|i915|amdgpu|radeon|nvidia|firmware|kld|module|ath|wlan|iwm|iwlwifi|rtw|re0|panic' | tail -60
+s pci; pciconf -lv
+s usb; usbconfig dump_device_desc dump_curr_config_desc show_ifdrv 2>/dev/null
+s carregados; kldstat | awk 'NR > 1 {print $NF}'
+# Módulos que já vêm no sistema e servem para aparelhos PCI sem driver
+s modulos
+pciconf -l | grep '^none' | while read -r nome resto; do
+	id=$(printf '%s\n' "$resto" | grep -oE '(class|vendor|device|subvendor|subdevice)=0x[0-9a-f]+' | tr '\n' ' ')
+	for m in $(devmatch -q -p "? at $id on pci0" 2>/dev/null | grep -Ex '[A-Za-z0-9_.-]+' | sed 's/\.ko$//' | sort -u); do
+		[ -f "/boot/kernel/$m.ko" ] && echo "${nome%:} $m"
+	done
+done
+# Firmware: usa a tabela do próprio sistema, um aparelho de cada vez
+s firmware
+LIBEXEC_PATH=/usr/libexec/fwget
+if [ -f $LIBEXEC_PATH/pci ]; then
+	. $LIBEXEC_PATH/pci
+	addpkg() { for x in $1; do echo "${linha%%[!a-z0-9_@:]*} $x"; done; }
+	log_verbose() { :; }
+	/usr/sbin/pciconf -l | while IFS= read -r linha; do
+		pciconf() { printf '%s\n' "$linha"; }
+		pci_search_packages
+	done | sed 's/: / /'
+fi
+s instalados; pkg query -a %n
+s servidor
+pkg rquery -U %n drm-kmod drm-612-kmod xf86-input-wacom linux-nvidia-libs linux-nvidia-libs-580 linux-nvidia-libs-470 linux-nvidia-libs-390 linux-nvidia-libs-340 nvidia-driver nvidia-driver-580 nvidia-driver-470 nvidia-driver-390 nvidia-driver-340 virtualbox-ose-additions-72 webcamd \
+	realtek-re-kmod cpu-microcode-intel cpu-microcode-amd wifi-firmware-mt7601u-kmod 2>/dev/null
+pkg rquery -U -x %n '^wifi-firmware-' 2>/dev/null
+s fim

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Lista de programas dos servidores. Montar a lista inteira leva perto de um minuto num computador simples, então ela só é refeita quando mudou, e
+# quase sempre em segundo plano (cron.d/kairo). Roda como administrador.
+#   kairo-lista         usa a que já existe, se foi conferida nas últimas 12 horas; senão, confere
+#   kairo-lista agora   confere já. Se nada mudou no servidor, leva um instante
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes LC_ALL=C.UTF-8
+M=/var/db/kairo/lista.conferida; C=/usr/local/etc/pkg/repos/kairo.conf
+# Conferida há menos de $1 minutos e depois da última mudança nos endereços
+recente() { [ -n "$(find $M -mmin "-$1" 2>/dev/null)" ] && [ ! $C -nt $M ] && [ -n "$(pkg rquery -U -r FreeBSD-ports %n pkg 2>/dev/null)" ]; }
+if [ "$1" = travado ]; then
+	# Outro programa pode ter acabado de fazer o mesmo enquanto este esperava a vez
+	! recente 2 || exit 0
+	/usr/local/libexec/kairo-fluir pkg update || exit 1
+	touch $M; exit 0
+fi
+[ "$1" = agora ] || ! recente 720 || exit 0
+mkdir -p /var/db/kairo; exec lockf -k -t 900 /var/db/kairo/lista.trava "$0" travado

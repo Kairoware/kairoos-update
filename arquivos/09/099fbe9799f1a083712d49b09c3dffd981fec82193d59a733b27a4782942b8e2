@@ -1,0 +1,136 @@
+"""Páginas Wi-Fi e Bluetooth das Configurações. As listas aparecem e se atualizam sozinhas; o que está conectado fica no alto, em destaque."""
+import time
+from kairo_comum import *
+
+WIFI = os.environ.get("KAIRO_CONFIG_MOTOR", "/usr/local/libexec/kairo-config-motor"); BT = os.environ.get("KAIRO_BT_MOTOR", "/usr/local/libexec/kairo-bluetooth")
+TIPOS = {"som": ("Fone ou caixa de som", ["audio-headphones", "audio-card"]), "teclado": ("Teclado", ["input-keyboard"]), "mouse": ("Mouse", ["input-mouse"]), "controle": ("Controle", ["input-gaming"]), "celular": ("Celular", ["phone"]), "outro": ("Outro aparelho", ["bluetooth"])}
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+
+# ---------- leitura, sem interface ----------
+def ssid(t):
+    """Nomes com acento chegam em hexadecimal."""
+    try: return bytes.fromhex(t[2:]).decode() if re.fullmatch(r"0x(?:[0-9a-f]{2})+", t) else t
+    except ValueError: return t
+def redes(linhas):
+    """({nome: (sinal em dBm, tem senha)}, {salvas}) do que o motor devolve."""
+    ar, salvas = {}, set()
+    for l in linhas:
+        if l.startswith("salva|"): salvas.add(l[6:]); continue
+        m = re.match(r"(.*?)\s+((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\s+\d+\s+\S+\s+(-?\d+):-?\d+\s+\d+\s+(\S+)", l)
+        n = m and ssid(m[1].strip())
+        if n and int(m[3]) > ar.get(n, (-999,))[0]: ar[n] = (int(m[3]), "P" in m[4])
+    return ar, salvas
+def wifi_atual():
+    """(nome, endereço) da rede em uso; endereço vazio enquanto ainda está entrando."""
+    s = saida("ifconfig", "wlan0"); m = re.search(r'ssid (?:"([^"]*)"|(\S+))', s); ip = re.search(r"inet (\S+)", s)
+    return (ssid(m[1] or m[2]), ip[1] if ip else "") if m and (m[1] or m[2]) and "status: associated" in s else None
+def nivel(dbm): return 4 if dbm > -55 else 3 if dbm > -67 else 2 if dbm > -77 else 1
+FORCA = {4: "Sinal excelente", 3: "Sinal bom", 2: "Sinal médio", 1: "Sinal fraco"}
+def tipo(k):
+    """Tipo do aparelho pela classe que ele anuncia, xx:yy:zz."""
+    try: _, m, f = (int(x, 16) for x in k.split(":"))
+    except ValueError: return "outro"
+    m &= 31; return "som" if m == 4 else "celular" if m == 2 else ("mouse" if f & 0xc0 == 0x80 else "teclado" if f & 0x40 else "controle") if m == 5 else "outro"
+
+def fundo(f, depois):
+    """f numa linha à parte; depois(resultado) de volta na janela."""
+    def x(): r = f(); GLib.idle_add(lambda: depois(r) and False)
+    threading.Thread(target=x, daemon=True).start()
+def cartao(icone, nome, desc, *direita, destaque=False):
+    h = classe(Gtk.Box(spacing=16), "cartao", *(["em-uso"] if destaque else [])); h.pack_start(imagem([x + s for x in icone for s in ("-symbolic", "")], 28 if destaque else 22), False, False, 0)
+    t = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); h.pack_start(t, True, True, 0); t.add(rot(nome, "nome", ellipsize=Pango.EllipsizeMode.END)); t.add(rot(desc, "bom" if destaque else "suave", wrap=True))
+    for w in reversed(direita): w.set_valign(Gtk.Align.CENTER); h.pack_end(w, False, False, 0)
+    return h
+def botao(t, f, *cl): b = classe(Gtk.Button(label=t), *cl); b.connect("clicked", lambda *_: f()); return b
+def vivo(w): return w.get_toplevel().is_toplevel() and w.get_parent() is not None
+def limpar(cx): [w.destroy() for w in cx.get_children()]
+
+class Redes:
+    """Mistura das duas páginas na janela das Configurações (kairo_painel.py)."""
+    # ---------- Wi-Fi ----------
+    def p_wifi(self, cx):
+        ap = saida("sysctl", "-n", "net.wlan.devices").split()
+        if not ap: self.texto(cx, "Nenhuma placa sem fio pronta para usar. Máquinas virtuais não têm Wi-Fi: elas usam a conexão do computador.", "suave"); self.acao(cx, "Procurar drivers", lambda: abrir("kairo-drivers")); return
+        ligado = "wlan0" in saida("ifconfig", "-l").split()
+        self.chave(cx, "Wi-Fi", "", ligado, lambda sim: self.motor("Ligando o Wi-Fi", "wifi-ligar", ap[0]) if sim else self.motor("Desligando o Wi-Fi", "wifi-desligar"))
+        if not ligado: self.texto(cx, "Ligue o Wi-Fi para ver as redes por perto.", "suave"); return
+        topo = Gtk.Box(orientation=1, spacing=8); self.linha(cx, topo); cab = Gtk.Box(spacing=10); self.linha(cx, cab); cab.pack_start(rot("Redes por perto", "subtitulo"), False, False, 0); roda = Gtk.Spinner(active=True); cab.pack_start(roda, False, False, 0)
+        lista = Gtk.Box(orientation=1, spacing=8); self.linha(cx, lista); lista.add(rot("Procurando redes...", "suave")); antes = [None]
+        def mostrar(r):
+            if not vivo(lista) or not self.rol.get_sensitive(): return
+            (ar, salvas), at = r; roda.stop(); forma = (at, tuple(sorted((n, nivel(s), p) for n, (s, p) in ar.items())), tuple(sorted(salvas)))
+            if forma == antes[0]: return
+            antes[0] = forma; limpar(topo); limpar(lista)
+            if at:
+                n = at[0]; s = ar.get(n); d = ("Conectado" if at[1] else "Entrando...") + (f"  ·  {FORCA[nivel(s[0])]}" if s else "") + (f"  ·  {at[1]}" if at[1] else "")
+                topo.add(cartao([f"network-wireless-signal-{('weak', 'ok', 'good', 'excellent')[nivel(s[0]) - 1]}" if s else "network-wireless", "network-wireless"], n, d, botao("Esquecer", lambda: self.esquecer_rede(n)), destaque=True))
+            else: topo.add(cartao(["network-wireless-offline", "network-wireless"], "Sem conexão Wi-Fi", "Escolha uma rede abaixo."))
+            outras = sorted(((n, *x) for n, x in ar.items() if not at or n != at[0]), key=lambda x: (x[0] not in salvas, -x[1]))
+            for n, s, p in outras:
+                sal = n in salvas; bs = [botao("Conectar", lambda n=n, p=p, sal=sal: self.entrar_rede(n, p, sal), "principal")]
+                if sal: bs.insert(0, botao("Esquecer", lambda n=n: self.esquecer_rede(n)))
+                lista.add(cartao([f"network-wireless-signal-{('weak', 'ok', 'good', 'excellent')[nivel(s) - 1]}", "network-wireless"], n, "  ·  ".join(([ "Salva" ] if sal else []) + ["Com senha" if p else "Aberta, sem senha", FORCA[nivel(s)]]), *bs))
+            if not outras: lista.add(rot("Nenhuma outra rede por perto." if ar else "Nenhuma rede encontrada. O Kairo continua procurando.", "suave"))
+            topo.show_all(); lista.show_all()
+        def procurar():
+            if not vivo(lista): return False
+            if self.rol.get_sensitive(): roda.start(); fundo(lambda: (redes(saida("sudo", "-n", WIFI, "wifi-ver", prazo=20).splitlines()), wifi_atual()), mostrar)
+            return True
+        GLib.idle_add(lambda: procurar() and False); GLib.timeout_add_seconds(12, procurar)
+    def entrar_rede(self, n, senha, salva):
+        if salva: self.motor("Conectando a " + n, "wifi-usar", entrada=n + "\n"); return
+        s = [""]
+        if senha:
+            s = self.perguntar(n, [("Senha do Wi-Fi", "", True)], "Conectar")
+            if not s: return
+        self.motor("Conectando a " + n, "wifi-entrar", entrada=f"{n}\n{s[0]}\n")
+    def esquecer_rede(self, n):
+        if confirmar(self, f"Esquecer a rede {n}?", "O computador deixa de entrar nela sozinho. Para usar de novo, você digita a senha.", "Esquecer", icone=("network-wireless",)): self.motor("Esquecendo a rede", "wifi-esquecer", entrada=n + "\n")
+
+    # ---------- Bluetooth ----------
+    def bt(self, msg, *args, depois=None):
+        """Manda o motor do Bluetooth fazer, com o andamento no rodapé. Não pede senha."""
+        self.rol.set_sensitive(False); self.pe_txt.set_text(msg); self.pe.set_no_show_all(False); self.pe.show(); self.pe_roda.start()
+        def fim(ok, log):
+            self.pe.hide(); self.pe_roda.stop(); self.rol.set_sensitive(True)
+            if not ok: avisar("Não foi possível concluir.", motivo(log), self)
+            if self.pag == "bluetooth": self.ir("bluetooth")
+        executar(["sudo", "-n", BT, *args], lambda f, t: self.pe_txt.set_text(msg + t), fim)
+    def p_bluetooth(self, cx):
+        area = Gtk.Box(orientation=1, spacing=14); self.linha(cx, area); area.add(rot("Verificando...", "suave"))
+        def mostrar(txt):
+            if not vivo(area): return
+            limpar(area); d = [l.split("|") for l in txt.splitlines()]; v = {x[0]: x[1] for x in d if len(x) == 2}
+            if not v.get("placa"): self.texto(area, "Nenhuma placa Bluetooth encontrada. Adaptadores USB são reconhecidos quando você os conecta.", "suave"); self.acoes(area, ("Tentar ligar", lambda: self.bt("Ligando o Bluetooth", "ligar")), ("Procurar drivers", lambda: abrir("kairo-drivers"))); area.show_all(); return
+            sim = v.get("ligado") == "sim"; self.chave(area, "Bluetooth", f"Este computador aparece como {v.get('nome', '')}." if sim else "", sim, lambda s: self.bt("Ligando o Bluetooth" if s else "Desligando o Bluetooth", "ligar" if s else "desligar"))
+            if not sim: self.texto(area, "Ligue o Bluetooth para usar fones, teclados e mouses sem fio.", "suave"); area.show_all(); return
+            pares = [x[1:] for x in d if x[0] == "par" and len(x) == 5]; meus = {p[0] for p in pares}
+            if pares: self.texto(area, "Meus aparelhos", "subtitulo")
+            for a, t, on, n in sorted(pares, key=lambda p: (p[2] != "sim", p[3].casefold())):
+                nome_t, ic = TIPOS.get(t, TIPOS["outro"]); bs = [botao("Esquecer", lambda a=a, n=n: confirmar(self, f"Esquecer {n}?", "Para usar de novo, será preciso parear outra vez.", "Esquecer", icone=("bluetooth",)) and self.bt("Esquecendo o aparelho", "esquecer", a))]
+                bs.append(botao("Desconectar", lambda a=a, n=n: self.bt("Desconectando " + n, "desconectar", a)) if on == "sim" else botao("Conectar", lambda a=a, n=n: self.bt("Conectando " + n, "conectar", a), "principal"))
+                area.pack_start(cartao(ic, n, ("Conectado  ·  " if on == "sim" else "") + nome_t, *bs, destaque=on == "sim"), False, False, 0)
+            cab = Gtk.Box(spacing=10); self.linha(area, cab); cab.pack_start(rot("Aparelhos por perto", "subtitulo"), False, False, 0); roda = Gtk.Spinner(); cab.pack_start(roda, False, False, 0); b = Gtk.Button(label="Procurar de novo"); cab.pack_end(b, False, False, 0)
+            lista = Gtk.Box(orientation=1, spacing=8); self.linha(area, lista)
+            def achados(txt):
+                if not vivo(lista): return
+                roda.stop(); b.set_sensitive(True); limpar(lista); q = [x for x in (l.split("|", 3) for l in txt.splitlines()) if x[0] == "achado" and len(x) == 4 and x[1] not in meus]
+                for _, a, k, n in sorted(q, key=lambda x: (not x[3], x[3].casefold())): t = tipo(k); lista.add(cartao(TIPOS[t][1], n or "Aparelho sem nome", TIPOS[t][0] + ("" if n else f"  ·  {a}"), botao("Parear", lambda a=a, k=k, n=n: self.parear(a, k, n or a), "principal")))
+                if not q: lista.add(rot("Nenhum aparelho encontrado. Deixe o aparelho em modo de pareamento, com a luz piscando, e procure de novo.", "suave", wrap=True))
+                lista.show_all()
+            def procurar(*_): limpar(lista); lista.add(rot("Procurando aparelhos. Leva uns 15 segundos...", "suave")); lista.show_all(); roda.start(); b.set_sensitive(False); fundo(lambda: saida("sudo", "-n", BT, "procurar", prazo=120), achados)
+            b.connect("clicked", procurar); self.texto(area, "Funcionam teclados, mouses, fones e caixas de som do Bluetooth comum. Aparelhos só de baixa energia, como alguns mouses e relógios novos, ainda não.", "suave"); area.show_all(); procurar()
+        fundo(lambda: saida("sudo", "-n", BT, "estado", prazo=30), mostrar)
+    def parear(self, a, k, n):
+        t = tipo(k)
+        if t == "teclado":
+            import secrets
+            cod = f"{secrets.randbelow(9000) + 1000}"
+            if not confirmar(self, f"Parear {n}", f"Clique em Parear e, em seguida, digite {cod} no teclado sem fio e aperte Enter.", "Parear", icone=("input-keyboard",)): return
+        elif t in ("som", "mouse", "controle"): cod = "0000"
+        else:
+            r = self.perguntar(f"Parear {n}", [("Código", "0000", False)], "Parear", "Digite o mesmo código no aparelho, se ele pedir.")
+            if not r: return
+            cod = r[0].strip()
+            if not re.fullmatch("[0-9A-Za-z]{1,16}", cod): avisar("Código inválido.", "Use só letras e números, até 16.", self); return
+        self.bt("Pareando " + n + (f": digite {cod} no teclado e aperte Enter" if t == "teclado" else ""), "parear", a, k, cod, n)

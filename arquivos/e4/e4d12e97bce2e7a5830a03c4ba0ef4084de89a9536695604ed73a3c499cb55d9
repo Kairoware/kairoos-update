@@ -1,0 +1,110 @@
+#!/bin/sh
+# Bluetooth do Kairo OS, como administrador. As Configurações, a barra e rc.d/kairo_bluetooth usam este programa.
+#   estado | ligar | desligar | procurar | parear ENDEREÇO CLASSE CÓDIGO NOME | conectar ENDEREÇO | desconectar ENDEREÇO | esquecer ENDEREÇO
+# Funcionam teclados, mouses e fones do Bluetooth clássico. Aparelhos só de baixa energia (LE) não são vistos pelo núcleo.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes LC_ALL=C.UTF-8 LOCK_RETRIES=300
+# Uma linha por aparelho pareado: endereço|tipo|nome
+LISTA=/var/db/kairo/bluetooth.lista; V=/var/run/kairo; E=/etc/bluetooth; FW=/usr/local/share/kairo/ath3k
+erro() { echo "ERRO: $*"; exit 1; }
+end_ok() { printf '%s\n' "$1" | grep -Eqx '([0-9a-f]{2}:){5}[0-9a-f]{2}' || erro "endereço inválido."; }
+placa() { for i in 0 1 2 3; do [ -z "$(sysctl -n "dev.ubt.$i.%desc" 2>/dev/null)" ] || { echo "ubt$i"; return; }; done; }
+N=$(placa); h() { timeout "${T:-15}" hccontrol -n "${N}hci" "$@" 2>/dev/null; }
+no_ar() { [ -n "$N" ] && h read_bd_addr | grep -q 'BD_ADDR'; }
+conectados() { h read_connection_list | awk 'NR > 1 {print tolower($1)}'; }
+tipo_de() { awk -F'|' -v a="$1" '$1 == a {print $2}' $LISTA 2>/dev/null; }
+# Grava a lista sem este aparelho e, se vierem tipo e nome, com ele no fim
+anotar() { mkdir -p /var/db/kairo; { [ ! -f $LISTA ] || awk -F'|' -v a="$1" '$1 != a' $LISTA; [ -z "$2" ] || printf '%s|%s|%s\n' "$1" "$2" "$3"; } > $LISTA.novo; mv -f $LISTA.novo $LISTA; }
+som_ligado() { p=$(cat $V/bluetooth-som.pid 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# Resumo que a barra lê sem ser administrador
+resumo() {
+	mkdir -p $V; c=; if no_ar; then s=ligado; for a in $(conectados); do n=$(awk -F'|' -v a="$a" '$1 == a {print $3}' $LISTA 2>/dev/null); [ -z "$n" ] || c="$c, $n"; done; elif [ -n "$N" ]; then s=desligado; else s=nenhum; fi
+	printf '%s\n%s\n' "$s" "${c#, }" > $V/bluetooth.novo; chmod 644 $V/bluetooth.novo; mv -f $V/bluetooth.novo $V/bluetooth
+}
+# Alguns chips só funcionam depois de receber um arquivo do fabricante. O dos Atheros vem no Kairo; os da Intel e da Realtek são pacotes, e o próprio sistema os envia
+firmware() {
+	usbconfig dump_device_desc 2>/dev/null | awk '/^ugen/ {g = $1; sub(/:$/, "", g)} /idVendor/ {v = tolower($3)} /idProduct/ {p = tolower($3)} /bcdDevice/ {print g, v, p, $3}' | while read -r g v p b; do
+		case "$v" in
+		0x0cf3|0x13d3|0x04ca|0x0489|0x0930|0x04c5) echo "$g $v $p $b" ;;
+		0x8087) case "$p" in 0x07dc|0x0a2a|0x0aa7|0x0a2b|0x0aaa|0x0025|0x0026|0x0029|0x0032|0x0033) [ -d /usr/local/share/iwmbt-firmware ] || echo "pacote iwmbt-firmware" ;; esac ;;
+		0x0bda) ! usbconfig -d "$g" dump_device_desc 2>/dev/null | grep -qi 'bluetooth' || [ -d /usr/local/share/rtlbt-firmware ] || echo "pacote rtlbt-firmware" ;;
+		esac
+	done | while read -r g v p b; do
+		if [ "$g" = pacote ]; then echo "@20 Baixando o arquivo do fabricante"; /usr/local/libexec/kairo-instalar "$v" && service devd restart >/dev/null 2>&1; sleep 4; continue; fi
+		# O programa só envia para os modelos que conhece. Depois de receber, o chip volta com outro número de versão
+		[ "$b" != 0x0001 ] || { echo "@30 Preparando o chip Bluetooth"; timeout 30 ath3kfw -d "$g" -f $FW/ -I 2>&1 | grep -iE 'fail|error|No such' | head -3; sleep 3; }
+	done
+}
+subir() {
+	kldload -n ng_ubt ng_btsocket 2>/dev/null; firmware; N=$(placa); [ -n "$N" ] || return 1
+	# A primeira tentativa costuma falhar enquanto o chip acorda
+	n=0; until no_ar; do n=$((n + 1)); [ $n -le 4 ] || return 1; service bluetooth quietstop "$N" >/dev/null 2>&1; service bluetooth quietstart "$N" >/dev/null 2>&1; sleep 1; done
+	h change_local_name "$(hostname -s)" >/dev/null; h write_authentication_enable 1 >/dev/null
+	mkdir -p $E; for x in hcsecd bthidd; do [ -f $E/$x.conf ] || : > $E/$x.conf; done; chmod 600 $E/hcsecd.conf
+	for x in hcsecd sdpd bthidd; do service $x onestatus >/dev/null 2>&1 || service $x onestart >/dev/null 2>&1; done; return 0
+}
+# Tira do arquivo o bloco "device { ... }" do aparelho, que pode ter outros blocos dentro
+sem_bloco() { [ -f "$2" ] || return 0; awk -v a="$1" '/^[ \t]*device[ \t]*\{/ && !d {b = ""; d = 1; x = 0; n = 0} d {b = b $0 "\n"; if (index(tolower($0), a)) x = 1; t = $0; n += gsub(/\{/, "", t); n -= gsub(/\}/, "", t); if (n <= 0) {if (!x) printf "%s", b; d = 0} next} {print}' "$2" > "$2.novo" && chmod 600 "$2.novo" && mv -f "$2.novo" "$2"; }
+chamar() { conectados | grep -qx "$1" || T=25 h create_connection "$1" >/dev/null; sleep 1; conectados | grep -qx "$1"; }
+soltar() { c=$(h read_connection_list | awk -v a="$1" 'tolower($1) == a {print $2}' | head -1); [ -z "$c" ] || h disconnect "$c" >/dev/null; }
+som_parar() {
+	! som_ligado || { kill "$(cat $V/bluetooth-som.pid)"; sleep 1; }; rm -f /var/run/kairo/bluetooth-som.pid /var/run/kairo/bluetooth-som
+	sysctl hw.snd.basename_clone=1 >/dev/null 2>&1	# o som volta para a placa do computador
+}
+som() {
+	[ -f /usr/local/lib/virtual_oss/voss_bt.so ] || { echo "@50 Baixando o som por Bluetooth"; /usr/local/libexec/kairo-completar esperar; /usr/local/libexec/kairo-instalar virtual_oss_bluetooth || erro "não foi possível baixar o som por Bluetooth. Verifique a internet."; }
+	echo "@80 Ligando o som"; som_parar; kldload -n cuse; mkdir -p $V
+	n=0; while [ $n -lt 3 ]; do
+		virtual_oss -B -D $V/bluetooth-som.pid -S -C 2 -c 2 -r 48000 -b 16 -s 8ms -R /dev/null -P "/dev/bluetooth/$1" -d dsp -t vdsp-bt.ctl >/dev/null 2>&1; sleep 3
+		! som_ligado || { echo "$1" > $V/bluetooth-som; return 0; }; n=$((n + 1))
+	done; som_parar; return 1
+}
+conectar() {
+	case "$(tipo_de "$1")" in
+	som) som "$1" || erro "o aparelho está pareado, mas o som não ligou. Veja se ele está ligado, perto, e desconectado do celular." ;;
+	*) chamar "$1" || erro "o aparelho não respondeu. Ligue-o, chegue perto e tente de novo." ;;
+	esac
+}
+acao=$1; [ $# -eq 0 ] || shift
+case "$acao" in
+estado)
+	resumo; echo "placa|$N"; echo "ligado|$(no_ar && echo sim)"; echo "nome|$(hostname -s)"; c=$(no_ar && conectados)
+	[ ! -f $LISTA ] || while IFS='|' read -r a t n; do echo "par|$a|$t|$(printf '%s\n' "$c" | grep -qx "$a" && echo sim)|$n"; done < $LISTA ;;
+ligar)
+	sysrc kairo_bluetooth_enable=YES >/dev/null; echo "@10 Ligando o Bluetooth"; subir && { resumo; exit 0; }
+	resumo; [ -n "$N" ] || erro "nenhuma placa Bluetooth foi encontrada neste computador."; erro "a placa Bluetooth não respondeu. Desligue o computador por completo, ligue e tente de novo." ;;
+iniciar) subir; resumo ;;	# rc.d/kairo_bluetooth: sem mudar a escolha da pessoa
+desligar)
+	sysrc kairo_bluetooth_enable=NO >/dev/null; ! som_ligado || som_parar; for x in bthidd hcsecd sdpd; do service $x onestop >/dev/null 2>&1; done
+	[ -z "$N" ] || service bluetooth quietstop "$N" >/dev/null 2>&1; resumo ;;
+procurar)
+	no_ar || erro "o Bluetooth está desligado."
+	# Primeiro quem responde; depois o nome de cada um, que demora mais
+	T=30 h -N inquiry | awk '/BD_ADDR:/ {a = tolower($2)} /Class:/ {print a, $2}' | sort -u | while read -r a k; do
+		n=$(T=12 h remote_name_request "$a" | sed -n 's/^Name: //p' | tr -d '|\000-\037' | cut -c1-60); echo "achado|$a|$k|$n"
+	done ;;
+parear)
+	end_ok "$1"; a=$1; k=$2; cod=$3; nome=$(printf '%s' "$4" | tr -d '|"\\\000-\037' | cut -c1-60); [ -n "$nome" ] || nome=$a
+	printf '%s\n' "$cod" | grep -Eqx '[0-9A-Za-z]{1,16}' || erro "código inválido."; printf '%s\n' "$k" | grep -Eqx '([0-9a-f]{2}:){2}[0-9a-f]{2}' || erro "aparelho inválido."; no_ar || erro "o Bluetooth está desligado."
+	# Classe do aparelho: o segundo número diz a família; o terceiro, o tipo
+	m=${k#*:}; m=${m%:*}; f=${k##*:}
+	case "$(( 0x$m & 0x1f ))" in 4) t=som ;; 5) case "$(( 0x$f & 0xc0 ))" in 64|192) t=teclado ;; 128) t=mouse ;; *) t=controle ;; esac ;; 2) t=celular ;; *) t=outro ;; esac
+	echo "@20 Pareando"; service bthidd onestop >/dev/null 2>&1; sem_bloco "$a" $E/hcsecd.conf
+	printf 'device {\n\tbdaddr\t%s;\n\tname\t"%s";\n\tkey\tnokey;\n\tpin\t"%s";\n}\n' "$a" "$(printf '%s' "$nome" | LC_ALL=C tr -c 'A-Za-z0-9 ._-' '_')" "$cod" >> $E/hcsecd.conf
+	anotar "$a"; service hcsecd onerestart >/dev/null 2>&1; sleep 1; h delete_stored_link_key "$a" >/dev/null
+	desfazer() { sem_bloco "$a" $E/hcsecd.conf; service hcsecd onerestart >/dev/null 2>&1; service bthidd onestart >/dev/null 2>&1; }
+	T=40 h create_connection "$a" >/dev/null; sleep 2
+	conectados | grep -qx "$a" || { desfazer; erro "não foi possível parear com $nome. Deixe o aparelho em modo de pareamento, perto do computador, e confira o código."; }
+	echo "@50 Configurando"
+	case "$t" in teclado|mouse|controle)
+		sem_bloco "$a" $E/bthidd.conf; timeout 20 bthidcontrol -a "$a" query >> $E/bthidd.conf 2>/dev/null; grep -qi "$a" $E/bthidd.conf || { desfazer; erro "$nome conectou, mas não informou como funciona. Tente parear de novo."; } ;;
+	esac
+	service bthidd onestart >/dev/null 2>&1; anotar "$a" "$t" "$nome"
+	[ "$t" != som ] || conectar "$a"; resumo; echo "@100 Pronto" ;;
+conectar) end_ok "$1"; no_ar || erro "o Bluetooth está desligado."; [ -n "$(tipo_de "$1")" ] || erro "este aparelho não está pareado."; echo "@20 Conectando"; conectar "$1"; resumo ;;
+desconectar) end_ok "$1"; [ "$(cat $V/bluetooth-som 2>/dev/null)" != "$1" ] || som_parar; soltar "$1"; sleep 1; resumo ;;
+esquecer)
+	end_ok "$1"; [ "$(cat $V/bluetooth-som 2>/dev/null)" != "$1" ] || som_parar; service bthidd onestop >/dev/null 2>&1; bthidcontrol -a "$1" forget >/dev/null 2>&1
+	sem_bloco "$1" $E/bthidd.conf; sem_bloco "$1" $E/hcsecd.conf; anotar "$1"; h delete_stored_link_key "$1" >/dev/null; soltar "$1"
+	service hcsecd onerestart >/dev/null 2>&1; service bthidd onestart >/dev/null 2>&1; resumo ;;
+*) erro "ação desconhecida." ;;
+esac

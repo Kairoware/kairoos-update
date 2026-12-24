@@ -1,0 +1,10 @@
+#!/bin/sh
+# Instala programas sem conferir a lista a cada vez. Se algo falhar, pode ser que a lista esteja velha e o servidor já tenha trocado o arquivo:
+# confere a lista e tenta mais uma vez. Roda como administrador. Uso: kairo-instalar PROGRAMA...
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes LC_ALL=C.UTF-8
+[ $# -gt 0 ] || exit 1
+/usr/local/libexec/kairo-lista || exit 1
+/usr/local/libexec/kairo-fluir pkg install -U "$@" && exit 0
+echo "Conferindo a lista de programas e tentando de novo."
+/usr/local/libexec/kairo-lista agora || exit 1
+exec /usr/local/libexec/kairo-fluir pkg install -U "$@"

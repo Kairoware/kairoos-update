@@ -1,0 +1,61 @@
+#!/bin/sh
+# Mostra os comandos do terminal. "help COMANDO" abre o manual; "help todos" lista tudo o que há instalado.
+t() { printf '\n%s%s%s\n' "$n" "$1" "$z"; }
+c() { printf '  %-26s %s\n' "$1" "$2"; }
+n=; z=; [ -t 1 ] && { n=$(printf '\033[1;36m'); z=$(printf '\033[0m'); }
+case "${1:-}" in
+"") ;;
+todos)
+	IFS=:; for d in $PATH; do [ -d "$d" ] && ls "$d"; done | sort -u | if [ -t 1 ]; then column | less -FRX; else cat; fi
+	exit ;;
+kairo) exec kairo ajuda ;;
+kpm) exec kpm ajuda ;;
+-h|--help) set -- ;;
+cd|alias|export|exit|history|jobs|fg|bg|unset|umask|ulimit) exec man sh ;;
+*)
+	man -- "$1" 2>/dev/null && exit
+	if command -v "$1" >/dev/null; then echo "\"$1\" não tem manual. Tente: $1 --help"
+	else echo "Comando não encontrado: $1. Digite help para ver a lista."; fi
+	exit 1 ;;
+esac
+printf '%sKairo OS %s%s\n' "$n" "$(cat /usr/local/share/kairo/versao 2>/dev/null)" "$z"
+t "Arquivos e pastas"
+c "ls" "lista os arquivos da pasta (ll mostra detalhes)"
+c "cd PASTA" "entra na pasta (cd .. volta, cd vai para a sua pasta)"
+c "pwd" "mostra em que pasta você está"
+c "mkdir PASTA" "cria uma pasta"
+c "cp ORIGEM DESTINO" "copia um arquivo (cp -R copia uma pasta)"
+c "mv ORIGEM DESTINO" "move ou renomeia"
+c "rm ARQUIVO" "apaga de vez, sem passar pela Lixeira"
+c "find . -name '*.txt'" "procura arquivos pelo nome"
+c "tar -xf ARQUIVO" "extrai um arquivo compactado"
+t "Texto"
+c "less ARQUIVO" "lê um arquivo (q sai)"
+c "ee ARQUIVO" "edita um arquivo (Esc abre o menu)"
+c "grep TEXTO ARQUIVO" "procura um texto dentro do arquivo"
+t "Programas"
+c "kpm" "gerenciador de pacotes: mostra todos os comandos"
+c "kpm buscar TEXTO" "procura um programa"
+c "kpm instalar NOME" "instala um programa"
+c "kpm remover NOME" "remove um programa"
+c "kpm listar" "mostra o que está instalado"
+c "sudo kpm update" "busca as listas e diz o que há de novo"
+c "sudo kpm upgrade" "instala as novidades"
+c "kairo windows ARQUIVO" "abre um .exe ou .msi"
+c "kairo linux ARQUIVO" "abre um programa Linux, AppImage ou .deb"
+c "flatpak install NOME" "instala um programa do Flathub"
+c "snap install NOME" "instala um programa da Snap Store"
+c "kairo-busca" "abre o Kairo Search (ou Super+S)"
+t "Sistema e internet"
+c "kfetch" "logo e resumo do computador (kfetch desligar tira do início)"
+c "kairo info" "mostra a versão e o espaço em disco"
+c "kairo drivers" "procura drivers que faltam"
+c "kairo resolucao LxA" "muda a resolução da tela"
+c "top" "mostra o que está em uso agora (q sai)"
+c "kill PID" "encerra um processo (o PID aparece no top)"
+c "ping SITE" "testa a conexão (Ctrl+C para)"
+c "fetch LINK" "baixa um arquivo da internet"
+c "sudo COMANDO" "executa como administrador"
+c "sudo reboot" "reinicia (sudo poweroff desliga)"
+c "clear" "limpa a tela"
+printf '\nhelp COMANDO abre o manual de um comando. help todos lista tudo o que está instalado.\n'

@@ -1,0 +1,42 @@
+Kairo OS
+Copyright © 2026 Kairoware
+
+O copyright da Kairoware cobre as partes próprias do Kairo OS, listadas abaixo.
+O sistema também inclui software de outros autores, que continua com o copyright e a licença de cada um.
+
+PARTES PRÓPRIAS DO KAIRO OS
+  Barra, menu, App Store, Configurações, Assistente de Drivers, instalador, temas, papéis de parede e logo.
+  Mapa do instalador: Natural Earth, domínio público (pacote world-atlas, licença ISC, Michael Bostock). Cidades: base de fusos tz, domínio público.
+  Música do instalador: obra original do Kairo OS, gerada por ferramentas/gerar-musica.py.
+
+NÚCLEO E SISTEMA BASE
+  Projeto FreeBSD: licença BSD, com algumas partes sob outras licenças. Os avisos estão no fim deste texto e em /COPYRIGHT.
+
+XFCE
+  Janelas, gerenciador de arquivos, Terminal e outros acessórios são do projeto Xfce (https://xfce.org),
+  copyright da equipe de desenvolvimento do Xfce, sob as licenças GPL e LGPL.
+  O Kairo OS os usa sem mudar o código. Código-fonte: https://archive.xfce.org/src
+
+ÁREA DE TRABALHO E PROGRAMAS
+  Xfce (janelas, configurações, Terminal, Mousepad, Ristretto, capturas de tela)   GPL 2
+  Thunar                                                                         GPL 2 e LGPL 2
+  Notificações do Xfce                                                           GPL 3
+  LightDM e tela de entrada                                                      GPL 3 e LGPL
+  GTK, libwnck, GVfs                                                             LGPL
+  Ícones Papirus, xcape                                                          GPL 3
+  Galculator, Xarchiver                                                          GPL 2
+  Firefox (opcional, pela App Store)                                             MPL 2
+  Kairo Internet: feito sobre o Chromium (Copyright The Chromium Authors)         BSD 3 e outras
+    A lista completa está no próprio navegador, em chrome://credits
+  Lançador da Steam: linuxulator-steam-utils (Copyright (c) 2019 shkhln)         MIT
+  Arquivos dos chips Bluetooth Atheros (Copyright (c) Qualcomm Atheros)          Redistribuição permitida, sem mudanças
+    O texto da licença está em /usr/local/share/kairo/ath3k/LICENCA.txt
+  X.Org                                                                          MIT e semelhantes
+  Python                                                                         PSF
+  Os demais pacotes e o texto das licenças estão em /usr/local/share/licenses.
+
+CÓDIGO-FONTE
+  As licenças GPL, LGPL e MPL dão a quem recebe o Kairo OS o direito de obter, estudar e modificar o código desses programas.
+  O Kairo OS usa os pacotes sem mudar o código deles. As receitas estão em https://cgit.freebsd.org/ports e cada uma indica o endereço do código original.
+
+FreeBSD é marca registrada da The FreeBSD Foundation, que não patrocina nem endossa o Kairo OS.

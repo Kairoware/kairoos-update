@@ -1,0 +1,14 @@
+#!/bin/sh
+# Baixa em segundo plano o que uma versão nova do Kairo OS passou a usar, e o Discord mais novo. O que faltar é tentado de novo sozinho (cron.d/kairo).
+# Com "esperar": segura enquanto outro programa está mesmo sendo instalado, no máximo 10 minutos, e diz qual. Um serviço parado, por exemplo sem internet, não segura ninguém.
+if [ "$1" = esperar ]; then
+	ocupado() { pgrep -x -U 0 pkg >/dev/null || pgrep -x -U 0 pkg-static >/dev/null; }
+	ocupado || exit 0
+	n=0; livre=0; while [ $n -lt 600 ] && [ $livre -lt 3 ]; do	# três segundos livre: entre um pacote e outro o serviço faz uma pausa curta
+		[ $((n % 3)) -ne 0 ] || echo "@1 Esperando outra instalação terminar$(kairo-python /usr/local/share/kairo/kairo_passos.py --agora 2>/dev/null)"
+		sleep 1; n=$((n + 1)); if ocupado; then livre=0; else livre=$((livre + 1)); fi
+	done
+	echo "@"	# devolve a barra para a instalação
+	exit 0
+fi
+daemon -f /usr/local/bin/kairo-python /usr/local/share/kairo/kairo_programas.py --completar

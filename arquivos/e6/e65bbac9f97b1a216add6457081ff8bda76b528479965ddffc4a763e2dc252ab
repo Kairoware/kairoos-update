@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Atividade do sistema
+Name[en]=System activity
+Name[es]=Actividad del sistema
+Comment=Veja o que o sistema está baixando e instalando, passo a passo
+Comment[en]=See what the system is downloading and installing, step by step
+Comment[es]=Mira qué está descargando e instalando el sistema, paso a paso
+Exec=kairo-atividade
+Icon=/usr/local/share/kairo/icones/atividade.png
+Categories=System;
+Keywords=download;baixando;instalando;atualização;passos;progresso;
+StartupWMClass=kairo-atividade

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Abre a tela "Atividade do sistema" para quem está usando o computador, mesmo quando o trabalho foi pedido de outro lugar, por exemplo do PC, por SSH.
+# Roda como administrador. Sem ninguém na área de trabalho, ou com a tela já aberta, não faz nada. Nunca atrapalha quem chamou.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+[ -x /usr/local/bin/kairo-atividade ] || exit 0
+! pgrep -f 'python[^ ]* .*kairo_atividade\.py' >/dev/null || exit 0
+p=$(pgrep -f 'python[^ ]* .*kairo_shell\.py' | head -1); [ -n "$p" ] || exit 0
+u=$(ps -o user= -p "$p" | tr -d ' '); [ -n "$u" ] && [ "$u" != root ] || exit 0
+# A tela, o idioma e a sessão são os da área de trabalho dessa pessoa. Só entram valores simples
+e=$(procstat -e "$p" 2>/dev/null | tr ' ' '\n' | grep -E '^(DISPLAY|XAUTHORITY|LANG|LC_ALL|XDG_RUNTIME_DIR|XDG_DATA_DIRS|DBUS_SESSION_BUS_ADDRESS)=[A-Za-z0-9_./:=,@-]*$' | tr '\n' ' ')
+case "$e" in *DISPLAY=*) ;; *) e="$e DISPLAY=:0" ;; esac
+su -l "$u" -c "env $e daemon -f /usr/local/bin/kairo-atividade" >/dev/null 2>&1 </dev/null
+exit 0

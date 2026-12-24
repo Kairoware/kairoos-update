@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Anota, passo a passo, o que o sistema está baixando e instalando. A tela "Atividade do sistema" (kairo_atividade.py) e a barra mostram.
+Uso, como administrador: kairo_passos.py TÍTULO ALVO COMANDO...   roda o comando, repete a saída dele sem mudar nada e devolve o mesmo resultado.
+Cada trabalho é um arquivo em /var/run/kairo/atividade, que some ao desligar. Um trabalho sem "fim" cujo processo morreu foi interrompido."""
+import codecs, json, os, re, select, subprocess, sys, time
+D = os.environ.get("KAIRO_ATIVIDADE", "/var/run/kairo/atividade"); GUARDAR = 12
+PKG = re.compile(r"\[ *(\d+)/(\d+)\] (Fetching|Installing|Extracting|Upgrading|Reinstalling|Downgrading|Deinstalling|Deleting) ([^\s:]+)")
+FASES = {"lista": "Buscando a lista de programas", "baixar": "Baixando", "instalar": "Instalando", "remover": "Removendo"}
+def nome(p): return re.sub(r"-[^-]*\d[^-]*$", "", p.rstrip(".")) or p
+
+class Trabalho:
+    n = 0; base = 0          # base: o quanto os passos "@" já garantiram
+    def __init__(self, titulo, alvo=""):
+        Trabalho.n += 1; self.arq = os.path.join(D, f"{os.getpid()}-{Trabalho.n}.json"); self.gravado = 0; self.mudou = False
+        self.d = {"titulo": titulo, "alvo": alvo, "pid": os.getpid(), "inicio": int(time.time()), "passos": [], "itens": [], "avisos": [], "fracao": 0, "tamanho": "", "fim": None, "certo": None}
+    def passo(self, ident, texto):
+        """O passo atual. Um passo novo termina o anterior."""
+        ps = self.d["passos"]
+        if not ps or ps[-1]["id"] != ident:
+            if ps: ps[-1]["estado"] = "feito"
+            ps.append({"id": ident, "texto": texto, "estado": "agora", "i": 0, "n": 0, "item": "", "inicio": int(time.time())})
+        return ps[-1]
+    def linha(self, l, inteira=True):
+        d = self.d; l = l.rstrip()
+        if not l: return
+        if m := PKG.match(l):
+            i, n = int(m[1]), max(1, int(m[2])); baixa = m[3] == "Fetching"; ident = "baixar" if baixa else "remover" if m[3] in ("Deinstalling", "Deleting") else "instalar"; ps = d["passos"]
+            if ps and ps[-1]["id"] == ident and i < ps[-1]["i"]: ps[-1]["estado"] = "feito"; ps[-1]["id"] += "-"          # outra rodada
+            p = self.passo(ident, FASES[ident]); it = nome(m[4])
+            if [ident, it] not in d["itens"][-3:]: d["itens"].append([ident, it]); del d["itens"][:-400]          # "Installing" e "Extracting" falam do mesmo
+            p.update(i=i, n=n, item=it); dentro = min(1, l.count(".", m.end()) / 10) if baixa else .5; f = (i - 1 + dentro) / n
+            d["fracao"] = max(d["fracao"], self.base + (1 - self.base) * (f*.6 if baixa else f if ident == "remover" else .6 + f*.4))
+        elif m := re.match(r"@(\d+) (.+)", l):
+            t = m[2]; q = re.search(r" \((\d+) de (\d+)\)$", t); t = t[:q.start()] if q else t
+            t, _, det = t.partition(": ")          # "Esperando outra instalação terminar: ..."
+            if t != "Pronto": p = self.passo("@" + t, t); p["item"] = det; q and p.update(i=int(q[1]), n=int(q[2]))
+            self.base = max(self.base, min(.97, int(m[1])/100)); d["fracao"] = max(d["fracao"], int(m[1])/100)
+        elif m := re.match(r"(Fetching data|Processing entries): (\.*)", l):          # a lista de programas: baixar é rápido, organizar demora
+            p = self.passo("lista", FASES["lista"]); p["item"] = "Baixando a lista" if m[1][0] == "F" else f"Organizando a lista, {min(100, 10*len(m[2]))}%"
+        elif not inteira: return
+        elif re.match(r"Updating .* repository catalogue", l): self.passo("lista", FASES["lista"])
+        elif m := re.match(r"([\d.]+ [KMGT]?i?B) to be downloaded", l): d["tamanho"] = m[1].replace("iB", "B").replace(".", ",")
+        elif l.startswith(("ERRO: ", "AVISO: ")): d["avisos"] = (d["avisos"] + [l.partition(": ")[2]])[-5:]
+        else: return
+        self.mudou = True; self.gravar()
+    def gravar(self, ja=False):
+        """No máximo três vezes por segundo. Falhar aqui nunca atrapalha a instalação."""
+        if not self.mudou or not ja and time.monotonic() - self.gravado < .3: return
+        try:
+            os.makedirs(D, mode=0o755, exist_ok=True)
+            if not self.gravado:          # os antigos dão lugar
+                fs = sorted((os.path.join(D, f) for f in os.listdir(D) if f.endswith(".json")), key=os.path.getmtime)
+                for f in fs[:-GUARDAR]: os.unlink(f)
+            with open(self.arq + ".novo", "w", encoding="utf-8") as f: json.dump(self.d, f, ensure_ascii=False)
+            os.chmod(self.arq + ".novo", 0o644); os.replace(self.arq + ".novo", self.arq); self.gravado = time.monotonic(); self.mudou = False
+        except OSError: pass
+    def fim(self, certo):
+        d = self.d; d["fim"] = int(time.time()); d["certo"] = certo
+        if d["passos"]: d["passos"][-1]["estado"] = "feito" if certo else "erro"
+        if certo: d["fracao"] = 1
+        if self.gravado or d["passos"] or d["avisos"]: self.mudou = True; self.gravar(True)
+
+def rodar(titulo, alvo, cmd, eco=None, prazo=None, env=None, ja=False):
+    """(resultado, texto). eco = onde repetir a saída, byte a byte: quem lê do outro lado continua vendo a barra andar.
+    ja = aparecer na tela desde o começo: alguém clicou e está esperando. Os serviços só aparecem quando há mesmo o que fazer."""
+    t = Trabalho(titulo, alvo)
+    if ja: t.passo("@Preparando", "Preparando"); t.mudou = True; t.gravar()
+    fluir = "/usr/local/libexec/kairo-fluir"; cmd = [fluir, *cmd] if cmd[0] == "pkg" and os.access(fluir, os.X_OK) else list(cmd)
+    try: p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    except OSError as e: return 1, str(e)
+    dec = codecs.getincrementaldecoder("utf-8")("replace"); resto = ""; tudo = []; ate = time.monotonic() + prazo if prazo else None
+    fd = p.stdout.fileno()
+    while True:
+        if not select.select([fd], [], [], .4)[0]:          # silêncio: grava o que ficou pendente e confere o prazo
+            t.gravar()
+            if ate and time.monotonic() > ate: p.kill(); break
+            continue
+        if not (b := os.read(fd, 4096)): break
+        if eco is not None:
+            try: os.write(eco, b)
+            except OSError: eco = None          # a janela que pediu foi fechada: o trabalho continua até o fim
+        resto += dec.decode(b); *ls, resto = re.split(r"[\r\n]", resto)
+        for l in ls: tudo.append(l); t.linha(l)
+        t.linha(resto, False); del tudo[:-2000]
+        if ate and time.monotonic() > ate: p.kill(); break
+    c = p.wait(); resto and (tudo.append(resto), t.linha(resto)); t.fim(c == 0); return c, "\n".join(tudo)
+
+def ler():
+    """Trabalhos anotados, do mais novo para o mais antigo, com "vivo"."""
+    r = []
+    try: fs = [f for f in os.listdir(D) if f.endswith(".json")]
+    except OSError: return r
+    for f in fs:
+        try:
+            with open(os.path.join(D, f), encoding="utf-8") as a: d = json.load(a)
+            d["vivo"] = False
+            if d["fim"] is None:
+                try: os.kill(d["pid"], 0); d["vivo"] = True
+                except PermissionError: d["vivo"] = True
+                except ProcessLookupError: d["certo"] = False; d["passos"] and d["passos"][-1].update(estado="erro")
+            d["arq"] = f; r.append(d)
+        except (OSError, ValueError, KeyError): pass
+    return sorted(r, key=lambda d: (d["vivo"], d["inicio"], d["arq"]), reverse=True)
+
+def agora():
+    """O que outro trabalho está fazendo neste momento, numa linha, para quem espera por ele."""
+    for d in ler():
+        p = d["passos"][-1] if d["passos"] else None
+        if d["vivo"] and p and not p["id"].startswith(("@Esperando", "@Preparando")): return f": {d['titulo']} {d['alvo']}".rstrip() + f", {p['texto'].lower()} {p['item']}".rstrip() + (f" ({p['i']} de {p['n']})" if p["n"] > 1 else "")
+    return ""
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--agora"]: print(agora(), end=""); sys.exit(0)
+    if len(sys.argv) < 4: sys.exit(__doc__)
+    c, _ = rodar(sys.argv[1], sys.argv[2], sys.argv[3:], eco=1, ja=True); sys.exit(c if c >= 0 else 128 - c)

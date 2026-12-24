@@ -1,0 +1,15 @@
+#!/bin/sh
+# Para quem vem do Linux: os comandos do apt, feitos pelo gerenciador de pacotes do Kairo OS (kpm)
+c=${1:-ajuda}; [ $# -eq 0 ] || shift
+for a; do shift; case "$a" in -y|--yes|--assume-yes) export ASSUME_ALWAYS_YES=yes ;; -*) ;; *) set -- "$@" "$a" ;; esac; done
+case "$c" in
+update) exec kpm update ;;
+upgrade|full-upgrade|dist-upgrade) exec kpm upgrade ;;
+install) exec kpm instalar "$@" ;;
+remove|purge) exec kpm remover "$@" ;;
+search) exec kpm buscar "$@" ;;
+list) exec kpm listar "$@" ;;
+show) exec kpm info "$@" ;;
+autoremove|clean|autoclean) exec kpm limpar ;;
+*) echo "O Kairo OS não usa pacotes do Linux (.deb) neste comando. Ele traduz os comandos do apt para o kpm:"; echo; echo "  apt update   apt upgrade   apt install NOME   apt remove NOME   apt search TEXTO   apt list   apt show NOME"; [ "$c" = ajuda ] || exit 1 ;;
+esac

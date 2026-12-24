@@ -1,0 +1,14 @@
+#!/bin/sh
+# PROVIDE: kairo_bluetooth
+# REQUIRE: DAEMON kairo_drivers
+# KEYWORD: nojail
+# Liga o Bluetooth, se houver, sem atrasar o início: alguns chips precisam receber um arquivo toda vez que o computador liga.
+. /etc/rc.subr
+name=kairo_bluetooth
+rcvar=kairo_bluetooth_enable
+start_cmd=kairo_bluetooth_start
+stop_cmd=:
+kairo_bluetooth_start() { [ -e /etc/kairo-teste ] || daemon -f /usr/local/libexec/kairo-bluetooth iniciar; }
+load_rc_config $name
+: ${kairo_bluetooth_enable:=YES}
+run_rc_command "$1"

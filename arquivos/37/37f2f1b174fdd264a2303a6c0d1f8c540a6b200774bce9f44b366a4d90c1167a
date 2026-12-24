@@ -1,0 +1,43 @@
+#!/bin/sh
+# Conserta sozinho os drivers que não têm como ligar: os feitos para outra versão do núcleo ("version mismatch") e os que ficaram pela metade,
+# por exemplo porque o computador foi desligado durante a instalação. Quem chama: rc.d/kairo_drivers ao ligar, o cron e o Assistente de Drivers.
+# Até a 0.23 o Kairo baixava do canal errado. O número da versão é igual nos dois canais, então o pkg sozinho não percebe a diferença.
+# Roda como administrador. Sai com 0 se está tudo certo, 1 se ainda há driver errado e 2 sem internet. $1 = arquivo de um driver: só a situação dele conta.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes
+D=${KAIRO_DRV:-/var/db/kairo-drivers}; MOD=${KAIRO_MODS:-/boot/modules}; REPO=FreeBSD-ports-kmods; N=$(sysctl -n kern.osreldate)
+# Mais novo que o núcleo nunca liga; de outra versão menor (15.1 num 15.2) pode travar
+errados() { pkg query '%n %R %At %Av' | awk -v n="$N" -v r="$REPO" '$2 != "FreeBSD-base" && $3 == "FreeBSD_version" && ($4 + 0 > n + 0 || $2 == r && int($4 / 1000) != int(n / 1000)) {print $1}'; }
+# Só confere arquivo por arquivo quando um driver falhou ou uma troca foi interrompida: num HD, leva alguns segundos
+metade() {
+	[ -s $D/falhas ] || [ -e $D/trocando ] || return 0
+	for p in $(pkg query '%n %R' | awk -v r="$REPO" '$2 == r {print $1}'); do pkg check -qs "$p" >/dev/null 2>&1 || echo "$p"; done
+	for m in $(sysrc -qn kairo_drivers_list; cat $D/desligados 2>/dev/null); do case "$m" in i915kms|amdgpu|radeonkms) [ -f $MOD/$m.ko ] || { echo drm-kmod; pkg rquery -U %dn drm-kmod | grep -x 'drm-.*-kmod'; } ;; esac; done
+}
+conta() { [ -n "$f" ] || return 1; if [ -n "$1" ]; then p=$(pkg which -q "$1" 2>/dev/null); printf '%s\n' "$f" | grep -qxF -e "${p%-*}"; fi; }
+# O que o servidor ainda não tinha para este núcleo espera três dias antes de outra tentativa, para não baixar tudo de novo a cada vez
+espera() { if [ "$(head -1 $D/sem-versao 2>/dev/null)" = "$N" ] && [ -n "$(find $D/sem-versao -mtime -3 2>/dev/null)" ]; then grep -vxF -f $D/sem-versao; else cat; fi; }
+f=$(errados); l=$( { printf '%s\n' "$f" | espera; metade; } | grep . | sort -u); [ -n "$l" ] || { rm -f $D/trocando; if conta "${1:-}"; then exit 1; fi; exit 0; }
+echo "Trocando $(echo "$l" | wc -l | tr -d ' ') pacotes de drivers."
+/usr/local/libexec/kairo-fluir pkg update -r $REPO || { echo "AVISO: não foi possível baixar a lista de drivers. O Kairo tenta de novo sozinho."; exit 2; }
+mkdir -p $D; : > $D/trocando; fsync $D/trocando
+# Só os que o canal certo oferece. Um driver que sumiu de lá fica como está
+tem=$(pkg rquery -U -r $REPO %n); quer=; for p in $l; do ! printf '%s\n' "$tem" | grep -qxF "$p" || quer="$quer $p"; done
+# Primeiro o que este computador usa; o firmware de vídeo das outras marcas, mais de cem pacotes, vem depois do aviso para reiniciar
+v=$(pciconf -l | grep 'class=0x03'); outras=; for x in 0x8086:intel 0x1002:amd 0x1002:radeon; do case "$v" in *"vendor=${x%:*}"*) ;; *) outras="$outras gpu-firmware-${x#*:}-" ;; esac; done
+ja=; depois=; for p in $quer; do g=; for o in $outras; do case "$p" in "$o"*) g=1 ;; esac; done; if [ -n "$g" ]; then depois="$depois $p"; else ja="$ja $p"; fi; done
+trocar() { /usr/local/libexec/kairo-fluir pkg install -Uf -r $REPO "$@" || { echo "AVISO: não foi possível trocar os drivers. O Kairo tenta de novo sozinho."; exit 2; }; }
+[ -z "$ja" ] || trocar $ja
+case " $(echo $l) " in *" drm-kmod "*) pkg info -e drm-kmod || /usr/local/libexec/kairo-instalar drm-kmod || exit 2 ;; esac
+if [ -n "$ja" ]; then
+	# O Assistente de Drivers e a área de trabalho pedem para reiniciar; no início, rc.d/kairo_drivers tenta de novo os que estão na lista
+	echo modulos >> $D/esperando; echo "Drivers trocados. Reinicie para usar."
+	# O que a proteção desligou era o driver errado: o certo merece uma chance, com a mesma proteção
+	[ ! -s $D/desligados ] || /usr/local/libexec/kairo-drivers-motor religar
+fi
+# Quem pediu um driver só não precisa esperar o resto: o serviço em segundo plano termina
+if [ -n "$depois" ]; then if [ -n "${1:-}" ]; then /usr/local/libexec/kairo-completar; f=$(errados); if conta "$1"; then exit 1; fi; exit 0; fi; trocar $depois; fi
+rm -f $D/trocando; f=$(errados)
+rm -f $D/sem-versao; [ -z "$f" ] || printf '%s\n' "$N" $f > $D/sem-versao
+[ -z "$f" ] || echo "AVISO: ainda sem versão certa para:" $f
+if conta "${1:-}"; then exit 1; fi
+exit 0

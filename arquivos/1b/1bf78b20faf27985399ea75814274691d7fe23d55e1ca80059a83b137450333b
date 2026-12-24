@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Atividade do sistema: o que o Kairo OS está baixando e instalando agora, passo a passo, e o que terminou desde que o computador ligou. Só lê (kairo_passos.py)."""
+import signal, time
+from kairo_comum import *
+import kairo_passos as passos
+
+ESTADO = {"feito": ("object-select-symbolic", "emblem-ok-symbolic"), "erro": ("dialog-error-symbolic", "process-stop-symbolic"), "espera": ("content-loading-symbolic", "view-more-symbolic")}
+FEITO = {"baixar": "Baixado", "instalar": "Instalado", "remover": "Removido"}
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+def _nomes():
+    try:
+        with open(os.path.join(AQUI, "catalogo.json"), encoding="utf-8") as f: return {a[1]: a[0] for g in json.load(f) for a in g[1]}
+    except (OSError, ValueError, IndexError, TypeError): return {}
+NOMES = {**_nomes(), "chromium": "Kairo Internet"}
+def titulo(d): return d["titulo"] + (" " + NOMES.get(d["alvo"], d["alvo"]) if d["alvo"] else "")
+def duracao(s): return f"{s} s" if s < 60 else f"{s//60} min" if s < 3600 else f"{s//3600} h {s%3600//60} min"
+
+class Atividade(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Atividade do sistema"); self.set_default_size(720, 600); vidrar(self); self.set_position(Gtk.WindowPosition.CENTER); ic = os.path.join(AQUI, "icones", "atividade.png"); self.set_icon_from_file(ic)
+        v = Gtk.Box(orientation=1); self.add(v); t = Gtk.Box(spacing=18, margin=26, margin_bottom=12); v.pack_start(t, False, False, 0); t.pack_start(imagem(ic, 64), False, False, 0)
+        x = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); t.pack_start(x, True, True, 0); self.tit = rot("", "titulo", wrap=True); self.sub = rot("", "suave", wrap=True); x.add(self.tit); x.add(self.sub)
+        r = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); v.pack_start(r, True, True, 0); self.cx = Gtk.Box(orientation=1, spacing=10, margin=26, margin_top=8); r.add(self.cx)
+        self.abertos = set(); self.antes = None; self.barras = {}; self.connect("destroy", Gtk.main_quit); self.ver(); self.show_all(); GLib.timeout_add(700, self.ver)
+    def ver(self):
+        """Refaz os cartões só quando um passo muda; no meio do passo, atualiza só a barra e os números."""
+        ts = passos.ler(); vivos = [d for d in ts if d["vivo"]]
+        forma = [(d["arq"], d["vivo"], d["certo"], len(d["avisos"]), [(p["id"], p["estado"]) for p in d["passos"]], len(d["itens"]) if d["arq"] in self.abertos else 0) for d in ts]
+        if forma != self.antes:
+            self.antes = forma; self.barras = {}; [w.destroy() for w in self.cx.get_children()]
+            self.tit.set_text("Trabalhando agora" if vivos else "Nada em andamento")
+            self.sub.set_text("Pode continuar usando o computador. Espere terminar antes de desligar ou reiniciar." if vivos else "Quando o Kairo OS baixar ou instalar algo, os passos aparecem aqui.")
+            for d in vivos: self.cx.pack_start(self.cartao(d), False, False, 0)
+            fim = [d for d in ts if not d["vivo"]]
+            if fim: self.cx.pack_start(rot("Desde que o computador ligou", "subtitulo", margin_top=8), False, False, 0)
+            for d in fim: self.cx.pack_start(self.cartao(d), False, False, 0)
+            self.cx.show_all()
+        for d in vivos: self.numeros(d)
+        return True
+    def numeros(self, d):
+        b = self.barras.get(d["arq"])
+        if not b or not d["passos"]: return
+        p = d["passos"][-1]; b[0].set_fraction(min(1, d["fracao"])); b[1].set_text(f"{d['fracao']*100:.0f}%"); b[2].set_text(self.detalhe(p)); b[2].set_visible(bool(self.detalhe(p))); b[3].set_text("Há " + duracao(max(0, int(time.time()) - d["inicio"])) + (f"  ·  Download de {d['tamanho']}" if d["tamanho"] else ""))
+    def detalhe(self, p): return (NOMES.get(p["item"], p["item"]) + (f"  ({p['i']} de {p['n']})" if p["n"] > 1 else "")) if p["item"] else f"{p['i']} de {p['n']}" if p["n"] > 1 else ""
+    def cartao(self, d):
+        c = classe(Gtk.Box(orientation=1, spacing=8), "cartao"); h = Gtk.Box(spacing=12); c.add(h); h.pack_start(rot(titulo(d), "nome", wrap=True), True, True, 0)
+        if d["vivo"]:
+            pc = rot("", "suave"); h.pack_end(pc, False, False, 0); bar = Gtk.ProgressBar(); c.add(bar); tempo = rot("", "suave"); c.add(tempo)
+            for p in d["passos"]: agora = self.passo(c, p)
+            if d["passos"] and d["passos"][-1]["id"] == "baixar": self.passo(c, {"id": "", "texto": passos.FASES["instalar"], "estado": "espera", "item": "", "i": 0, "n": 0})          # depois de baixar vem sempre instalar
+            if d["passos"]: self.barras[d["arq"]] = (bar, pc, agora, tempo)
+        else:
+            q = "Pronto" if d["certo"] else "Interrompido" if d["fim"] is None else "Não terminou"; h.pack_end(rot(q + "  ·  " + time.strftime("%H:%M", time.localtime(d["fim"] or d["inicio"])), "suave"), False, False, 0)
+            if not d["certo"]: [self.passo(c, p) for p in d["passos"]]
+        for a in d["avisos"]: c.add(rot(a[:1].upper() + a[1:], "suave", wrap=True))
+        if d["itens"]:
+            aberto = d["arq"] in self.abertos; b = classe(Gtk.Button(label="Esconder a lista" if aberto else "Ver tudo o que foi feito", halign=Gtk.Align.START), "plano"); b.connect("clicked", lambda *_: (self.abertos.symmetric_difference_update({d["arq"]}), setattr(self, "antes", None), self.ver())); c.add(b)
+            if aberto:
+                u = d["itens"][-1] if d["vivo"] else None
+                for k, n in reversed(d["itens"]): c.add(rot(("Agora: " if [k, n] == u else FEITO[k] + ": ") + NOMES.get(n, n), "suave", ellipsize=Pango.EllipsizeMode.END)); u = None
+        return c
+    def passo(self, c, p):
+        l = Gtk.Box(spacing=12); c.add(l)
+        if p["estado"] == "agora": i = Gtk.Spinner(active=True); i.set_size_request(16, 16)
+        else: i = imagem(list(ESTADO[p["estado"]]), 16)
+        i.set_valign(Gtk.Align.START); l.pack_start(i, False, False, 0); t = Gtk.Box(orientation=1, spacing=2); l.pack_start(t, True, True, 0); t.add(rot(p["texto"], *(["suave"] if p["estado"] == "espera" else []), wrap=True))
+        det = rot(self.detalhe(p) if p["estado"] != "feito" else f"{p['n']} de {p['n']}" if p["n"] > 1 else "", "suave", ellipsize=Pango.EllipsizeMode.END); det.set_no_show_all(True); det.set_visible(bool(det.get_text())); t.add(det); return det
+
+if __name__ == "__main__":
+    GLib.set_prgname("kairo-atividade"); estilo(); Atividade()
+    GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()
