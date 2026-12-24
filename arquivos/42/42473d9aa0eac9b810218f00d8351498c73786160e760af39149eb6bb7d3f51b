@@ -1,0 +1,3 @@
+#!/bin/sh
+# Comando "flatpak" do Kairo OS: usa a loja oficial, sem o programa original
+exec kairo-python -I /usr/local/share/kairo/kairo_pacotes.py terminal flatpak "$@"

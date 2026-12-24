@@ -1,0 +1,4 @@
+#!/bin/sh
+# Abre o Kairo Search. "kairo-busca --abrir ENDEREÇO" abre um site no navegador (usado pelos atalhos de site).
+[ "$1" != --abrir ] || exec gio open "$2"
+exec pkill -USR2 -f 'kairo_shell\.py'

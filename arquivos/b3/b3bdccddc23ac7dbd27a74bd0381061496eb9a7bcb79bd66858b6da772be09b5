@@ -1,0 +1,13 @@
+#!/bin/sh
+# PROVIDE: kairo_marca
+# REQUIRE: FILESYSTEMS os-release var
+# BEFORE: LOGIN
+# Identifica o sistema como Kairo OS para os programas que leem /etc/os-release.
+. /etc/rc.subr
+name=kairo_marca
+rcvar=kairo_marca_enable
+start_cmd="cp /usr/local/share/kairo/os-release /var/run/os-release"
+stop_cmd=:
+load_rc_config $name
+: ${kairo_marca_enable:=YES}
+run_rc_command "$1"

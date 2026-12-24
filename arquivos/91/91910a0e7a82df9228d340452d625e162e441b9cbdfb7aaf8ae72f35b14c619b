@@ -1,0 +1,25 @@
+"""A logo do Kairo OS em vetor: usada pela arte, pela abertura da sessão e pela tela Sobre."""
+import cairo, math
+def marca(c, x, y, s, f=1.0):
+    """Marca do Kairo: uma haste e duas pétalas de vidro que formam um K. (x, y) = centro, s = tamanho, f = fase da animação (1 = completa)."""
+    passo = lambda i: (lambda t: 1-(1-t)**3)(min(1, max(0, f*1.7 - i*.35)))     # cada peça entra um pouco depois da outra
+    c.save(); c.translate(x, y); c.scale(s, s)
+    def lin(x0, y0, x1, y1, *st):
+        g = cairo.LinearGradient(x0, y0, x1, y1)
+        for o, k in st: g.add_color_stop_rgba(o, *k)
+        return g
+    def petala(ang):
+        k = max(.001, passo(1 if ang < 0 else 2))
+        """Folha que nasce no encontro do K e aponta para fora."""
+        c.save(); c.translate(-.115, 0); c.rotate(ang*(.35+.65*k)); c.scale(k, k); c.move_to(0, 0); c.curve_to(.10, -.205, .40, -.215, .615, 0); c.curve_to(.40, .215, .10, .205, 0, 0); c.close_path(); c.restore()
+    def haste():
+        r = .092; X = -.30; m = r+(.40-r)*passo(0); c.new_sub_path(); c.arc(X, r-m, r, math.pi, 0); c.arc(X, m-r, r, 0, math.pi); c.close_path()
+    a = math.radians(43)
+    petala(-a); c.set_source(lin(-.1, 0, .35, -.45, (0, (.36, .42, 1, .95)), (1, (.72, .40, 1, 1)))); c.fill()
+    petala(a); c.set_source(lin(-.1, 0, .35, .45, (0, (1, .36, .55, .90)), (1, (1, .72, .32, 1)))); c.fill()
+    c.save(); petala(-a); c.clip(); petala(a); c.set_source_rgba(1, .86, .95, .55); c.fill(); c.restore()      # encontro: luz somada
+    haste(); c.set_source(lin(-.3, -.4, -.3, .4, (0, (.35, .95, 1, 1)), (1, (.12, .50, 1, 1)))); c.fill()
+    # brilho de vidro na borda superior de cada peça
+    for peca in (lambda: petala(-a), lambda: petala(a), haste):
+        c.save(); peca(); c.clip(); peca(); c.set_line_width(.030); c.set_source(lin(-.4, -.4, .4, .4, (0, (1, 1, 1, .75)), (.55, (1, 1, 1, .10)), (1, (1, 1, 1, .35)))); c.stroke(); c.restore()
+    c.restore()

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Abre programas do Windows (.exe e .msi) pelo Wine. Sem arquivo, abre a configuração.
+command -v wine >/dev/null || exec kairo-loja --pagina compat
+export WINEPREFIX="${WINEPREFIX:-$HOME/.wine}" WINEDEBUG="${WINEDEBUG:--all}"
+mkdir -p "$HOME/.cache"; exec >"$HOME/.cache/kairo-windows.log" 2>&1
+[ $# -gt 0 ] || exec wine winecfg
+arq=$(realpath "$1") || exit 1; shift
+cd "$(dirname "$arq")" || exit 1
+case "$(printf '%s' "$arq" | tr 'A-Z' 'a-z')" in
+*.msi) exec wine msiexec /i "$(wine winepath -w "$arq" | tr -d '\r')" "$@" ;;
+*)     exec wine "$arq" "$@" ;;
+esac

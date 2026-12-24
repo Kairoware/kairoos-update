@@ -1,0 +1,13 @@
+#!/bin/sh
+# Instala, remove e atualiza programas Flatpak e Snap, como administrador. Uso: kairo-pacotes-motor instalar flatpak|snap NOME
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+export ASSUME_ALWAYS_YES=yes LC_ALL=C.UTF-8
+[ "$(id -u)" -eq 0 ] || { echo "ERRO: precisa de administrador."; exit 1; }
+[ ! -e /etc/kairo-teste ] || { echo "ERRO: isto só funciona com o Kairo OS instalado."; exit 1; }
+if [ "$1" = instalar ]; then
+	[ -d /compat/linux/var/db/kairo ] || /usr/local/libexec/kairo-camada-linux instalar || exit 1
+	kldload -n linux linux64 nullfs tmpfs fdescfs linprocfs linsysfs 2>/dev/null
+	[ -x /usr/local/bin/unsquashfs ] || { echo "@2 Preparando"; pkg install squashfs-tools; } || { echo "ERRO: não foi possível baixar um componente. Verifique a internet."; exit 1; }
+	command -v pulseaudio >/dev/null || pkg install pulseaudio || echo "AVISO: o servidor de som não está disponível. O programa pode ficar sem som."
+fi
+exec kairo-python -I /usr/local/share/kairo/kairo_pacotes.py "$@"

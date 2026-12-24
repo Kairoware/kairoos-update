@@ -1,0 +1,5 @@
+# Usa a tela preparada pelo UEFI: funciona em qualquer máquina virtual.
+Section "Device"
+	Identifier "Kairo Video"
+	Driver "scfb"
+EndSection

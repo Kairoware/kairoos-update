@@ -1,0 +1,12 @@
+#!/bin/sh
+# Roda como administrador depois que os arquivos do Kairo mudam (atualização ou "Enviar para o Kairo Dev"). Pode rodar várias vezes.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes
+/usr/local/libexec/kairo-identidade
+# Programas que versões mais novas passaram a usar
+falta=; for p in xinput xhost; do pkg info -e $p || falta="$falta $p"; done
+# No VirtualBox, traz o vídeo que muda de tamanho sem reiniciar. O módulo do núcleo continua desligado até o Assistente de Drivers ligar
+[ "$(kenv -q smbios.system.product)" != VirtualBox ] || pkg info -e virtualbox-ose-additions-72 || falta="$falta virtualbox-ose-additions-72"
+[ -z "$falta" ] || pkg install $falta || echo "AVISO: não foi possível baixar:$falta. Tente de novo com internet."
+service kairo_drivers video
+[ ! -d /usr/local/steam-utils ] || /usr/local/libexec/kairo-loja-motor lancador || echo "AVISO: o lançador da Steam não foi atualizado."
+exit 0

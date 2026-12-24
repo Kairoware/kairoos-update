@@ -1,0 +1,74 @@
+#!/bin/sh
+# Camada de compatibilidade com Linux: bibliotecas em /compat/linux; o próprio núcleo do Kairo executa os programas.
+# Uso (como administrador): kairo-camada-linux instalar | deb ARQUIVO | tirar NOME
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+export ASSUME_ALWAYS_YES=yes
+L=/compat/linux; REG=$L/var/db/kairo	# REG guarda a lista de arquivos de cada programa
+umask 022
+erro() { echo "ERRO: $*"; exit 1; }
+[ "$(id -u)" -eq 0 ] || erro "precisa de administrador."
+[ ! -e /etc/kairo-teste ] || erro "isto só funciona com o Kairo OS instalado. No modo de teste, abra Instalar o Kairo OS na área de trabalho."
+exigir() { [ -d "$REG" ] || erro "a camada Linux ainda não foi instalada."; }
+atalhos() { kairo-python /usr/local/share/kairo/kairo_atalhos.py; }
+nome_ok() { printf '%s\n' "$1" | grep -Eqx '[a-z0-9][a-z0-9.+-]+' || erro "nome de programa inválido."; }
+# Só apaga arquivos que a lista registrou, dentro de usr/ e opt/ da camada. Pastas só saem se ficarem vazias
+apagar() {
+	while IFS= read -r f; do
+		case "$f" in *..*) continue ;; usr/?*|opt/?*) rm -f "${L:?}/${f:?}" ;; esac
+	done < "$REG/$1.lista"
+	sed 's|/[^/]*$||' "$REG/$1.lista" | sort -ru | while IFS= read -r d; do
+		while case "$d" in *..*) false ;; usr/?*/?*|opt/?*) true ;; *) false ;; esac; do
+			rmdir "${L:?}/${d:?}" 2>/dev/null || break
+			d=${d%/*}
+		done
+	done
+	rm -f "${REG:?}/${1:?}.lista"
+}
+case "$1" in
+instalar)
+	echo "@2 Preparando"
+	# O pacote da base se recusa a instalar se o núcleo ainda não souber executar programas Linux
+	kldload -n linux && kldload -n linux64 || erro "o núcleo não carregou o suporte a Linux."
+	pkg install linux_base-rl9 linux-rl9-gtk3 linux-rl9-xorg-libs || erro "não foi possível instalar a camada. Verifique a internet."
+	set -- nss alsa-lib alsa-plugins-oss cups-libs libglvnd dri at-spi2-atk libxkbcommon libsecret ca-certificates curl sdl20 openal-soft
+	t=$#; n=0; faltou=""
+	for p; do n=$((n + 1)); echo "@$((40 + n * 50 / t)) Instalando bibliotecas"; pkg install "linux-rl9-$p" || faltou="$faltou $p"; done
+	echo "@93 Ativando"
+	sysrc linux_enable=YES >/dev/null || erro "falha ao ativar."
+	service linux restart || erro "o núcleo não carregou o suporte a Linux."
+	# Pacotes .deb guardam bibliotecas nesta pasta, que a camada não conhece
+	mkdir -p "$REG" $L/etc/ld.so.conf.d; echo /usr/lib/x86_64-linux-gnu > $L/etc/ld.so.conf.d/kairo.conf
+	[ -z "$faltou" ] || echo "AVISO: algumas bibliotecas não estavam disponíveis:$faltou."
+	echo "@100 Pronto" ;;
+deb)
+	exigir; a=$(realpath "$2" 2>/dev/null); case "$a" in *.deb) ;; *) erro "escolha um arquivo .deb." ;; esac
+	t=$(mktemp -d /var/tmp/kairo-deb.XXXXXX) || erro "sem espaço temporário."; trap 'rm -rf "${t:?}"' EXIT
+	echo "@10 Abrindo o pacote"
+	tar -xf "$a" -C "$t" 2>/dev/null || erro "o arquivo está corrompido ou não é um pacote .deb."
+	mkdir "$t/c"; tar -xf "$t"/control.tar* -C "$t/c" 2>/dev/null || erro "pacote sem identificação."
+	campo() { sed -n "s/^$1: *//p" "$t/c/control" | head -1; }
+	n=$(campo Package); nome_ok "$n"
+	case "$(campo Architecture)" in amd64|all) ;; *) erro "este pacote é para outro tipo de processador." ;; esac
+	d=$(ls "$t"/data.tar* 2>/dev/null | head -1); [ -n "$d" ] || erro "pacote vazio."
+	[ ! -f "$REG/$n.lista" ] || apagar "$n"		# atualização
+	echo "@25 Copiando"
+	# Só usr/ e opt/, sem dono nem permissão especial, sem rodar os scripts do pacote e sem trocar arquivos da camada
+	tar -tf "$d" | sed 's|^\./||' | grep -E '^(usr|opt)/' | grep -v '/$' | grep -v '\.\.' | while IFS= read -r f; do
+		[ -e "$L/$f" ] || [ -h "$L/$f" ] || printf '%s\n' "$f"
+	done > "$t/lista"
+	[ -s "$t/lista" ] || erro "este pacote não traz nenhum programa."
+	cp "$t/lista" "$REG/$n.lista"
+	tar -xkf "$d" -C $L -o --no-same-permissions --include './usr/*' --include './opt/*' --include 'usr/*' --include 'opt/*' || echo "Alguns arquivos foram ignorados."
+	for l in $L/sbin/ldconfig $L/sbin/ldconfigDisabled; do [ ! -x $l ] || { $l 2>/dev/null; break; }; done
+	echo "@80 Criando o atalho"; atalhos
+	# Confere se falta alguma biblioteca aos programas do pacote
+	falta=$(while IFS= read -r f; do
+		case "$f" in *.so|*.so.*|*/share/doc/*) continue ;; esac
+		[ -f "$L/$f" ] && [ -x "$L/$f" ] && [ "$(dd if="$L/$f" bs=1 skip=1 count=3 2>/dev/null | tr -d '\0')" = ELF ] || continue
+		$L/bin/bash $L/usr/bin/ldd "$L/$f" 2>/dev/null | awk '/not found/{print $1}'
+	done < "$REG/$n.lista" | sort -u | head -6 | tr '\n' ' ')
+	[ -z "$falta" ] || echo "AVISO: o programa foi instalado, mas pede bibliotecas que a camada não tem: $falta. Talvez ele não abra."
+	echo "@100 Pronto" ;;
+tirar)	nome_ok "$2"; exigir; [ -f "$REG/$2.lista" ] || erro "este programa não está instalado."; echo "@30 Removendo"; apagar "$2"; atalhos; echo "@100 Pronto" ;;
+*)	echo "uso: kairo-camada-linux instalar|deb ARQUIVO|tirar NOME"; exit 1 ;;
+esac

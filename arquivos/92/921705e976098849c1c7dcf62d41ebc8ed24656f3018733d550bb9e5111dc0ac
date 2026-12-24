@@ -1,0 +1,7 @@
+# Teclado brasileiro. Para outro, troque br/abnt2 (ex.: us e pc105).
+Section "InputClass"
+	Identifier "Kairo Teclado"
+	MatchIsKeyboard "on"
+	Option "XkbLayout" "br"
+	Option "XkbModel" "abnt2"
+EndSection

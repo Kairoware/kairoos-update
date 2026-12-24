@@ -1,0 +1,2 @@
+#!/bin/sh
+exec kairo-python /usr/local/share/kairo/kairo_shell.py "$@"

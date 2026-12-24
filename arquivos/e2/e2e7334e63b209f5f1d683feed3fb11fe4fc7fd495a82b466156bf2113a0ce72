@@ -1,0 +1,5 @@
+#!/bin/sh
+# Prepara a pasta raiz de um programa Flatpak ou Snap e o abre com a conta de quem chamou (sudo).
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+kldload -n nullfs tmpfs fdescfs linprocfs linsysfs 2>/dev/null
+exec kairo-python -I /usr/local/share/kairo/kairo_pacotes.py lancar "$@"

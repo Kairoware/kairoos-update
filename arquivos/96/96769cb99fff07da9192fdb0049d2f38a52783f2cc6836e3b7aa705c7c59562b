@@ -1,0 +1,33 @@
+#!/bin/sh
+# Sessão gráfica do Kairo OS
+case "$(cat "$HOME/.config/kairo/idioma" 2>/dev/null)" in en_US) KAIRO_LANG=en_US.UTF-8 ;; es_ES) KAIRO_LANG=es_ES.UTF-8 ;; pt_PT) KAIRO_LANG=pt_PT.UTF-8 ;; esac
+export LANG="${KAIRO_LANG:-pt_BR.UTF-8}" LC_ALL="${KAIRO_LANG:-pt_BR.UTF-8}"
+export XDG_CONFIG_DIRS="/usr/local/etc/xdg/kairo:/usr/local/etc/xdg:/etc/xdg"
+export XDG_DATA_DIRS="/usr/local/share:/usr/share"
+export XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_DESKTOP=kairo
+export PATH="/usr/local/bin:/usr/local/sbin:/bin:/usr/bin:/sbin:/usr/sbin:$HOME/bin"
+# O barramento precisa nascer já com as variáveis acima, senão o xfconf ignora os padrões do Kairo
+if [ -z "$KAIRO_SESSAO" ]; then export KAIRO_SESSAO=1; exec dbus-run-session -- "$0" "$@"; fi
+export ENV=/usr/local/share/kairo/shrc
+mkdir -p "$HOME/.cache"; exec >"$HOME/.cache/kairo-session.log" 2>&1
+
+command -v xdg-user-dirs-update >/dev/null && xdg-user-dirs-update
+xfsettingsd --daemon
+xfwm4 & WM=$!
+# Tocar a tecla Windows sozinha vale Ctrl+Esc (menu Iniciar); segurada, serve aos atalhos
+command -v xcape >/dev/null && xcape -t 400 -e "Super_L=Control_L|Escape;Super_R=Control_L|Escape"
+# Preferências do usuário e programas que abrem ao entrar
+kairo-painel --aplicar &
+# Só aparece na primeira vez que a conta entra
+kairo-boas-vindas --primeira &
+# Área de transferência entre o Windows e o Kairo, quando for uma máquina do VirtualBox
+kldstat -qn vboxguest 2>/dev/null && command -v VBoxClient >/dev/null && VBoxClient --clipboard
+# Se a área de trabalho falhar ela volta sozinha; sair normalmente encerra a sessão.
+falhas=0; abertura=--abertura
+while :; do
+	inicio=$(date +%s); kairo-shell $abertura && break; abertura=
+	[ $(( $(date +%s) - inicio )) -lt 5 ] && falhas=$((falhas + 1)) || falhas=0
+	if [ "$falhas" -ge 4 ]; then xfce4-terminal --disable-server --title "Kairo: modo de recuperação"; break; fi
+	sleep 1
+done
+kill "$WM" 2>/dev/null; exit 0

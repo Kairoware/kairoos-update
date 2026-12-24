@@ -1,0 +1,5 @@
+#!/bin/sh
+# Atualiza as partes próprias do Kairo OS. ver: qualquer conta; aplicar e desfazer: administrador
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+[ ! -e /etc/kairo-teste ] || { echo "ERRO: isto só funciona com o Kairo OS instalado."; exit 1; }
+case "$1" in ver|aplicar|desfazer|consertar) exec kairo-python -I /usr/local/share/kairo/kairo_atualizar.py "$1" ;; *) echo "ERRO: ação desconhecida."; exit 1 ;; esac

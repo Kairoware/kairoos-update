@@ -1,0 +1,6 @@
+[Seat:*]
+greeter-session=lightdm-gtk-greeter
+user-session=kairo
+greeter-hide-users=false
+allow-guest=false
+session-setup-script=/usr/local/libexec/kairo-drivers-ok

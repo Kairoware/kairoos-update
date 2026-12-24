@@ -1,0 +1,4 @@
+%wheel ALL=(ALL:ALL) ALL
+%wheel ALL=(root) NOPASSWD: /usr/local/libexec/kairo-drivers-ler ""
+%wheel ALL=(steam) NOPASSWD: /usr/local/libexec/kairo-steam-sessao
+%wheel ALL=(root) NOPASSWD: /usr/local/libexec/kairo-pacotes-abrir

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Roda um comando mostrando cada linha na hora, para a barra de progresso andar.
+# Faz o mesmo que "stdbuf -oL", mas sem depender dos pacotes de desenvolvimento: o stdbuf procura
+# libstdbuf.so, que só existe com eles. Se a biblioteca faltar, o comando roda do mesmo jeito.
+l=/usr/lib/libstdbuf.so.1
+[ ! -e "$l" ] || { _STDBUF_O=L; LD_PRELOAD=$l; export _STDBUF_O LD_PRELOAD; }
+exec "$@"

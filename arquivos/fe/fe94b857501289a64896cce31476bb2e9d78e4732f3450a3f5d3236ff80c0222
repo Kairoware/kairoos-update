@@ -1,0 +1,7 @@
+NAME="Kairo OS"
+VERSION="0.14"
+VERSION_ID="0.14"
+ID=kairo
+ID_LIKE=freebsd
+VENDOR_NAME="Kairoware"
+PRETTY_NAME="Kairo OS 0.14"

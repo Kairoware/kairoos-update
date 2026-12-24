@@ -1,0 +1,265 @@
+"""Funções usadas pela área de trabalho e pelo Painel de Controle do Kairo OS."""
+import codecs, json, math, os, re, subprocess, sys, threading
+import cairo, gi
+gi.require_foreign("cairo"); gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(GLib.get_user_config_dir(), "kairo", "config.json")
+TESTE = os.path.exists("/etc/kairo-teste")          # rodando do pendrive, sem instalar
+BSD = sys.platform.startswith("freebsd")
+PADRAO = {"papel": os.path.join(AQUI, "papeis", "aurora.jpg"),
+          "fixados": ["firefox", "thunar", "xfce4-terminal", "kairo-loja"], "transparencia": True, "modo": "escuro",
+          "widgets": [{"tipo": "busca"}], "atalho_ao_instalar": True, "icones_ocultos": [], "icones": {}, "organizar": False}
+
+# página das Configurações, nome, ícones, palavras para a pesquisa
+PAGINAS = [("aparencia", "Aparência", ["preferences-desktop-wallpaper"], "tema claro escuro papel de parede fundo vidro cores"), ("tela", "Tela", ["preferences-desktop-display", "video-display"], "resolução tamanho letra escala apagar descanso monitor"),
+           ("som", "Som", ["preferences-desktop-sound", "multimedia-volume-control"], "volume microfone saída alto-falante fone"), ("rede", "Rede", ["preferences-system-network", "network-wired"], "internet ip dns cabo endereço"),
+           ("wifi", "Wi-Fi", ["network-wireless"], "rede sem fio senha"), ("entrada", "Mouse e teclado", ["preferences-desktop-keyboard", "input-keyboard"], "ponteiro velocidade rolagem canhoto layout abnt repetição"),
+           ("contas", "Contas", ["system-users", "preferences-system-users"], "usuário senha nome entrar sem senha criar remover"), ("hora", "Data e hora", ["preferences-system-time", "clock"], "relógio fuso horário"), ("idioma", "Idioma", ["preferences-desktop-locale"], "língua inglês português espanhol"),
+           ("padrao", "Aplicativos padrão", ["preferences-desktop-default-applications", "preferences-desktop-apps"], "navegador email vídeo música abrir com"), ("inicio", "Abrir ao entrar", ["system-run", "preferences-system-session"], "início automático programas"),
+           ("disco", "Armazenamento", ["drive-harddisk"], "espaço disco lixeira limpar"), ("impressoras", "Impressoras", ["printer"], "imprimir scanner"), ("seguranca", "Segurança", ["preferences-system-firewall", "security-high"], "firewall acesso remoto ssh"),
+           ("programas", "Programas", ["system-software-install", "package-x-generic"], "loja atualizar drivers instalar"), ("sistema", "Sobre", ["dialog-information"], "versão memória processador nome do computador")]
+WIDGETS = [("busca", "Kairo Search"), ("relogio", "Relógio"), ("calendario", "Calendário"), ("clima", "Clima"), ("sistema", "Sistema"), ("notas", "Notas")]
+
+def ler_config():
+    try:
+        with open(CONFIG, encoding="utf-8") as f: dados = json.load(f)
+        return {**PADRAO, **dados} if isinstance(dados, dict) else dict(PADRAO)
+    except (OSError, ValueError):
+        return dict(PADRAO)
+
+def gravar_config(**novos):
+    dados = {**ler_config(), **novos}
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".novo"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(dados, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, CONFIG)
+
+def saida(*cmd, prazo=3):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=prazo).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+def abrir(*cmd):
+    """Abre um programa sem travar a interface; avisa se ele não existir."""
+    try:
+        GLib.spawn_async(list(cmd), flags=GLib.SpawnFlags.SEARCH_PATH, working_directory=GLib.get_home_dir())
+    except GLib.Error:
+        avisar(f"Não foi possível abrir “{cmd[0]}”.", "O programa não está instalado. Use: kairo instalar " + cmd[0])
+
+def abrir_app(app):
+    try: app.launch([], Gdk.Display.get_default().get_app_launch_context())
+    except GLib.Error as e: avisar(f"Não foi possível abrir “{app.get_name()}”.", e.message)
+
+def no_terminal(titulo, comando):
+    """Executa um comando num terminal que espera Enter antes de fechar."""
+    sh = comando + '; echo; printf "Pressione Enter para fechar. "; read x'
+    abrir("xfce4-terminal", "--disable-server", "--title", titulo, "-x", "sh", "-c", sh)
+
+def avisar(texto, detalhe="", pai=None):
+    d = Gtk.MessageDialog(transient_for=pai, message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK, text=texto)
+    d.set_title("Kairo OS"); d.format_secondary_text(detalhe); d.set_position(Gtk.WindowPosition.CENTER)
+    d.connect("response", lambda w, _: w.destroy()); d.show()
+
+def instalar_kairo(*_, fim=None):
+    """No modo de teste: fecha a sessão e abre o instalador. Quem lê o recado é o kairo-tela, do disco."""
+    d = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text="Instalar o Kairo OS neste computador?"); d.set_title("Kairo OS"); d.set_position(Gtk.WindowPosition.CENTER); d.set_keep_above(True)
+    d.format_secondary_text("O teste será encerrado e o que você criou nele se perde. O instalador ainda pergunta tudo antes de mudar o disco."); d.add_button("Continuar testando", 0); classe(d.add_button("Abrir o instalador", 1), "suggested-action")
+    def r(w, x):
+        w.destroy()
+        if x == 1: open("/tmp/.kairo-instalar", "w").close()
+        if fim: fim()
+    d.connect("response", r); d.show()
+
+def autorizar(pai, texto):
+    """Pede a senha uma vez; o sudo a lembra por alguns minutos. Ela nunca é guardada nem vai para a linha de comando."""
+    if TESTE: return True          # no pendrive ninguém criou senha
+    erro = ""
+    while subprocess.run(["sudo", "-n", "-v"], capture_output=True).returncode:
+        d = Gtk.Dialog(title="Autorização", transient_for=pai, modal=True, resizable=False); d.add_button("Cancelar", 0); classe(d.add_button("Continuar", 1), "suggested-action"); d.set_default_response(1)
+        c = d.get_content_area(); c.set_property("margin", 18); c.set_spacing(10); e = Gtk.Entry(visibility=False, activates_default=True, width_chars=32)
+        c.add(classe(Gtk.Label(label=texto, xalign=0), "subtitulo")); c.add(classe(Gtk.Label(label="É a mesma senha usada para entrar no computador.", xalign=0), "suave")); c.add(e)
+        erro and c.add(classe(Gtk.Label(label=erro, xalign=0), "bom")); d.show_all(); e.grab_focus(); r = d.run(); s = e.get_text(); e.set_text(""); d.destroy()
+        if r != 1: return False
+        subprocess.run(["sudo", "-S", "-p", "", "-v"], input=s + "\n", text=True, capture_output=True); erro = "Senha incorreta. Tente de novo."
+    return True
+
+def executar(cmd, andar, fim, entrada=None):
+    """Roda uma instalação sem travar a janela. Chama andar(fração, detalhe) e, no final, fim(deu_certo, linhas). entrada = texto secreto, como uma senha."""
+    def fio():
+        log, ok = [], False
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL if entrada is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if entrada is not None: p.stdin.write(entrada.encode()); p.stdin.close()
+            dec = codecs.getincrementaldecoder("utf-8")("replace"); linha = ""; base = 0
+            while True:
+                b = os.read(p.stdout.fileno(), 4096)
+                if not b: break
+                for ch in dec.decode(b):
+                    if ch == "\n": log.append(linha); linha = ""
+                    else: linha += ch
+                m = re.match(r"\[ *(\d+)/(\d+)\] (Fetching|Installing|Extracting|Upgrading|Reinstalling|Deinstalling|Deleting)", linha or (log[-1] if log else ""))
+                marca = next((x for x in reversed(log[-40:]) if x.startswith("@")), None)      # "@NN texto": progresso dos nossos próprios programas
+                if marca and (x := re.match(r"@(\d+) (.*)", marca)): GLib.idle_add(andar, int(x[1])/100, ": " + x[2][:1].lower() + x[2][1:] + (f" ({m[1]} de {m[2]})" if m else "")); m = None
+                if m:
+                    i, n = int(m[1]), max(1, int(m[2])); baixa = m[3] == "Fetching"; dentro = min(1, (linha or log[-1]).count(".") / 10) if baixa else .5
+                    f = (i - 1 + dentro) / n; base = max(base, f*.6 if baixa else (f if "remover" in cmd else .6 + f*.4)); GLib.idle_add(andar, base, ": baixando" if baixa else "")
+            ok = p.wait() == 0; linha and log.append(linha)
+        except OSError as e: log.append(str(e))
+        try:
+            with open(os.path.join(GLib.get_user_cache_dir(), "kairo-instalacoes.log"), "a", encoding="utf-8") as f: f.write("\n".join(["", "### " + " ".join(cmd[2:]), *log[-200:], "### " + ("deu certo" if ok else "falhou"), ""]))
+        except OSError: pass
+        GLib.idle_add(fim, ok, log)
+    threading.Thread(target=fio, daemon=True).start()
+
+def motivo(log):
+    """Explicação curta de uma falha, a partir do que o programa escreveu."""
+    erro = next((l[6:] for l in reversed(log) if l.startswith("ERRO: ")), None)
+    if erro:
+        # o motivo do gerenciador de pacotes vale mais que um palpite sobre a internet
+        det = next((l for l in reversed(log) if re.search(r"^pkg: |Cannot |error:|No packages|not enough space|kernel missing", l, re.I) and not l.startswith("ERRO: ")), "")
+        return erro[:1].upper() + erro[1:] + ("\n\nDetalhe: " + det.replace("FreeBSD", "sistema") if det else "")
+    if re.search("resolve|timed out|No address|unable to update", " ".join(log), re.I): return "Verifique a internet e tente de novo."
+    return "\n".join(log[-4:]).replace("FreeBSD", "sistema")
+
+MODOS = {"escuro": dict(txt="#f3f7ff", fraco="alpha(#f3f7ff,.76)", cartao="alpha(white,.075)", lado="alpha(#060b20,.30)", realce="alpha(white,.16)", ponto="alpha(white,.70)", campo="alpha(white,.12)", borda="alpha(white,.22)", pe="alpha(#060b20,.28)", txtmenu="#edf1fb", obter="#8fc2ff"),
+         "claro": dict(txt="#141d36", fraco="alpha(#141d36,.76)", cartao="alpha(white,.62)", lado="alpha(white,.34)", realce="alpha(white,.60)", ponto="alpha(#141d36,.60)", campo="alpha(white,.62)", borda="alpha(#142350,.18)", pe="alpha(white,.38)", txtmenu="#18213a", obter="#1660c4")}
+_css = Gtk.CssProvider()
+def estilo():
+    """Carrega o estilo no modo atual; chamar de novo troca as cores na hora."""
+    Gtk.Settings.get_default().set_property("gtk-theme-name", "Kairo-Claro" if ler_config()["modo"] == "claro" else "Kairo")
+    cores = "".join(f"@define-color {n} {v};\n" for n, v in MODOS.get(ler_config()["modo"], MODOS["escuro"]).items())
+    with open(os.path.join(AQUI, "kairo.css"), encoding="utf-8") as f: _css.load_from_data((cores + f.read()).encode())
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), _css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+def xfconf(canal, prop, tipo, valor): saida("xfconf-query", "-c", canal, "-p", prop, "-n", "-t", tipo, "-s", str(valor))
+
+def ler_telas():
+    """[(saída, resolução atual, [resoluções])] do que o vídeo consegue trocar agora. Vazio = o driver só tem o tamanho escolhido ao ligar."""
+    r = []
+    for l in saida("xrandr", "-q").splitlines():
+        if m := re.match(r"(\S+) connected", l): r.append([m[1], "", []])
+        elif re.match(r"\S", l): r.append(None) if "disconnected" in l else None
+        elif r and r[-1] and (m := re.match(r"\s+(\d+x\d+)\s+(.*)", l)):
+            if m[1] not in r[-1][2]: r[-1][2].append(m[1])
+            if "*" in m[2]: r[-1][1] = m[1]
+    return [tuple(x) for x in r if x and len(x[2]) > 1 and x[1]]
+def por_resolucao(saida_, res): return subprocess.run(["xrandr", "--output", saida_, "--mode", res], capture_output=True).returncode == 0
+
+def aplicar_preferencias():
+    """Preferências de tela, teclado e mouse. Roda ao entrar e quando algo muda nas Configurações."""
+    c = ler_config(); t = 60*int(c.get("apagar", 15)); xfconf("xsettings", "/Xft/DPI", "int", round(96*int(c.get("escala", 100))/100)); xfconf("xsettings", "/Gtk/CursorThemeSize", "int", int(c.get("cursor", 24)))
+    saida("xset", "s", str(t), str(t)) if t else saida("xset", "s", "off"); saida("xset", *(["dpms", "0", "0", str(t)] if t else ["-dpms"]))
+    saida("xset", "r", "rate", str(c.get("espera", 400)), str(c.get("repeticao", 30)))
+    l, _, v = c.get("teclado", "br").partition("-"); saida("setxkbmap", "-layout", l, *(["-variant", v] if v else ["-variant", ""]))
+    for i in saida("xinput", "list", "--id-only").split():
+        p = saida("xinput", "list-props", i)
+        for nome, val in (("libinput Accel Speed", c.get("mouse", 0)/10), ("libinput Natural Scrolling Enabled", int(c.get("natural", False))), ("libinput Left Handed Enabled", int(c.get("canhoto", False))), ("libinput Tapping Enabled", 1)):
+            if nome + " (" in p: saida("xinput", "set-prop", i, nome, str(val))
+
+def trocar_modo(modo):
+    """Claro ou escuro para a barra, as janelas e os programas."""
+    gravar_config(modo=modo); tema = "Kairo-Claro" if modo == "claro" else "Kairo"
+    for canal, prop, v in (("xsettings", "/Net/ThemeName", tema), ("xsettings", "/Net/IconThemeName", "Papirus-Light" if modo == "claro" else "Papirus-Dark"), ("xfwm4", "/general/theme", tema)):
+        saida("xfconf-query", "-c", canal, "-p", prop, "-n", "-t", "string", "-s", v)
+
+# --- vidro ---
+def carregar_papel(w, h):
+    """Papel de parede ajustado à tela; se o escolhido falhar, usa o padrão."""
+    for c in (ler_config()["papel"], PADRAO["papel"]):
+        try: p = GdkPixbuf.Pixbuf.new_from_file(c)
+        except (GLib.Error, TypeError): continue
+        e = max(w/p.get_width(), h/p.get_height()); lw, lh = max(w, round(p.get_width()*e)), max(h, round(p.get_height()*e))
+        return p.scale_simple(lw, lh, GdkPixbuf.InterpType.BILINEAR).new_subpixbuf((lw-w)//2, (lh-h)//2, w, h)
+    return None
+
+def desfocar(p):
+    """Desfoque barato: encolhe e amplia em etapas."""
+    w, h = p.get_width(), p.get_height()
+    for d in (6, 14, 26, 14, 4, 1): p = p.scale_simple(max(2, w//d), max(2, h//d), GdkPixbuf.InterpType.BILINEAR)
+    return p
+
+def arredondado(c, x, y, w, h, r):
+    c.new_sub_path()
+    for cx, cy, a in ((x+w-r, y+r, -90), (x+w-r, y+h-r, 0), (x+r, y+h-r, 90), (x+r, y+r, 180)): c.arc(cx, cy, r, math.radians(a), math.radians(a+90))
+    c.close_path()
+
+def vidro(c, fundo, x, y, w, h, raio):
+    """Painel de vidro fosco. fundo = papel de parede já desfocado; x, y = lugar do painel na tela."""
+    cfg = ler_config(); claro = cfg["modo"] == "claro"
+    c.set_operator(cairo.OPERATOR_SOURCE); c.set_source_rgba(0, 0, 0, 0); c.paint(); c.set_operator(cairo.OPERATOR_OVER)
+    c.save(); arredondado(c, 0, 0, w, h, raio); c.clip()
+    if fundo and cfg["transparencia"]: Gdk.cairo_set_source_pixbuf(c, fundo, -x, -y); c.paint(); a = .52
+    else: a = 1
+    c.set_source_rgba(*((.93, .95, 1) if claro else (.05, .08, .20)), a); c.paint()
+    g = cairo.LinearGradient(0, 0, w*.5, h); g.add_color_stop_rgba(0, 1, 1, 1, .26 if claro else .16); g.add_color_stop_rgba(1, 1, 1, 1, .02); c.set_source(g); c.paint(); c.restore()
+    arredondado(c, .5, .5, w-1, h-1, raio); g = cairo.LinearGradient(0, 0, w, h)
+    for o, k in ((0, .85 if claro else .55), (.5, .35 if claro else .14), (1, .60 if claro else .32)): g.add_color_stop_rgba(o, 1, 1, 1, k)
+    c.set_source(g); c.set_line_width(1); c.stroke()
+
+def vidrar(j):
+    """Dá fundo de vidro a uma janela comum: o papel de parede desfocado acompanha a posição dela."""
+    classe(j, "vidrada"); j.set_app_paintable(True); est = {"chave": None, "fundo": None, "xy": None}
+    def pintar(w, c):
+        cfg = ler_config(); d = Gdk.Display.get_default(); g = (d.get_primary_monitor() or d.get_monitor(0)).get_geometry(); chave = (cfg["papel"], g.width, g.height)
+        if est["chave"] != chave: p = carregar_papel(g.width, g.height); est.update(chave=chave, fundo=desfocar(p) if p else None)
+        claro = cfg["modo"] == "claro"; a = 1
+        if est["fundo"] and cfg["transparencia"]:
+            _, x, y = w.get_window().get_origin(); Gdk.cairo_set_source_pixbuf(c, est["fundo"], g.x - x, g.y - y); c.get_source().set_extend(cairo.EXTEND_PAD); c.paint(); a = .66 if claro else .62
+        c.set_source_rgba(*((.945, .957, .984) if claro else (.055, .078, .16)), a); c.paint(); return False
+    def moveu(w, e):
+        if est["xy"] != (e.x, e.y): est["xy"] = (e.x, e.y); w.queue_draw()
+        return False
+    j.connect("draw", pintar); j.connect("configure-event", moveu)
+
+def imagem(nomes, tam):
+    """Primeiro ícone existente entre os nomes, no tamanho pedido."""
+    if isinstance(nomes, str): return Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(nomes, tam, tam))
+    if isinstance(nomes, Gio.Icon): img = Gtk.Image.new_from_gicon(nomes, Gtk.IconSize.DIALOG)
+    else:
+        tema = Gtk.IconTheme.get_default()
+        nome = next((n for n in nomes if tema.has_icon(n)), "application-x-executable")
+        img = Gtk.Image.new_from_icon_name(nome, Gtk.IconSize.DIALOG)
+    img.set_pixel_size(tam); return img
+
+def classe(w, *nomes):
+    for n in nomes: w.get_style_context().add_class(n)
+    return w
+
+def pasta(qual):
+    nomes = {"mesa": (GLib.UserDirectory.DIRECTORY_DESKTOP, "Desktop"), "documentos": (GLib.UserDirectory.DIRECTORY_DOCUMENTS, "Documentos"),
+             "imagens": (GLib.UserDirectory.DIRECTORY_PICTURES, "Imagens"), "musica": (GLib.UserDirectory.DIRECTORY_MUSIC, "Música"),
+             "downloads": (GLib.UserDirectory.DIRECTORY_DOWNLOAD, "Downloads")}
+    enum, reserva = nomes[qual]
+    return GLib.get_user_special_dir(enum) or os.path.join(GLib.get_home_dir(), reserva)
+
+# --- som ---
+def ler_volume():
+    """(porcentagem, mudo) ou None se não houver placa de som."""
+    t = saida("mixer", "-o", "vol")
+    v = re.search(r"vol\.volume=([\d.]+)", t)
+    return (round(float(v[1]) * 100), bool(re.search(r"vol\.mute=(on|1)", t))) if v else None
+
+def por_volume(pct): saida("mixer", f"vol={int(pct)}%")
+def alternar_mudo(): saida("mixer", "vol.mute=toggle")
+
+# --- bateria ---
+def ler_bateria():
+    """(porcentagem, carregando, minutos restantes) ou None em computador sem bateria."""
+    r = saida("sysctl", "-n", "hw.acpi.battery.life", "hw.acpi.battery.state", "hw.acpi.battery.time").split()
+    try: v, e, m = (int(x) for x in r)
+    except ValueError: return None
+    return (v, bool(e & 2) or (not e & 1), m) if 0 <= v <= 100 and e != 7 else None
+
+# --- rede ---
+def ler_rede():
+    """(interface, endereço) da conexão ativa, ou None."""
+    if BSD:
+        m = re.search(r"interface:\s*(\S+)", saida("route", "-n", "get", "default"))
+        if not m: return None
+        ip = re.search(r"inet (\S+)", saida("ifconfig", m[1]))
+        return (m[1], ip[1]) if ip else None
+    m = re.search(r"dev (\S+)", saida("ip", "route", "show", "default"))
+    return (m[1], "") if m else None

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Mantém a logo na tela enquanto os serviços ligam ou desligam. O núcleo a apaga assim que o primeiro serviço abre o terminal.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+exec kairo-python -S -E - "$1" <<'P'
+import fcntl, math, mmap, os, signal, struct, sys, time, zlib
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+L, A = 600, 400; BX, BY, BL, BE = 195, 316, 210, 9      # imagem e faixa da barra
+TTY = os.environ.get("KAIRO_TTY", "/dev/ttyv0"); saindo = sys.argv[1].endswith("shutdown")
+tty = os.open(TTY, os.O_RDWR | os.O_NOCTTY)
+def ler(cod, fmt): return struct.unpack(fmt, fcntl.ioctl(tty, cod, bytes(struct.calcsize(fmt))))
+def tela():
+    _, h, w, bits, _, tam = ler(0x40184600, "6i"); passo, = ler(0x4004466f, "I")      # FBIOGTYPE, FBIO_GETLINEWIDTH
+    return w, h, bits, passo, tam
+def visivel(): return ler(0x40047607, "i")[0] == 1 and not os.path.exists("/dev/dri/card0")      # VT_GETACTIVE; com driver de vídeo próprio, a tela já não é nossa
+m0 = tela(); w, h, bits, passo, tam = m0
+if bits != 32 or w < L or h < A: sys.exit()
+d = zlib.decompress(open("/usr/local/share/kairo/abertura.z", "rb").read()); n = L*A*4; vazia, cheia, sair, desl, rein = (d[i*n:(i+1)*n] for i in range(5))
+mem = mmap.mmap(tty, passo*h, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE); x0, y0 = (w-L)//2, (h-A)//2
+def pintar(img, x=0, y=0, lx=L, ly=A):
+    for j in range(y, y+ly):
+        o = (y0+j)*passo + (x0+x)*4; k = (j*L+x)*4; mem[o:o+lx*4] = img[k:k+lx*4]
+if saindo:
+    try:          # deixado por kairo_saida.py; pelo terminal, fica só a logo
+        with open("/tmp/.kairo-saida") as f: sair = {"desligar": desl, "reiniciar": rein}.get(f.read(20), sair)
+        os.unlink("/tmp/.kairo-saida")
+    except (OSError, ValueError): pass
+t0 = time.monotonic(); foi = False; inteira = 0
+limite = 20 if saindo else 240 if os.path.exists("/kairo/sistema.uzip") else 45      # pelo pendrive, tudo demora mais
+while (t := time.monotonic()-t0) < limite:
+    if visivel():
+        if tela() != m0: break
+        if inteira < 4 or not foi: pintar(sair if saindo else vazia); inteira += 1      # repete no começo: o núcleo ainda pode apagar uma vez
+        if not saindo:
+            p = .97 - .33*math.exp(-t/5); c = int(BL*p); pintar(cheia, BX, BY, c, BE)
+        foi = True
+    elif foi and not saindo: break      # a área de trabalho assumiu a tela
+    elif not saindo and t > 3: break
+    time.sleep(.1)
+else:
+    if not saindo: os.write(tty, "\033[?25h\033[2J\033[HA área de trabalho não abriu. Tecle Alt+F2 para entrar em modo texto.\r\n".encode())
+P
