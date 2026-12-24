@@ -1,4 +1,0 @@
-#!/bin/sh
-# O lightdm chama isto no login: a tela funcionou, então os drivers novos estão aprovados. Nunca pode falhar, senão impediria o login.
-rm -f /var/db/kairo-drivers/tentativas 2>/dev/null
-exit 0

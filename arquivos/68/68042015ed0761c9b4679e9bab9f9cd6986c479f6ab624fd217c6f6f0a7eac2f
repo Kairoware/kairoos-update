@@ -1,0 +1,37 @@
+#!/bin/sh
+# O lightdm chama antes de mostrar a tela de entrada: põe a resolução que a última pessoa escolheu e a logo, para a tela não ficar preta. Sem escolha, numa máquina virtual, a resolução usada ao ligar.
+# Com "guardar" (kairo-conta-login), só deixa a resolução anotada para o próximo início já abrir nela, sem trocar no caminho.
+# Nunca pode falhar, senão a tela de entrada não abriria.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin; export PATH
+T=/var/db/kairo-contas/tela; X=/usr/local/etc/X11/xorg.conf.d; B=/boot/loader.conf
+# Lê linhas "saída resolução"
+guardar() {
+	local l n
+	l=$(cat); [ -n "$l" ] || return 0
+	n=$(printf '%s\n' "$l" | awk 'BEGIN {print "# Escrito por kairo-tela-inicial: a resolução escolhida, para o vídeo já abrir nela"} {printf "Section \"Monitor\"\n\tIdentifier \"%s\"\n\tOption \"PreferredMode\" \"%s\"\nEndSection\n", $1, $2}')
+	[ ! -w "$X" ] || [ "$n" = "$(cat "$X/25-kairo-tela.conf" 2>/dev/null)" ] || { printf '%s\n' "$n" > "$X/25-kairo-tela.novo" && mv -f "$X/25-kairo-tela.novo" "$X/25-kairo-tela.conf"; }
+}
+# Ao ligar, a máquina virtual usa só 720p ou 1080p, a mais próxima da escolhida ($1). Num computador comum, o próprio monitor decide.
+# Só quando o vídeo troca de resolução depois: sem isso, a de ligar é também a da área de trabalho, e a pessoa a escolhe nas Configurações
+troca_ao_vivo() { [ "$(printf '%s\n' "$t" | awk '$2 == "connected" {d = 1; next} /^[^ ]/ {d = 0} d {n++} END {print n + 0}')" -gt 1 ]; }
+ligar_em() {
+	local m
+	[ "$(sysctl -n kern.vm_guest)" != none ] && troca_ao_vivo || return 0
+	m=1280x720; [ "${1%x*}" -lt 1920 ] || [ "${1#*x}" -lt 1080 ] || m=1920x1080
+	grep -q "^efi_max_resolution=\"$m\"" "$B" || sysrc -f "$B" "efi_max_resolution=$m" >/dev/null
+}
+if [ "$1" = guardar ]; then [ ! -s "$T" ] || guardar < "$T"; exit 0; fi
+t=$(timeout 5 xrandr -q 2>/dev/null) || exit 0
+# Troca só quando a resolução existe e não é a atual: cada troca apaga a tela por um instante
+por() { printf '%s\n' "$t" | awk -v s="$1" -v m="$2" '$2 == "connected" {d = ($1 == s)} /^[^ ]/ && $2 != "connected" {d = 0} d && $1 == m && !/\*/ {achou = 1} d && $1 == m && /\*/ {ja = 1} END {exit !(achou && !ja)}' && timeout 5 xrandr --output "$1" --mode "$2"; }
+if [ -s "$T" ]; then
+	while read -r s m; do por "$s" "$m"; done < "$T"; guardar < "$T"; ligar_em "$(awk 'NR == 1 {print $2}' "$T")"
+elif [ "$(sysctl -n kern.vm_guest)" != none ]; then
+	m=$(sed -n 's/^efi_max_resolution="\{0,1\}\([0-9]*x[0-9]*\).*/\1/p' "$B" | tail -1); s=$(printf '%s\n' "$t" | awk '$2 == "connected" {print $1; exit}')
+	[ -z "$m" ] || [ -z "$s" ] || ! troca_ao_vivo || {
+		por "$s" "$m"; echo "$s $m" | guardar
+		mkdir -p "${T%/*}"; echo "$s $m" > "$T"; ligar_em "$m"	# guardada antes de a de ligar mudar
+	}
+fi
+timeout 5 kairo-python -S -E /usr/local/share/kairo/kairo_raiz.py >/dev/null 2>&1
+exit 0

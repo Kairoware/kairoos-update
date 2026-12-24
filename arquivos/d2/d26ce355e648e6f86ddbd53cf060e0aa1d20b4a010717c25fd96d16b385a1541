@@ -7,6 +7,7 @@ from gi.repository import Pango, PangoCairo, Wnck
 from kairo_marca import marca
 from kairo_busca import PainelBusca, abrir_web
 from kairo_widgets import TIPOS
+from kairo_rosto import Rosto
 from kairo_saida import Saida
 
 ALT, FOLGA = 56, 10          # altura da barra e distância das bordas
@@ -81,7 +82,7 @@ class Iniciar(Popup):
         self.rolagem = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER); self.rolagem.set_size_request(600, 372); corpo.pack_start(self.rolagem, True, True, 0)
         self.lista = Gtk.Box(orientation=1, spacing=2); self.rolagem.add(self.lista)
         pe = classe(Gtk.Box(spacing=4), "pe"); fora.pack_end(pe, False, False, 0)
-        conta = classe(Gtk.Button(tooltip_text="Sua conta"), "conta"); h = Gtk.Box(spacing=10); conta.add(h); foto = os.path.expanduser("~/.face"); h.pack_start(imagem(foto if os.path.isfile(foto) else ["avatar-default", "system-users"], 32), False, False, 0)
+        conta = classe(Gtk.Button(tooltip_text="Sua conta"), "conta"); h = Gtk.Box(spacing=10); conta.add(h); self.rosto = Rosto(32).meu(); h.pack_start(self.rosto, False, False, 0)
         nome = GLib.get_real_name(); h.pack_start(Gtk.Label(label=nome if nome and nome != "Unknown" else GLib.get_user_name()), False, False, 0)
         conta.connect("clicked", lambda *_: (self.fechar(), abrir("kairo-painel", "contas"))); pe.pack_start(conta, True, True, 0); conta.set_halign(Gtk.Align.START)
         sair = classe(Gtk.Button(tooltip_text="Desligar"), "redondo"); sair.add(imagem(["system-shutdown-symbolic"], 17)); sair.connect("clicked", self.menu_sair); pe.pack_end(sair, False, False, 0)
@@ -431,7 +432,7 @@ class Mesa(Gtk.Window):
     def ocultar(self, n): gravar_config(icones_ocultos=[*ler_config()["icones_ocultos"], n]); self.icones()
     def perguntar(self, titulo, campos, pronto, botao="Criar"):
         """Janelinha com campos de texto. pronto(valores) é chamado ao confirmar."""
-        d = Gtk.Dialog(title=titulo, resizable=False); d.add_button("Cancelar", 0); classe(d.add_button(botao, 1), "suggested-action"); d.set_default_response(1); d.set_position(Gtk.WindowPosition.CENTER); c = d.get_content_area(); c.set_property("margin", 18); c.set_spacing(8); es = []
+        d = Caixa(titulo, icone=("document-edit", "text-editor")).botoes("Cancelar", botao); c = d.corpo; es = []
         for r, v in campos: c.add(Gtk.Label(label=r, xalign=0)); e = Gtk.Entry(text=v, width_chars=42, activates_default=True); c.add(e); es.append(e)
         d.connect("response", lambda _, r: (vs := [e.get_text().strip() for e in es], d.destroy(), r == 1 and vs[-1] and pronto(*vs))); d.show_all(); es[0].grab_focus()
     def renomear(self, c):
@@ -444,7 +445,7 @@ class Mesa(Gtk.Window):
             except OSError as e: avisar("Não foi possível renomear.", e.strerror or "")
         self.perguntar("Renomear", [("Novo nome", os.path.basename(c))], pronto, "Renomear")
     def escolher_programa(self):
-        d = Gtk.Dialog(title="Atalho para um programa"); d.set_default_size(440, 520); d.set_position(Gtk.WindowPosition.CENTER); d.add_button("Fechar", 0); c = d.get_content_area(); c.set_property("margin", 14); c.set_spacing(10); e = Gtk.SearchEntry(placeholder_text="Procurar"); c.pack_start(e, False, False, 0)
+        d = Caixa("Atalho para um programa", icone=("list-add",)); d.set_size_request(440, 520); d.add_button("Fechar", 0); c = d.corpo; e = Gtk.SearchEntry(placeholder_text="Procurar"); c.pack_start(e, False, False, 0)
         r = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER); c.pack_start(r, True, True, 0); l = Gtk.ListBox(); r.add(l)
         for a in sorted((a for a in Gio.AppInfo.get_all() if a.should_show() and a.get_id() not in OCULTOS), key=lambda a: simples(a.get_name())): h = Gtk.Box(spacing=12, margin=6); h.pack_start(imagem(a.get_icon() or ["application-x-executable"], 32), False, False, 0); h.pack_start(Gtk.Label(label=a.get_name(), xalign=0), True, True, 0); w = Gtk.ListBoxRow(); w.app = a; w.add(h); l.add(w)
         l.set_filter_func(lambda w: simples(e.get_text().strip()) in simples(w.app.get_name())); e.connect("search-changed", lambda *_: l.invalidate_filter()); l.connect("row-activated", lambda _, w: (self.atalho_app(w.app), d.destroy())); d.connect("response", lambda *_: d.destroy()); d.show_all()
@@ -548,14 +549,15 @@ class Abertura(Gtk.Window):
         t = time.monotonic() - (self.t0 or time.monotonic()); a = 1 - max(0, min(1, (t - self.MONTA - self.FICA)/self.SOME)); W, H = w.get_allocated_width(), w.get_allocated_height()
         c.set_operator(cairo.OPERATOR_SOURCE); c.set_source_rgba(0, 0, 0, 0); c.paint(); c.set_operator(cairo.OPERATOR_OVER); c.push_group()
         if self.fundo: Gdk.cairo_set_source_pixbuf(c, self.fundo, 0, 0); c.paint()
-        c.set_source_rgba(.03, .04, .12, .58); c.paint(); marca(c, W/2, H/2 - 40, 180, min(1, t/self.MONTA))
+        c.set_source_rgba(*VEU); c.paint(); marca(c, W/2, H/2 - 40, 180, min(1, t/self.MONTA))
         l = self.create_pango_layout(""); l.set_markup('<span font="Noto Sans 20">Bem-vindo</span>'); tw, _ = l.get_pixel_size(); c.move_to((W-tw)/2, H/2 + 96); c.set_source_rgba(1, 1, 1, max(0, min(1, t/self.MONTA*2 - 1))); PangoCairo.show_layout(c, l)
         c.pop_group_to_source(); c.paint_with_alpha(a); return True
 
 class Shell:
     def __init__(self):
-        self.fundo = None; self.mesa = Mesa(self); self.mesa.show_all()
-        if "--abertura" in sys.argv: self.abertura = Abertura(self.fundo)
+        self.fundo = None; self.mesa = Mesa(self)
+        if "--abertura" in sys.argv: self.abertura = Abertura(self.fundo)          # antes da área de trabalho, para ela não piscar
+        self.mesa.show_all()
         self.barra = Barra(self); self.barra.show_all(); self.iniciar = Iniciar(self); self.pesquisa = Pesquisa(self)
         GLib.unix_signal_add(0, signal.SIGUSR1, lambda: self.iniciar.alternar() or True)       # tecla Super
         GLib.unix_signal_add(0, signal.SIGUSR2, lambda: self.pesquisar() or True)              # Super+S
@@ -571,14 +573,12 @@ class Shell:
         threading.Thread(target=fio, daemon=True).start(); return True
     def pesquisar(self): self.pesquisa.alternar()
     def recarregar(self):
-        estilo(); self.mesa.papel(); self.barra.encaixar(); self.mesa.agendar()
+        estilo(); self.iniciar.rosto.meu(); self.mesa.papel(); self.barra.encaixar(); self.mesa.agendar()
         if json.dumps(ler_config()["widgets"]) != self.mesa.usados: self.mesa.montar_widgets()
         self.mesa.arrumar()
         return True
     def sair(self, pergunta, modo):
-        d = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE, text=pergunta)
-        d.format_secondary_text("Salve o que estiver aberto antes de continuar."); d.set_title("Kairo OS"); d.set_position(Gtk.WindowPosition.CENTER); d.set_keep_above(True)
-        d.add_button("Cancelar", 0); classe(d.add_button(pergunta.split()[0], 1), "suggested-action"); d.set_default_response(1)
+        d = Caixa(pergunta, "Salve o que estiver aberto antes de continuar.", {"desligar": ("system-shutdown",), "reiniciar": ("system-reboot",), "sessao": ("system-log-out",)}[modo]).botoes("Cancelar", pergunta.split()[0]); d.set_keep_above(True)
         def r(w, x):
             w.destroy()
             if x == 1: self.saida = Saida(modo, Gtk.main_quit)

@@ -1,0 +1,202 @@
+"""Tela de entrada do Kairo OS. Quem confere a senha é o lightdm: aqui ela só passa do campo para ele."""
+import locale, pwd, signal, time, zlib
+from kairo_comum import *
+gi.require_version("LightDM", "1"); gi.require_version("PangoCairo", "1.0")
+from gi.repository import LightDM, Pango, PangoCairo
+from kairo_cores import rgb
+from kairo_rosto import Rosto, ler_foto
+from kairo_saida import Saida
+
+ULTIMO = os.path.join(GLib.get_user_cache_dir(), "kairo-ultimo")
+CONTAS = os.environ.get("KAIRO_CONTAS", "/var/db/kairo-contas")          # preenchida por kairo-conta-login
+CSS = b"""
+#login { font-family: "Noto Sans", "DejaVu Sans", sans-serif; color: #fff; }
+#login label { color: #fff; }
+#login .hora { font-size: 92px; font-weight: 200; text-shadow: 0 2px 22px rgba(0,0,0,.38); }
+#login .data { font-size: 19px; text-shadow: 0 1px 10px rgba(0,0,0,.55); }
+#login .nome { font-size: 23px; font-weight: 500; }
+#login .pequeno { font-size: 13px; color: rgba(255,255,255,.80); }
+#login .erro { font-size: 13px; color: #ffc9c4; }
+#login entry { background: rgba(255,255,255,.13); border: 1px solid rgba(255,255,255,.26); border-radius: 21px; color: #fff; caret-color: #fff; padding: 0 16px; min-height: 40px; font-size: 15px; box-shadow: none; }
+#login entry:focus { border-color: rgba(150,200,255,.95); box-shadow: 0 0 0 3px rgba(127,196,255,.26); }
+#login entry image { color: rgba(255,255,255,.75); }
+#login button { background: transparent; border: 1px solid transparent; border-radius: 16px; box-shadow: none; color: #fff; padding: 0; transition: 140ms ease; }
+#login button image { color: #fff; }
+#login button:hover, #login button:focus { background: rgba(255,255,255,.15); border-color: rgba(255,255,255,.24); }
+#login button.ir { min-width: 42px; min-height: 42px; border-radius: 21px; border: none; background: linear-gradient(135deg, #2f86ff, #6a5cf5); }
+#login button.ir:hover, #login button.ir:focus { background: linear-gradient(135deg, #4a98ff, #7f72ff); }
+#login button.ir label { font-size: 15px; font-weight: 600; padding: 0 26px; }
+#login button.barra { min-width: 46px; min-height: 46px; border-radius: 23px; background: rgba(10,14,36,.30); border-color: rgba(255,255,255,.16); }
+#login button.barra:hover, #login button.barra:focus { background: rgba(255,255,255,.22); }
+#login button.conta { padding: 6px 14px; border-radius: 18px; }
+#login button.pessoa { padding: 8px 12px; border-radius: 13px; }
+#login popover { background: rgba(18,24,52,.96); border: 1px solid rgba(255,255,255,.22); border-radius: 18px; padding: 8px; box-shadow: 0 8px 30px rgba(0,0,0,.35); }
+#login popover scrolledwindow, #login popover viewport { background: transparent; border: none; }
+"""
+class Pessoa:
+    """Uma conta e o visual que ela escolheu. Os arquivos vêm da própria pessoa: nada neles é aceito sem conferir."""
+    def __init__(self, p):
+        self.login = p.pw_name; n = p.pw_gecos.split(",")[0].strip(); self.nome = n if n and n != "User &" else p.pw_name; self.foto = ler_foto(self.arq("foto")); self.cor, self.papel = BASE, PADRAO["papel"]
+        try:
+            with open(self.arq("cor"), encoding="utf-8") as f: d = json.loads(f.read(2000))
+            if valida(d.get("cor")): self.cor = d["cor"]
+            if re.fullmatch(r"[a-z0-9-]{1,40}", str(d.get("papel"))): self.papel = os.path.join(AQUI, "papeis", d["papel"] + ".jpg")
+            elif os.path.exists(self.arq("papel")): self.papel = self.arq("papel")
+        except (OSError, ValueError, AttributeError): pass
+    def arq(self, n): return os.path.join(CONTAS, f"{self.login}.{n}")
+def pessoas():
+    return sorted((Pessoa(p) for p in pwd.getpwall() if 1000 <= p.pw_uid < 60000 and p.pw_name != "steam" and not p.pw_shell.endswith(("nologin", "false"))), key=lambda p: p.nome.casefold())
+def ler_logo():
+    """A imagem que está na tela enquanto o sistema liga."""
+    try:
+        with open(os.path.join(AQUI, "abertura.z"), "rb") as f: n = 600*400*4; d = bytearray(zlib.decompress(f.read())[2*n:3*n])
+        return cairo.ImageSurface.create_for_data(d, cairo.FORMAT_RGB24, 600, 400, 2400)
+    except (OSError, ValueError, TypeError, zlib.error, cairo.Error): return None
+_cor = Gtk.CssProvider()
+def pintar_estilo(cor): _cor.load_from_data(trocar_css(CSS.decode(), cor, "").encode())
+
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, **k), *cl)
+class Login(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, decorated=False); self.set_name("login"); self.set_app_paintable(True); self.todos = pessoas()
+        if not self.todos: raise SystemExit(1)          # nenhuma conta para mostrar: a tela padrão deixa digitar o nome
+        self.g = LightDM.Greeter(); self.g.connect("show-prompt", self.pediu); self.g.connect("show-message", lambda _, t, tipo: self.dizer(t, tipo == LightDM.MessageType.ERROR)); self.g.connect("authentication-complete", self.fim)
+        self.g.connect_to_daemon_sync(); self.espera = None; self.pede = self.pediu_algo = self.livre = self.saindo = False; self.pix = self.fundo = None; self.treme = 0; self.fase = 0; self.logo = ler_logo()
+        self.chao = Gtk.Fixed(); self.add(self.chao); self.tudo = Gtk.Overlay(); self.chao.put(self.tudo, 0, 0); self.tudo.add(Gtk.Box())
+        rel = Gtk.Box(orientation=1, halign=Gtk.Align.CENTER, valign=Gtk.Align.START); self.rel = rel; self.hora = rot("", "hora"); self.data = rot("", "data"); rel.add(self.hora); rel.add(self.data); self.tudo.add_overlay(rel)
+        self.cartao = Gtk.Box(orientation=1, spacing=10, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER); self.cartao.set_size_request(380, -1); self.cartao.connect("draw", self.vidro_); m = Gtk.Box(orientation=1, spacing=10, margin=30); self.cartao.add(m); self.tudo.add_overlay(self.cartao)
+        self.rosto = Rosto(112); m.add(self.rosto); self.nome = rot("", "nome", ellipsize=Pango.EllipsizeMode.END, max_width_chars=20); self.nome.set_margin_bottom(6)
+        if len(self.todos) > 1: self.conta = classe(Gtk.Button(halign=Gtk.Align.CENTER, tooltip_text="Trocar de conta"), "conta"); n = Gtk.Box(spacing=10); n.add(self.nome); n.add(imagem(["pan-down-symbolic", "go-down-symbolic"], 16)); self.nome.set_margin_bottom(0); self.conta.add(n); m.add(self.conta); self.montar_lista()
+        else: m.add(self.nome)
+        h = Gtk.Box(spacing=8); m.add(h); self.campo = Gtk.Entry(visibility=False, placeholder_text="Senha", input_purpose=Gtk.InputPurpose.PASSWORD); self.campo.connect("activate", self.entrar); h.pack_start(self.campo, True, True, 0)
+        self.campo.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic"); self.campo.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, "Mostrar a senha"); self.campo.connect("icon-press", lambda e, *_: e.set_visibility(not e.get_visibility()))
+        self.ir = classe(Gtk.Button(tooltip_text="Entrar"), "ir"); self.ir.connect("clicked", self.entrar); h.pack_end(self.ir, False, False, 0); self.linha = h
+        self.aviso = rot("", "pequeno", wrap=True, max_width_chars=38, justify=Gtk.Justification.CENTER); self.aviso.set_size_request(-1, 20); m.add(self.aviso)
+        en = Gtk.Box(spacing=10, halign=Gtk.Align.END, valign=Gtk.Align.END, margin=26); self.tudo.add_overlay(en)
+        for t, ic, modo in (("Reiniciar", "system-reboot", "reiniciar"), ("Desligar", "system-shutdown", "desligar")): b = classe(Gtk.Button(tooltip_text=t), "barra"); b.add(imagem([ic + "-symbolic", ic], 18)); b.connect("clicked", lambda _, x=modo: self.energia(x)); en.add(b)
+        try: ver = open(os.path.join(AQUI, "versao")).read().strip()
+        except OSError: ver = ""
+        self.tudo.add_overlay(rot(f"Kairo OS {ver}", "pequeno", halign=Gtk.Align.START, valign=Gtk.Align.END, margin=36))
+        self.connect("draw", self.pintar); self.connect("key-press-event", self.tecla); Gdk.Keymap.get_for_display(Gdk.Display.get_default()).connect("state-changed", lambda *_: self.maiusculas())
+        self.get_screen().connect("size-changed", lambda *_: GLib.idle_add(self.encaixar)); self.encaixar(); self.relogio(); GLib.timeout_add_seconds(1, self.relogio); self.show_all()
+        self.get_window().set_cursor(Gdk.Cursor.new_from_name(Gdk.Display.get_default(), "default")); self.present(); self.get_window().focus(Gdk.CURRENT_TIME)          # sem gerenciador de janelas aqui, o foco é pedido direto
+        self.escolher(self.primeira()); self.animar(1, .55)
+    # --- aparência ---
+    def encaixar(self):
+        s = self.get_screen(); d = Gdk.Display.get_default(); g = (d.get_primary_monitor() or d.get_monitor(0)).get_geometry(); self.area = g; self.move(0, 0); self.set_size_request(s.get_width(), s.get_height()); self.resize(s.get_width(), s.get_height())
+        self.fundos = {}; self.vestir(); self.chao.move(self.tudo, g.x, g.y); self.tudo.set_size_request(g.width, g.height); self.rel.set_margin_top(int(g.height*.07)); self.cartao.set_margin_top(int(g.height*.10)); self.queue_draw(); return False
+    def vestir(self):
+        """Papel de parede e cor da conta escolhida."""
+        p = getattr(self, "p", None); arq, g = p.papel if p else PADRAO["papel"], self.area
+        if arq not in self.fundos: x = carregar_papel(g.width, g.height, arq); self.fundos[arq] = (x, desfocar(x) if x else None)
+        self.pix, self.fundo = self.fundos[arq]; pintar_estilo(p.cor if p else BASE); self.queue_draw()
+    def montar_lista(self):
+        """Menu com as contas, aberto pelo nome."""
+        self.menu = Gtk.Popover(relative_to=self.conta, position=Gtk.PositionType.BOTTOM, transitions_enabled=False); r = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=300, min_content_width=270); v = Gtk.Box(orientation=1, spacing=2); v.set_size_request(270, -1); r.add(v); self.menu.add(r); self.marcas = {}
+        for p in self.todos:
+            b = classe(Gtk.Button(), "pessoa"); h = Gtk.Box(spacing=12); h.add(Rosto(36, p.foto, p.nome, p.cor)); h.pack_start(rot(p.nome, xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=20), True, True, 0); self.marcas[p.login] = imagem(["object-select-symbolic", "emblem-ok-symbolic"], 16); h.pack_end(self.marcas[p.login], False, False, 0)
+            b.add(h); b.connect("clicked", lambda _, p=p: (self.menu.popdown(), self.escolher(p))); v.add(b)
+        r.show_all(); self.conta.connect("clicked", lambda *_: self.menu.popup())
+    def animar(self, ate, dura, fim=None):
+        """Entrada (0 a 1): da logo sobre preto para a tela de entrada. Saída (1 a 2): os campos somem e fica a primeira imagem da abertura da sessão."""
+        de, t0 = self.fase, [None]
+        def x(*_):
+            t0[0] = t0[0] or time.monotonic(); k = min(1, (time.monotonic() - t0[0])/dura); k = k*k*(3 - 2*k); self.fase = de + (ate - de)*k; self.tudo.set_opacity(max(0, 1 - abs(self.fase - 1)*1.4)); self.queue_draw()
+            if k < 1: return True
+            if fim: GLib.idle_add(lambda: fim() and False)
+            return False
+        self.add_tick_callback(x)
+    def pintar(self, w, c):
+        self.fundo_cheio(c); a = 1 - self.fase
+        if a > 0:
+            c.push_group(); c.set_source_rgb(0, 0, 0); c.paint()
+            if self.logo: c.set_source_surface(self.logo, self.area.x + (self.area.width - 600)//2, self.area.y + (self.area.height - 400)//2); c.paint()
+            c.pop_group_to_source(); c.paint_with_alpha(a)
+        elif a < 0: c.push_group(); self.veu(c); c.pop_group_to_source(); c.paint_with_alpha(-a)
+        return False
+    def veu(self, c):
+        c.set_source_rgb(0, 0, 0); c.paint(); g = self.area; c.rectangle(g.x, g.y, g.width, g.height); c.clip()
+        if self.fundo: Gdk.cairo_set_source_pixbuf(c, self.fundo, g.x, g.y); c.paint()
+        c.set_source_rgba(*VEU); c.paint()
+    def fundo_cheio(self, c):
+        c.set_source_rgb(.03, .04, .12); c.paint()
+        if self.pix:
+            Gdk.cairo_set_source_pixbuf(c, self.pix, self.area.x, self.area.y); c.paint(); g = cairo.LinearGradient(0, self.area.y, 0, self.area.y + self.area.height)
+            for o, a in ((0, .34), (.45, .10), (1, .42)): g.add_color_stop_rgba(o, .02, .03, .10, a)
+            c.set_source(g); c.paint()
+    def vidro_(self, w, c): a = w.get_allocation(); _, x, y = w.get_window().get_origin(); c.push_group(); vidro(c, self.fundo, x + a.x - self.area.x, y + a.y - self.area.y, a.width, a.height, 30); c.pop_group_to_source(); c.paint(); return False
+    def relogio(self): self.hora.set_text(time.strftime("%H:%M")); t = time.strftime("%A, %d de %B").replace(" 0", " "); self.data.set_text(t[:1].upper() + t[1:]); return True
+    def dizer(self, t="", erro=False):
+        c = self.aviso.get_style_context(); (c.add_class if erro else c.remove_class)("erro"); self.aviso.set_text(t or ""); self.dito = bool(t)
+    def maiusculas(self):
+        if self.campo.get_visible() and not self.dito_erro(): self.aviso.set_text("Caps Lock está ligado" if Gdk.Keymap.get_for_display(Gdk.Display.get_default()).get_caps_lock_state() else "Digite a senha para entrar")
+    def dito_erro(self): return self.aviso.get_style_context().has_class("erro") and bool(self.aviso.get_text())
+    def tremer(self):
+        t0 = time.monotonic()
+        def x(*_):
+            t = time.monotonic() - t0; self.cartao.set_margin_start(max(0, int(18*math.sin(t*38)*(1 - t/.45))*2) if t < .45 else 0); return t < .45
+        self.cartao.add_tick_callback(x)
+    # --- conta e senha ---
+    def primeira(self):
+        try: u = self.g.get_select_user_hint() or open(ULTIMO, encoding="utf-8").read().strip()
+        except (OSError, ValueError): u = ""
+        return next((p for p in self.todos if p.login == u), self.todos[0])
+    def escolher(self, p):
+        self.p = p; self.rosto.por(p.foto, p.nome, p.cor); self.nome.set_text(p.nome); self.vestir(); self.dizer()
+        for l, m in getattr(self, "marcas", {}).items(): m.set_opacity(l == p.login)
+        self.comecar()
+    def comecar(self):
+        """Pede ao lightdm para começar com esta conta. A resposta chega em pediu() ou, sem senha, em fim()."""
+        self.pede = self.pediu_algo = self.livre = False; self.espera = None; self.campo.set_text(""); self.campo.set_visibility(False); self.modo_campo(True); self.campo.grab_focus(); self.maiusculas()
+        if self.g.get_in_authentication(): self.g.cancel_authentication()
+        self.g.authenticate(self.p.login)
+    def modo_campo(self, sim):
+        """Conta sem senha mostra só o botão Entrar."""
+        self.campo.set_visible(sim); f = self.ir.get_child(); f and f.destroy(); self.ir.add(imagem(["go-next-symbolic", "go-next"], 18) if sim else Gtk.Label(label="Entrar")); self.ir.show_all(); self.linha.set_halign(Gtk.Align.FILL if sim else Gtk.Align.CENTER)
+        if not sim: self.ir.grab_focus()
+    def pediu(self, _, texto, tipo):
+        self.pede = self.pediu_algo = True; self.campo.set_sensitive(True); self.ir.set_sensitive(True)
+        if self.espera is not None: s, self.espera = self.espera, None; self.responder(s)          # a pessoa digitou antes de o lightdm perguntar
+        else: self.campo.set_visibility(tipo == LightDM.PromptType.QUESTION); self.campo.grab_focus()
+    def responder(self, s): self.pede = False; self.campo.set_sensitive(False); self.ir.set_sensitive(False); self.g.respond(s)
+    def entrar(self, *_):
+        if self.saindo: return
+        if self.livre: self.abrir_sessao(); return
+        s = self.campo.get_text(); self.dizer()
+        if self.pede: self.campo.set_text(""); self.responder(s)
+        elif not self.g.get_in_authentication(): self.comecar()
+        else: self.espera = s; self.campo.set_text("")
+    def fim(self, g):
+        self.campo.set_sensitive(True); self.ir.set_sensitive(True)
+        if g.get_authentication_user() not in (None, self.p.login): return          # resposta atrasada de outra conta
+        if g.get_is_authenticated():
+            if self.pediu_algo: self.abrir_sessao()
+            else: self.livre = True; self.modo_campo(False); self.dizer("Esta conta não tem senha")
+        elif self.pediu_algo: self.comecar(); self.dizer("Senha incorreta. Tente de novo.", True); self.tremer()
+        else: self.dizer("Esta conta não pode entrar agora.", True)          # sem tentar de novo sozinho, para não ficar em círculo
+    def abrir_sessao(self):
+        self.saindo = True; self.dizer("Entrando...")
+        try:
+            os.makedirs(os.path.dirname(ULTIMO), exist_ok=True)
+            with open(ULTIMO, "w", encoding="utf-8") as f: f.write(self.p.login)
+        except OSError: pass
+        self.animar(2, .35, self.passar)
+    def passar(self):
+        s = self.get_screen(); i = cairo.ImageSurface(cairo.FORMAT_RGB24, s.get_width(), s.get_height()); c = cairo.Context(i); self.veu(c); i.flush(); pintar_raiz(i)
+        try: self.g.start_session_sync(self.g.get_default_session_hint() or "kairo")
+        except GLib.Error as e: self.saindo = False; self.animar(1, .3); self.comecar(); self.dizer("Não foi possível abrir a sessão. " + e.message, True)
+    # --- resto ---
+    def tecla(self, _, e):
+        if len(self.todos) > 1 and self.menu.get_visible(): return False          # as setas e o Esc são do menu
+        if e.keyval == Gdk.KEY_Escape and not self.saindo: self.comecar(); self.dizer(); return True
+        if self.campo.get_visible() and self.campo.get_sensitive() and not self.campo.has_focus() and e.string and e.string.isprintable() and e.keyval not in (Gdk.KEY_space, Gdk.KEY_Return): self.campo.grab_focus_without_selecting(); self.campo.set_position(-1); return self.campo.event(e)          # digitar vai direto para a senha
+        return False
+    def energia(self, modo): Saida(modo, cmd=["sudo", "-n", "/sbin/shutdown", "-p" if modo == "desligar" else "-r", "now"])
+
+if __name__ == "__main__":
+    try: locale.setlocale(locale.LC_ALL, "")
+    except locale.Error: pass
+    import sys, traceback
+    def quebrou(*a): traceback.print_exception(*a); os._exit(1)          # sai com erro, e o kairo-login abre a tela padrão
+    sys.excepthook = quebrou; GLib.unix_signal_add(0, signal.SIGTERM, Gtk.main_quit); GLib.set_prgname("kairo-login"); estilo()
+    pintar_estilo(BASE); Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), _cor, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5); Login(); Gtk.main()

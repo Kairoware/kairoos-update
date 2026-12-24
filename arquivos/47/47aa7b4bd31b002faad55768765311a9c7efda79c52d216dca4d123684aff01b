@@ -1,0 +1,30 @@
+"""Pinta o fundo da tela, o que aparece quando nenhuma janela está aberta, para a passagem entre as telas não ficar preta. Só usa a libX11, para abrir depressa.
+Sem nada: a logo sobre preto, no mesmo lugar da tela de ligar. Com "largura altura": lê a imagem pronta (BGRX) da entrada."""
+import ctypes, ctypes.util, os, sys, zlib
+P, U, I, S = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_char_p
+def main():
+    x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so"); u = ctypes.c_uint; vazio = lambda *_: 0
+    for n, r, a in (("XOpenDisplay", P, [S]), ("XDefaultScreen", I, [P]), ("XRootWindow", U, [P, I]), ("XDisplayWidth", I, [P, I]), ("XDisplayHeight", I, [P, I]), ("XDefaultDepth", I, [P, I]), ("XDefaultVisual", P, [P, I]), ("XDefaultGC", P, [P, I]), ("XBlackPixel", U, [P, I]),
+                    ("XCreatePixmap", U, [P, U, u, u, u]), ("XSetForeground", I, [P, P, U]), ("XFillRectangle", I, [P, U, P, I, I, u, u]), ("XCreateImage", P, [P, P, u, I, I, S, u, u, I, I]), ("XPutImage", I, [P, U, P, P, I, I, I, I, u, u]), ("XInternAtom", U, [P, S, I]),
+                    ("XGetWindowProperty", I, [P, U, U, ctypes.c_long, ctypes.c_long, I, U, P, P, P, P, P]), ("XKillClient", I, [P, U]), ("XChangeProperty", I, [P, U, U, U, I, I, P, I]), ("XSetWindowBackgroundPixmap", I, [P, U, U]), ("XClearWindow", I, [P, U]), ("XCreateFontCursor", U, [P, u]), ("XDefineCursor", I, [P, U, U]), ("XSetCloseDownMode", I, [P, I]), ("XSync", I, [P, I]), ("XCloseDisplay", I, [P])):
+        f = getattr(x, n); f.restype, f.argtypes = r, a
+    erro = ctypes.CFUNCTYPE(I, P, P)(vazio); x.XSetErrorHandler(erro)          # o dono do fundo anterior pode já ter saído
+    d = x.XOpenDisplay(None)
+    if not d: return 1
+    t = x.XDefaultScreen(d); r = x.XRootWindow(d, t); W, H, prof = x.XDisplayWidth(d, t), x.XDisplayHeight(d, t), x.XDefaultDepth(d, t); gc = x.XDefaultGC(d, t)
+    if prof != 24: return 1
+    if len(sys.argv) == 3: w, h = int(sys.argv[1]), int(sys.argv[2]); img = sys.stdin.buffer.read()
+    else: w, h = 600, 400; n = w*h*4; img = zlib.decompress(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "abertura.z"), "rb").read())[2*n:3*n]
+    if len(img) != w*h*4: return 1
+    p = x.XCreatePixmap(d, r, W, H, prof); x.XSetForeground(d, gc, x.XBlackPixel(d, t)); x.XFillRectangle(d, p, gc, 0, 0, W, H)
+    im = x.XCreateImage(d, x.XDefaultVisual(d, t), prof, 2, 0, img, w, h, 32, w*4)          # 2 = ZPixmap
+    if not im: return 1
+    x.XPutImage(d, p, gc, im, 0, 0, (W-w)//2 if w < W else 0, (H-h)//2 if h < H else 0, w, h)
+    # Os dois nomes que os gerenciadores de janelas procuram para desenhar o mesmo fundo
+    a, b = (x.XInternAtom(d, n, 0) for n in (b"_XROOTPMAP_ID", b"ESETROOT_PMAP_ID")); tipo, fmt, qtd, resto, dado = U(), I(), U(), U(), P()
+    x.XGetWindowProperty(d, r, b, 0, 1, 0, 20, *(ctypes.byref(v) for v in (tipo, fmt, qtd, resto, dado))); velho = ctypes.cast(dado, ctypes.POINTER(U))[0] if dado and qtd.value == 1 and fmt.value == 32 else 0
+    v = U(p); [x.XChangeProperty(d, r, n, 20, 32, 0, ctypes.byref(v), 1) for n in (a, b)]          # 20 = PIXMAP
+    x.XSetWindowBackgroundPixmap(d, r, p); x.XClearWindow(d, r); x.XDefineCursor(d, r, x.XCreateFontCursor(d, 68))          # 68 = seta comum, no lugar do X
+    if velho: x.XKillClient(d, velho)
+    x.XSetCloseDownMode(d, 1); x.XSync(d, 0); x.XCloseDisplay(d); return 0          # 1 = a imagem fica depois que este programa sai
+if __name__ == "__main__": sys.exit(main())
