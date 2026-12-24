@@ -532,31 +532,9 @@ class Mesa(Gtk.Window):
             m.append(i)
         m.show_all(); m.popup_at_pointer(e); return True
 
-class Abertura(Gtk.Window):
-    """Animação de entrada: a logo se monta sobre o fundo desfocado enquanto a área de trabalho carrega."""
-    MONTA, FICA, SOME = .9, .5, .45      # segundos
-    def __init__(self, fundo):
-        super().__init__(type=Gtk.WindowType.POPUP); g = tela(); self.fundo = fundo; self.t0 = None; self.set_app_paintable(True); self.set_keep_above(True)
-        v = self.get_screen().get_rgba_visual()
-        if v: self.set_visual(v)
-        self.set_default_size(g.width, g.height); self.move(g.x, g.y); self.connect("draw", self.pintar); self.show(); self.add_tick_callback(lambda *_: self.passo())
-        GLib.timeout_add_seconds(5, lambda: self.destroy() and False)      # garantia: nunca fica presa na tela
-    def passo(self):
-        self.t0 = self.t0 or time.monotonic(); t = time.monotonic() - self.t0; self.queue_draw()
-        if t < self.MONTA + self.FICA + self.SOME: return True
-        self.destroy(); return False
-    def pintar(self, w, c):
-        t = time.monotonic() - (self.t0 or time.monotonic()); a = 1 - max(0, min(1, (t - self.MONTA - self.FICA)/self.SOME)); W, H = w.get_allocated_width(), w.get_allocated_height()
-        c.set_operator(cairo.OPERATOR_SOURCE); c.set_source_rgba(0, 0, 0, 0); c.paint(); c.set_operator(cairo.OPERATOR_OVER); c.push_group()
-        if self.fundo: Gdk.cairo_set_source_pixbuf(c, self.fundo, 0, 0); c.paint()
-        c.set_source_rgba(.03, .04, .12, .58); c.paint(); marca(c, W/2, H/2 - 40, 180, min(1, t/self.MONTA))
-        l = self.create_pango_layout(""); l.set_markup('<span font="Noto Sans 20">Bem-vindo</span>'); tw, _ = l.get_pixel_size(); c.move_to((W-tw)/2, H/2 + 96); c.set_source_rgba(1, 1, 1, max(0, min(1, t/self.MONTA*2 - 1))); PangoCairo.show_layout(c, l)
-        c.pop_group_to_source(); c.paint_with_alpha(a); return True
-
 class Shell:
     def __init__(self):
         self.fundo = None; self.mesa = Mesa(self); self.mesa.show_all()
-        if "--abertura" in sys.argv: self.abertura = Abertura(self.fundo)
         self.barra = Barra(self); self.barra.show_all(); self.iniciar = Iniciar(self); self.pesquisa = Pesquisa(self)
         GLib.unix_signal_add(0, signal.SIGUSR1, lambda: self.iniciar.alternar() or True)       # tecla Super
         GLib.unix_signal_add(0, signal.SIGUSR2, lambda: self.pesquisar() or True)              # Super+S
@@ -583,7 +561,23 @@ class Shell:
             if x == 1: self.saida = Saida(modo, Gtk.main_quit)
         d.connect("response", r); d.show()
 
-if __name__ == "__main__":
+def tempo(o_que):
+    """Anota quanto a entrada demorou, contando de quando a sessão começou. O "Enviar para o Kairo Dev" mostra."""
+    try:
+        with open(os.path.join(GLib.get_user_cache_dir(), "kairo-entrada.log"), "a", encoding="utf-8") as f: f.write(f"{time.time() - float(os.environ['KAIRO_T0']):6.1f} s  {o_que}\n")
+    except (OSError, KeyError, ValueError): pass
+def main():
     try: locale.setlocale(locale.LC_ALL, "")
     except locale.Error: pass
-    GLib.set_prgname("kairo-shell"); estilo(); Shell(); Gtk.main()
+    entrada = "--abertura" in sys.argv
+    if entrada: tempo("programa da área de trabalho carregado")
+    GLib.set_prgname("kairo-shell"); estilo(); Shell()
+    def pronta():
+        """Tudo já foi desenhado: a animação de carregamento (kairo_abertura.py) pode sair da frente."""
+        tempo("área de trabalho pronta")
+        try: os.kill(int(os.environ.get("KAIRO_ABERTURA", "")), signal.SIGTERM)
+        except (ValueError, OSError): pass
+        return False
+    if entrada: GLib.idle_add(pronta, priority=GLib.PRIORITY_LOW)
+    Gtk.main()
+if __name__ == "__main__": main()

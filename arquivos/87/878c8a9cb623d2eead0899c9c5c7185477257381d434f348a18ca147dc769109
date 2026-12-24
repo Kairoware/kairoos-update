@@ -1,0 +1,3 @@
+#!/bin/sh
+# Como módulo, o Python guarda a tradução dele e abre mais depressa
+exec kairo-python -c 'import sys; sys.path[0] = "/usr/local/share/kairo"; import kairo_shell; kairo_shell.main()  # kairo_shell.py' "$@"

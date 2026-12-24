@@ -12,10 +12,10 @@ TESTE = os.path.exists("/etc/kairo-teste")          # rodando do pendrive, sem i
 BSD = sys.platform.startswith("freebsd")
 PADRAO = {"papel": os.path.join(AQUI, "papeis", "aurora.jpg"),
           "fixados": ["firefox", "thunar", "xfce4-terminal", "kairo-loja"], "transparencia": True, "modo": "escuro",
-          "widgets": [{"tipo": "busca"}], "atalho_ao_instalar": True, "icones_ocultos": [], "icones": {}, "organizar": False, "destaque": "#3a7bea", "janela": "", "vidro": 50}
+          "widgets": [{"tipo": "busca"}], "atalho_ao_instalar": True, "icones_ocultos": [], "icones": {}, "organizar": False, "destaque": "#3a7bea", "janela": "", "vidro": 50, "animacao": True}
 
 # página das Configurações, nome, ícones, palavras para a pesquisa
-PAGINAS = [("aparencia", "Aparência", ["preferences-desktop-wallpaper"], "tema claro escuro papel de parede fundo vidro cores"), ("tela", "Tela", ["preferences-desktop-display", "video-display"], "resolução tamanho letra escala apagar descanso monitor"),
+PAGINAS = [("aparencia", "Aparência", ["preferences-desktop-wallpaper"], "tema claro escuro papel de parede fundo vidro cores animação carregamento entrar"), ("tela", "Tela", ["preferences-desktop-display", "video-display"], "resolução tamanho letra escala apagar descanso monitor"),
            ("som", "Som", ["preferences-desktop-sound", "multimedia-volume-control"], "volume microfone saída alto-falante fone"), ("rede", "Rede", ["preferences-system-network", "network-wired"], "internet ip dns cabo endereço"),
            ("wifi", "Wi-Fi", ["network-wireless"], "rede sem fio senha"), ("entrada", "Mouse e teclado", ["preferences-desktop-keyboard", "input-keyboard"], "ponteiro velocidade rolagem canhoto layout abnt repetição"),
            ("contas", "Contas", ["system-users", "preferences-system-users"], "usuário senha nome entrar sem senha criar remover"), ("hora", "Data e hora", ["preferences-system-time", "clock"], "relógio fuso horário"), ("idioma", "Idioma", ["preferences-desktop-locale"], "língua inglês português espanhol"),
@@ -217,7 +217,7 @@ def preparar_login():
     try:
         os.makedirs(d, exist_ok=True); proprio = os.path.dirname(os.path.realpath(c["papel"])) != os.path.realpath(os.path.join(AQUI, "papeis")); por(foto, ler_foto(FACE) if os.path.exists(FACE) else None, "png", [], [])
         por(papel, carregar_papel(1920, 1080) if proprio else None, "jpeg", ["quality"], ["88"])
-        with open(os.path.join(d, "cor"), "w", encoding="utf-8") as f: json.dump({"cor": cor_destaque(c), "papel": "" if proprio else os.path.splitext(os.path.basename(c["papel"]))[0]}, f)
+        with open(os.path.join(d, "cor"), "w", encoding="utf-8") as f: json.dump({"cor": cor_destaque(c), "animacao": bool(c["animacao"]), "papel": "" if proprio else os.path.splitext(os.path.basename(c["papel"]))[0]}, f)
         with open(os.path.join(d, "tela"), "w", encoding="utf-8") as f: f.writelines(f"{s} {m}\n" for s, m in (c.get("resolucao") or {}).items())
     except (OSError, GLib.Error): pass          # é só enfeite: não atrapalha a sessão
 
@@ -270,6 +270,20 @@ def arredondado(c, x, y, w, h, r):
     c.new_sub_path()
     for cx, cy, a in ((x+w-r, y+r, -90), (x+w-r, y+h-r, 0), (x+r, y+h-r, 90), (x+r, y+r, 180)): c.arc(cx, cy, r, math.radians(a), math.radians(a+90))
     c.close_path()
+
+def veu(c, w, h, fundo):
+    """Fundo da animação de carregamento. A tela de entrada termina nele e kairo_abertura.py começa nele, para a troca não aparecer."""
+    if fundo: Gdk.cairo_set_source_pixbuf(c, fundo, 0, 0); c.paint()
+    c.set_source_rgba(.03, .04, .12, .58); c.paint()
+def pintar_raiz(s):
+    """Deixa uma cairo.ImageSurface como fundo da tela, mesmo depois que este programa sai. Trabalha ao lado; devolve quem esperar."""
+    try: p = subprocess.Popen([sys.executable, "-S", "-E", os.path.join(AQUI, "kairo_raiz.py"), str(s.get_width()), str(s.get_height())], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError: return lambda: None          # sem isso só a passagem fica preta
+    d = bytes(s.get_data())
+    def x():
+        try: p.communicate(d, timeout=4)
+        except (OSError, subprocess.TimeoutExpired): p.kill()
+    t = threading.Thread(target=x, daemon=True); t.start(); return lambda: t.join(4)
 
 _tela = {}
 def fundo_da_tela():

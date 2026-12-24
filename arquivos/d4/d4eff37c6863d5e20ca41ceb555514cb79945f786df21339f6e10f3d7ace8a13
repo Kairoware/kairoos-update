@@ -1,5 +1,5 @@
 """Tela de entrada do Kairo OS. Quem confere a senha é o lightdm: aqui ela só passa do campo para ele."""
-import locale, pwd, signal, time
+import locale, pwd, signal, time, zlib
 from kairo_comum import *
 gi.require_version("LightDM", "1"); gi.require_version("PangoCairo", "1.0")
 from gi.repository import LightDM, Pango, PangoCairo
@@ -36,16 +36,23 @@ CSS = b"""
 class Pessoa:
     """Uma conta e o visual que ela escolheu. Os arquivos vêm da própria pessoa: nada neles é aceito sem conferir."""
     def __init__(self, p):
-        self.login = p.pw_name; n = p.pw_gecos.split(",")[0].strip(); self.nome = n if n and n != "User &" else p.pw_name; self.foto = ler_foto(self.arq("foto")); self.cor, self.papel = BASE, PADRAO["papel"]
+        self.login = p.pw_name; n = p.pw_gecos.split(",")[0].strip(); self.nome = n if n and n != "User &" else p.pw_name; self.foto = ler_foto(self.arq("foto")); self.cor, self.papel, self.animacao = BASE, PADRAO["papel"], True
         try:
             with open(self.arq("cor"), encoding="utf-8") as f: d = json.loads(f.read(2000))
             if valida(d.get("cor")): self.cor = d["cor"]
+            self.animacao = d.get("animacao") is not False
             if re.fullmatch(r"[a-z0-9-]{1,40}", str(d.get("papel"))): self.papel = os.path.join(AQUI, "papeis", d["papel"] + ".jpg")
             elif os.path.exists(self.arq("papel")): self.papel = self.arq("papel")
         except (OSError, ValueError, AttributeError): pass
     def arq(self, n): return os.path.join(CONTAS, f"{self.login}.{n}")
 def pessoas():
     return sorted((Pessoa(p) for p in pwd.getpwall() if 1000 <= p.pw_uid < 60000 and p.pw_name != "steam" and not p.pw_shell.endswith(("nologin", "false"))), key=lambda p: p.nome.casefold())
+def ler_logo():
+    """A imagem que está na tela enquanto o sistema liga."""
+    try:
+        with open(os.path.join(AQUI, "abertura.z"), "rb") as f: n = 600*400*4; d = bytearray(zlib.decompress(f.read())[2*n:3*n])
+        return cairo.ImageSurface.create_for_data(d, cairo.FORMAT_RGB24, 600, 400, 2400)
+    except (OSError, ValueError, TypeError, zlib.error, cairo.Error): return None
 _cor = Gtk.CssProvider()
 def pintar_estilo(cor): _cor.load_from_data(trocar_css(CSS.decode(), cor, "").encode())
 
@@ -55,7 +62,7 @@ class Login(Gtk.Window):
         super().__init__(type=Gtk.WindowType.TOPLEVEL, decorated=False); self.set_name("login"); self.set_app_paintable(True); self.todos = pessoas()
         if not self.todos: raise SystemExit(1)          # nenhuma conta para mostrar: a tela padrão deixa digitar o nome
         self.g = LightDM.Greeter(); self.g.connect("show-prompt", self.pediu); self.g.connect("show-message", lambda _, t, tipo: self.dizer(t, tipo == LightDM.MessageType.ERROR)); self.g.connect("authentication-complete", self.fim)
-        self.g.connect_to_daemon_sync(); self.espera = None; self.pede = self.pediu_algo = self.livre = self.saindo = False; self.pix = self.fundo = None; self.treme = 0
+        self.g.connect_to_daemon_sync(); self.espera = None; self.pede = self.pediu_algo = self.livre = self.saindo = False; self.pix = self.fundo = None; self.treme = 0; self.fase = 0; self.logo = ler_logo()
         self.chao = Gtk.Fixed(); self.add(self.chao); self.tudo = Gtk.Overlay(); self.chao.put(self.tudo, 0, 0); self.tudo.add(Gtk.Box())
         rel = Gtk.Box(orientation=1, halign=Gtk.Align.CENTER, valign=Gtk.Align.START); self.rel = rel; self.hora = rot("", "hora"); self.data = rot("", "data"); rel.add(self.hora); rel.add(self.data); self.tudo.add_overlay(rel)
         self.cartao = Gtk.Box(orientation=1, spacing=10, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER); self.cartao.set_size_request(380, -1); self.cartao.connect("draw", self.vidro_); m = Gtk.Box(orientation=1, spacing=10, margin=30); self.cartao.add(m); self.tudo.add_overlay(self.cartao)
@@ -74,7 +81,14 @@ class Login(Gtk.Window):
         self.connect("draw", self.pintar); self.connect("key-press-event", self.tecla); Gdk.Keymap.get_for_display(Gdk.Display.get_default()).connect("state-changed", lambda *_: self.maiusculas())
         self.get_screen().connect("size-changed", lambda *_: GLib.idle_add(self.encaixar)); self.encaixar(); self.relogio(); GLib.timeout_add_seconds(1, self.relogio); self.show_all()
         self.get_window().set_cursor(Gdk.Cursor.new_from_name(Gdk.Display.get_default(), "default")); self.present(); self.get_window().focus(Gdk.CURRENT_TIME)          # sem gerenciador de janelas aqui, o foco é pedido direto
-        self.escolher(self.primeira())
+        self.escolher(self.primeira()); self.animar(1, .55); GLib.timeout_add(900, self.adiantar)
+    def adiantar(self):
+        """Enquanto a pessoa digita a senha, traz do disco para a memória o que a área de trabalho vai abrir."""
+        ler = ("/usr/local/bin/xfwm4", "/usr/local/bin/xfsettingsd", "/usr/local/lib/xfce4/xfconf/xfconfd", "/usr/local/bin/dbus-run-session", "/usr/local/bin/dbus-daemon", self.p.papel)
+        cod = "import sys; sys.path[0] = sys.argv.pop(1)\nfor a in sys.argv[1:]:\n try: open(a, 'rb').read()\n except OSError: pass\nimport kairo_shell, kairo_abertura"
+        try: self.frente = subprocess.Popen(["nice", "-n", "10", sys.executable, "-c", cod, AQUI, *ler], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError: pass
+        return False
     # --- aparência ---
     def encaixar(self):
         s = self.get_screen(); d = Gdk.Display.get_default(); g = (d.get_primary_monitor() or d.get_monitor(0)).get_geometry(); self.area = g; self.move(0, 0); self.set_size_request(s.get_width(), s.get_height()); self.resize(s.get_width(), s.get_height())
@@ -91,13 +105,35 @@ class Login(Gtk.Window):
             b = classe(Gtk.Button(), "pessoa"); h = Gtk.Box(spacing=12); h.add(Rosto(36, p.foto, p.nome, p.cor)); h.pack_start(rot(p.nome, xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=20), True, True, 0); self.marcas[p.login] = imagem(["object-select-symbolic", "emblem-ok-symbolic"], 16); h.pack_end(self.marcas[p.login], False, False, 0)
             b.add(h); b.connect("clicked", lambda _, p=p: (self.menu.popdown(), self.escolher(p))); v.add(b)
         r.show_all(); self.conta.connect("clicked", lambda *_: self.menu.popup())
-    def pintar(self, _, c):
+    def animar(self, ate, dura, fim=None):
+        """Entrada (0 a 1): da logo sobre preto para a tela de entrada. Saída (1 a 2): os campos somem e fica a primeira imagem da abertura da sessão."""
+        de, t0 = self.fase, [None]
+        def x(*_):
+            t0[0] = t0[0] or time.monotonic(); k = min(1, (time.monotonic() - t0[0])/dura); k = k*k*(3 - 2*k); self.fase = de + (ate - de)*k; self.tudo.set_opacity(max(0, 1 - abs(self.fase - 1)*1.4)); self.queue_draw()
+            if k < 1: return True
+            if fim: GLib.idle_add(lambda: fim() and False)
+            return False
+        self.add_tick_callback(x)
+    def pintar(self, w, c):
+        self.fundo_cheio(c); a = 1 - self.fase
+        if a > 0:
+            c.push_group(); c.set_source_rgb(0, 0, 0); c.paint()
+            if self.logo: c.set_source_surface(self.logo, self.area.x + (self.area.width - 600)//2, self.area.y + (self.area.height - 400)//2); c.paint()
+            c.pop_group_to_source(); c.paint_with_alpha(a)
+        elif a < 0: c.set_source_surface(self.cheia, 0, 0); c.paint_with_alpha(-a)
+        return False
+    def ultima(self, c):
+        """O que fica na tela até a sessão abrir: o fundo da animação de carregamento ou, sem ela, o papel de parede."""
+        c.set_source_rgb(0, 0, 0); c.paint(); g = self.area; c.rectangle(g.x, g.y, g.width, g.height); c.clip()
+        c.translate(g.x, g.y)
+        if self.p.animacao or not self.pix: veu(c, g.width, g.height, self.fundo)
+        else: Gdk.cairo_set_source_pixbuf(c, self.pix, 0, 0); c.paint()
+    def fundo_cheio(self, c):
         c.set_source_rgb(.03, .04, .12); c.paint()
         if self.pix:
             Gdk.cairo_set_source_pixbuf(c, self.pix, self.area.x, self.area.y); c.paint(); g = cairo.LinearGradient(0, self.area.y, 0, self.area.y + self.area.height)
             for o, a in ((0, .34), (.45, .10), (1, .42)): g.add_color_stop_rgba(o, .02, .03, .10, a)
             c.set_source(g); c.paint()
-        return False
     def vidro_(self, w, c): a = w.get_allocation(); _, x, y = w.get_window().get_origin(); c.push_group(); vidro(c, self.fundo, x + a.x - self.area.x, y + a.y - self.area.y, a.width, a.height, 30); c.pop_group_to_source(); c.paint(); return False
     def relogio(self): self.hora.set_text(time.strftime("%H:%M")); t = time.strftime("%A, %d de %B").replace(" 0", " "); self.data.set_text(t[:1].upper() + t[1:]); return True
     def dizer(self, t="", erro=False):
@@ -154,8 +190,12 @@ class Login(Gtk.Window):
             os.makedirs(os.path.dirname(ULTIMO), exist_ok=True)
             with open(ULTIMO, "w", encoding="utf-8") as f: f.write(self.p.login)
         except OSError: pass
+        s = self.get_screen(); self.cheia = i = cairo.ImageSurface(cairo.FORMAT_RGB24, s.get_width(), s.get_height()); self.ultima(cairo.Context(i)); i.flush(); self.raiz = pintar_raiz(i)          # por baixo, enquanto a troca acontece
+        self.animar(2, .3, self.passar)
+    def passar(self):
+        self.raiz()
         try: self.g.start_session_sync(self.g.get_default_session_hint() or "kairo")
-        except GLib.Error as e: self.saindo = False; self.comecar(); self.dizer("Não foi possível abrir a sessão. " + e.message, True)
+        except GLib.Error as e: self.saindo = False; self.animar(1, .3); self.comecar(); self.dizer("Não foi possível abrir a sessão. " + e.message, True)
     # --- resto ---
     def tecla(self, _, e):
         if len(self.todos) > 1 and self.menu.get_visible(): return False          # as setas e o Esc são do menu

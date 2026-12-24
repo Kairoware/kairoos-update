@@ -10,6 +10,9 @@ falta=; for p in xinput xhost; do pkg info -e $p || falta="$falta $p"; done
 service kairo_drivers video
 # A conta dos jogos é interna: não aparece em nenhuma tela de entrada
 if pw usershow steam >/dev/null 2>&1; then mkdir -p /var/lib/AccountsService/users; printf '[User]\nSystemAccount=true\n' > /var/lib/AccountsService/users/steam; fi
+kairo-python -m compileall -q /usr/local/share/kairo >/dev/null 2>&1
+# A tela de entrada já abre na resolução escolhida
+/usr/local/libexec/kairo-tela-inicial guardar
 # O lightdm só lê a configuração quando começa
 c=/usr/local/etc/lightdm/lightdm.conf.d/50-kairo.conf; p=$(cat /var/run/lightdm.pid 2>/dev/null)
 if [ -n "$p" ] && [ -n "$(find $c -newer /var/run/lightdm.pid 2>/dev/null)" ]; then echo "AVISO: a tela de entrada nova aparece depois de reiniciar o computador."; fi

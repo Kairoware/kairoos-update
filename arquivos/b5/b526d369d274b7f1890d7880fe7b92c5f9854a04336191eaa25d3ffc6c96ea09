@@ -1,0 +1,33 @@
+"""Animação de carregamento ao entrar: a logo se monta e fica viva até a área de trabalho avisar (SIGTERM) que está pronta.
+É um programa separado para não travar enquanto os outros abrem. kairo-session só o chama se a pessoa não desligou a animação."""
+import signal, time
+from kairo_comum import *
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import PangoCairo
+from kairo_marca import marca
+class Abertura(Gtk.Window):
+    MONTA, SOME, LIMITE = .75, .35, 15      # segundos
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.POPUP); self.t0 = self.some = None; self.criada = time.monotonic(); self.pronta = False; self.set_app_paintable(True)
+        fundo, g = fundo_da_tela(); self.w, self.h = g.width, g.height; self.img = cairo.ImageSurface(cairo.FORMAT_RGB24, self.w, self.h); veu(cairo.Context(self.img), self.w, self.h, fundo); self.img.flush()
+        v = self.get_screen().get_rgba_visual()
+        if v: self.set_visual(v)
+        l = self.create_pango_layout(""); l.set_markup('<span font="Noto Sans 27px">Bem-vindo</span>'); self.texto = l; self.larg = l.get_pixel_size()[0]
+        self.set_default_size(self.w, self.h); self.move(g.x, g.y); self.connect("draw", self.pintar); self.show(); self.get_window().set_pass_through(True); self.add_tick_callback(lambda *_: self.passo())
+        GLib.unix_signal_add(0, signal.SIGTERM, self.fim)
+    def fim(self): self.pronta = True; return True
+    def passo(self):
+        t = time.monotonic(); self.t0 = self.t0 or t; d = t - self.t0; self.get_window().raise_()          # as janelas novas abrem por cima
+        if self.some is None and d >= self.MONTA + .1 and (d > self.LIMITE or self.pronta and (self.get_screen().is_composited() or d > 3)): self.some = t          # é o gerenciador de janelas que deixa esta janela transparente
+        if self.some is None: self.queue_draw_area(self.w//2 - 160, self.h//2 - 150, 320, 380)          # só o miolo: a tela inteira pesaria sem placa de vídeo
+        elif t - self.some < self.SOME: self.queue_draw()
+        else: Gtk.main_quit(); return False
+        return True
+    def pintar(self, _, c):
+        t = time.monotonic(); d = t - (self.t0 or t); x, y = self.w/2, self.h/2; k = min(1, (t - self.some)/self.SOME) if self.some else 0
+        c.set_operator(cairo.OPERATOR_SOURCE); c.set_source_rgba(0, 0, 0, 0); c.paint(); c.set_operator(cairo.OPERATOR_OVER); c.push_group(); c.set_source_surface(self.img, 0, 0); c.paint()
+        marca(c, x, y - 40, 180, min(1, d/self.MONTA)); a = max(0, min(1, d/self.MONTA*2 - 1)); c.move_to(round(x - self.larg/2), round(y + 96)); c.set_source_rgba(1, 1, 1, a); PangoCairo.show_layout(c, self.texto)
+        for i in range(8):          # roda de pontos: o mais claro anda
+            an = i*math.pi/4; f = (i/8 - d*.9) % 1; c.arc(x + 14*math.cos(an), y + 178 + 14*math.sin(an), 2.6, 0, 2*math.pi); c.set_source_rgba(1, 1, 1, a*(.18 + .82*f**2)); c.fill()
+        c.pop_group_to_source(); c.paint_with_alpha(1 - k*k*(3 - 2*k)); return True
+if __name__ == "__main__": GLib.set_prgname("kairo-abertura"); Abertura(); Gtk.main()
