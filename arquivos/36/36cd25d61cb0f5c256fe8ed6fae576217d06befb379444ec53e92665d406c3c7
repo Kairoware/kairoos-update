@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Assistente de Drivers do Kairo OS: mostra o hardware, o que está sem driver e o que existe de compatível."""
+import signal
+from dataclasses import dataclass
+from kairo_comum import *
+from kairo_saida import Saida
+
+LER, MOTOR = (os.environ.get("KAIRO_DRIVERS_" + n, "/usr/local/libexec/kairo-drivers-" + n.lower()) for n in ("LER", "MOTOR"))
+
+# ---------- análise (sem interface, para poder ser testada sozinha) ----------
+@dataclass
+class Item:
+    tipo: str; icone: str; nome: str; estado: str      # falta, melhorar, desligado, falhou, reiniciar, sem, ok
+    texto: str = ""; receita: str = ""; ident: str = ""; linux: bool = False; outro: str = ""          # linux = o driver veio do Linux; outro = receita para tentar quando a primeira falha
+
+PCI = {0x02: ("Rede", "network-wired"), 0x03: ("Vídeo", "video-display"), 0x04: ("Som", "audio-card"), 0x01: ("Armazenamento", "drive-harddisk"), 0x0d: ("Rede sem fio", "network-wireless"),
+       0x07: ("Comunicação", "modem"), 0x09: ("Entrada", "input-keyboard"), 0x0c: ("Controlador USB", "drive-removable-media-usb"), 0xff: ("Outro aparelho", "cpu")}
+USB = {0x01: ("Som", "audio-card"), 0x02: ("Comunicação", "modem"), 0x03: ("Teclado, mouse ou controle", "input-mouse"), 0x07: ("Impressora", "printer"), 0x08: ("Armazenamento USB", "drive-removable-media-usb"),
+       0x0e: ("Câmera", "camera-web"), 0xe0: ("Rede sem fio ou Bluetooth", "bluetooth")}
+VM_VIDEO = {0x80ee, 0x15ad, 0x1234, 0x1af4, 0x1b36, 0x1414, 0x1013}
+REALTEK = {0x2502, 0x2600, 0x3000, 0x8125, 0x8126, 0x8127, 0x8136, 0x8161, 0x8162, 0x8168}
+# receita: (pacote que o instala, módulo que precisa estar carregado depois de reiniciar)
+RECEITAS = {"intel": ("drm-kmod", "i915kms"), "amd": ("drm-kmod", "amdgpu"), "radeon": ("drm-kmod", "radeonkms"), "intel-novo": ("drm-612-kmod", "i915kms"), "amd-novo": ("drm-612-kmod", "amdgpu"), "mesa": ("xf86-input-wacom", ""), "nvidia-linux": ("linux-nvidia-libs", ""), "nvidia": ("nvidia-driver", "nvidia"), "nvidia-580": ("nvidia-driver-580", "nvidia"), "nvidia-470": ("nvidia-driver-470", "nvidia"),
+            "nvidia-390": ("nvidia-driver-390", "nvidia"), "nvidia-340": ("nvidia-driver-340", "nvidia"), "virtualbox": ("virtualbox-ose-additions-72", "vboxguest"), "webcam": ("webcamd", ""),
+            "realtek": ("realtek-re-kmod", "if_re"), "cpu-intel": ("cpu-microcode-intel", ""), "cpu-amd": ("cpu-microcode-amd", "")}
+
+# Drivers escritos para o Linux que funcionam aqui: vídeo e Wi-Fi rodam adaptados dentro do sistema; câmeras, TV e mesas de desenho, num programa à parte (webcamd)
+DO_LINUX = {"intel", "amd", "radeon", "intel-novo", "amd-novo", "webcam", "mesa", "nvidia-linux"}
+WIFI_LINUX = ("iwlwifi", "rtw88", "rtw89", "rtw_", "mt76", "mt7921", "mt792", "ath10k", "ath11k", "ath12k", "brcmfmac")
+# Fabricantes de receptores de TV por USB, quase sempre sem uma classe própria: Hauppauge, PCTV, TechnoTrend, Leadtek, ITE, Afatech, AVerMedia, TerraTec, Elgato, Siano, KWorld, eMPIA, Dexatek
+TV_USB = {0x2040, 0x2013, 0x0b48, 0x0413, 0x048d, 0x15a4, 0x07ca, 0x0ccd, 0x0fd9, 0x187f, 0x1b80, 0xeb1a, 0x1d19}
+def do_linux(rec, drv=""): return rec in DO_LINUX or rec.startswith("firmware:") and any(x in rec for x in ("iwlwifi", "rtw", "mt76", "ath1", "brcmfmac")) or rec.startswith("modulo:") and rec[7:].removeprefix("if_").startswith(WIFI_LINUX) or drv.startswith(WIFI_LINUX)
+
+def geracao_nvidia(d):
+    """Qual ramo do driver da NVIDIA ainda atende a placa, pela faixa do número dela."""
+    if d >= 0x1e00: return "nvidia"                                                                          # Turing em diante
+    if 0x1340 <= d <= 0x17ff or 0x15f0 <= d <= 0x15ff or 0x1b00 <= d <= 0x1dff or d == 0x0fef: return "nvidia-580"      # Maxwell, Pascal, Volta
+    if 0x0fc0 <= d <= 0x103f or 0x1180 <= d <= 0x11ff or 0x1280 <= d <= 0x12ff: return "nvidia-470"          # Kepler
+    if 0x06c0 <= d <= 0x06df or 0x0dc0 <= d <= 0x0f03 or 0x1040 <= d <= 0x109f or 0x1140 <= d <= 0x117f or 0x1200 <= d <= 0x127f: return "nvidia-390"      # Fermi
+    if 0x0190 <= d <= 0x019f or 0x0400 <= d <= 0x10df: return "nvidia-340"                                   # Tesla
+    return None
+
+def ler_pci(linhas):
+    r = []
+    for l in linhas:
+        m = re.match(r"(\S+?)@(pci\d+:\d+:\d+:\d+):\s+(.*)", l)
+        if m:
+            k = {a: int(b, 16) for a, b in re.findall(r"(\w+)=0x([0-9a-f]+)", m[3])}
+            r.append({"drv": m[1], "chave": f"{m[1]}@{m[2]}", "classe": k.get("class", 0) >> 16, "sub": k.get("class", 0) >> 8 & 255, "v": k.get("vendor", 0), "d": k.get("device", 0), "fab": "", "nome": ""})
+        elif r and (m := re.match(r"\s+(vendor|device)\s+= '(.*)'", l)): r[-1]["fab" if m[1] == "vendor" else "nome"] = m[2]
+    return r
+
+def ler_usb(linhas):
+    r = {}; at = None
+    for l in linhas:
+        if m := re.match(r"(ugen\d+\.\d+): <(.*?)> at ", l): at = r.setdefault(m[1], {"nome": m[2], "drv": [], "cl": set(), "v": 0, "d": 0})
+        elif m := re.match(r"(ugen\d+\.\d+)\.\d+: (\w+?\d+):", l): m[1] in r and r[m[1]]["drv"].append(m[2])
+        elif at is not None and (m := re.match(r"\s*(idVendor|idProduct|bDeviceClass|bInterfaceClass) = 0x([0-9a-f]+)", l)):
+            n = int(m[2], 16)
+            if m[1] == "idVendor": at["v"] = n
+            elif m[1] == "idProduct": at["d"] = n
+            elif n: at["cl"].add(n)
+    return [u for u in r.values() if 9 not in u["cl"]]      # 9 = hub
+
+def analisar(texto):
+    """Devolve (itens, componentes internos que dispensam driver, lista do servidor disponível)."""
+    s = {}; sec = None
+    for l in texto.splitlines():
+        if l.startswith("== "): sec = s.setdefault(l[3:], [])
+        elif sec is not None: sec.append(l)
+    if "fim" not in s: raise ValueError("leitura incompleta")
+    maq = dict(l.split("=", 1) for l in s["maquina"] if "=" in l); inst, serv = set(s["instalados"]), set(s["servidor"]); carr = {re.sub(r"\.ko$", "", x) for x in s["carregados"]}
+    pares = lambda n: {a: [y for x, y in (l.split(None, 1) for l in s[n] if " " in l) if x == a] for a in {l.split()[0] for l in s[n] if l.strip()}}
+    mods, firm = pares("modulos"), pares("firmware"); desl = set(maq.get("desligados", "").split()); falhas = set(maq.get("falhas", "").split()); vigiados = set(maq.get("lista", "").split()); vm = maq.get("vm", "none") != "none"; itens, internos = [], 0
+    espera = maq.get("espera", "").split(); anotado = s.get("registro", []); anotado = anotado[:anotado.index("Início anterior:")] if "Início anterior:" in anotado else anotado
+    def porque(m):
+        """O motivo que o último início anotou para um driver que não ligou."""
+        return next((l.partition("não ligou.")[2].strip() for l in anotado if l.startswith(m) and "não ligou." in l), "")
+
+    def com_receita(tipo, ic, nome, rec, falta, ident, estado="falta"):
+        """Situação de um aparelho para o qual existe uma receita."""
+        pac, mod = RECEITAS.get(rec, (rec.partition(":")[2], "")); tem = lambda c: any(x == mod or x.startswith(mod + "-") for x in c)
+        if mod and tem(desl): return Item(tipo, ic, nome, "desligado", "O computador ligou duas vezes sem chegar ao login. Por segurança, este driver foi desligado.", rec, ident)
+        if mod and tem(falhas): return Item(tipo, ic, nome, "falhou", "O driver foi instalado, mas não ligou neste computador, que continua no modo anterior." + (f" Motivo: {porque(mod)}" if porque(mod) else " Salve o relatório, no fim desta lista, para ver o motivo."), next(x for x in falhas if x == mod or x.startswith(mod + "-")), ident)
+        if pac in inst and mod and not tem(carr):
+            if tem(vigiados) or rec == "realtek":
+                if espera: return Item(tipo, ic, nome, "reiniciar", "O driver está instalado. Reinicie para começar a usar.", "", ident)
+                if maq.get("seguro"): return Item(tipo, ic, nome, "reiniciar", "O computador ligou em modo seguro, que não usa este driver. Reinicie e deixe o Kairo OS abrir sozinho.", "", ident)
+                return Item(tipo, ic, nome, "falhou", "O driver está instalado, mas não ligou no último início. Reiniciar de novo não resolve: salve o relatório, no fim desta lista, para ver o motivo.", mod if rec != "realtek" else "", ident)
+        elif pac in inst and rec in espera: return Item(tipo, ic, nome, "reiniciar", "O driver está instalado. Reinicie para começar a usar.", "", ident)
+        elif pac in inst and mod in ("i915kms", "amdgpu", "radeonkms") and "registro" in s and not maq.get("placa"): return Item(tipo, ic, nome, "falhou", "O driver ligou, mas não reconheceu esta placa. Salve o relatório, no fim desta lista, para ver o motivo.", mod, ident)
+        elif pac in inst: return Item(tipo, ic, nome, "ok", "Funcionando", "", ident)
+        if serv and pac not in serv and pac not in inst: return Item(tipo, ic, nome, "sem", "O driver deste modelo não está disponível para esta versão do Kairo OS.", "", ident)
+        return Item(tipo, ic, nome, estado, falta, rec, ident)
+
+    for p in ler_pci(s["pci"]):
+        solto = p["drv"].startswith("none"); v, d, c = p["v"], p["d"], p["classe"]; ident = f"PCI {v:04x}:{d:04x}"; nome = " ".join(x for x in (p["fab"], p["nome"]) if x) or f"Aparelho {v:04x}:{d:04x}"
+        tipo, ic = PCI.get(c, ("Outro aparelho", "cpu"))
+        if c == 0x02 and p["sub"] == 0x80: tipo, ic = PCI[0x0d]
+        if v == 0x80ee and d == 0xcafe:
+            i = com_receita("Integração com o VirtualBox", "computer", "Área de transferência, tela e hora", "virtualbox", "Copia e cola entre o Windows e o Kairo e acerta a hora sozinho.", ident); itens.append(i)
+        elif c == 0x03:
+            rec = {0x8086: "intel", 0x1002: ("radeon" if any("radeon" in f for f in firm[p["chave"]]) else "amd") if firm.get(p["chave"]) else None, 0x10de: geracao_nvidia(d)}.get(v); basico = "Usando o modo básico: a tela funciona, sem aceleração."
+            if rec in ("intel", "amd") and "drm-612-kmod" in inst: rec += "-novo"
+            if v in VM_VIDEO: itens.append(Item(tipo, ic, nome, "ok", "Vídeo da máquina virtual, no modo básico.", "", ident))
+            elif p["drv"] != "vgapci" + maq.get("video", "0"): itens.append(Item(tipo, ic, nome, "sem", "Segunda placa de vídeo. O Kairo OS usa só a principal por enquanto.", "", ident))
+            elif rec: itens.append(com_receita(tipo, ic, nome, rec, basico + " Há um driver próprio para esta placa.", ident))
+            else: itens.append(Item(tipo, ic, nome, "sem", basico + " Não há driver compatível para este modelo.", "", ident))
+        elif falta := [f for f in firm.get(p["chave"], []) if f.startswith("wifi-") and f not in inst]: itens.append(com_receita(tipo, ic, nome, "firmware:" + falta[0], "Precisa de um arquivo do fabricante (firmware) para funcionar.", ident))
+        elif not solto:
+            if c in (0x01, 0x02, 0x04, 0x0d): itens.append(Item(tipo, ic, nome, "ok", "Funcionando", "", ident, do_linux("", p["drv"])))
+        elif m := mods.get(p["chave"]): itens.append(Item(tipo, ic, nome, "falta", "O driver já vem no Kairo OS. Falta ativar.", "modulo:" + m[0], ident))
+        elif c == 0x02 and v == 0x10ec and d in REALTEK and "if_re" not in carr: itens.append(com_receita(tipo, ic, nome, "realtek", "Há um driver do fabricante para esta placa.", ident))
+        elif tipo == PCI[0x0d][0] and v in (0x14c3, 0x168c, 0x17cb, 0x14e4): itens.append(Item(tipo, ic, nome, "sem", "O driver do Linux para este Wi-Fi ainda está sendo adaptado. Veja de novo depois de atualizar o Kairo OS.", "", ident))
+        elif c in PCI and not (c == 0x07 and p["sub"] == 0x80) and not (c == 0x0c and p["sub"] != 0x03): itens.append(Item(tipo, ic, nome, "sem", "Nenhum driver compatível foi encontrado.", "", ident))
+        else: internos += 1
+
+    for u in ler_usb(s["usb"]):
+        ident = f"USB {u['v']:04x}:{u['d']:04x}"; cl = next((c for c in (0x0e, 0xe0, 0x07, 0x08, 0x03, 0x01, 0x02) if c in u["cl"]), None); tipo, ic = USB.get(cl, ("Aparelho USB", "drive-removable-media-usb"))
+        if (u["v"], u["d"]) == (0x148f, 0x7601): itens.append(com_receita("Rede sem fio", "network-wireless", u["nome"], "firmware:wifi-firmware-mt7601u-kmod", "Precisa de um arquivo do fabricante (firmware) para funcionar.", ident))
+        elif cl == 0x0e: itens.append(com_receita(tipo, ic, u["nome"], "webcam", "Há um driver do Linux para câmeras USB.", ident))
+        elif u["v"] == 0x056a: itens.append(com_receita("Mesa de desenho", "input-tablet", u["nome"], "mesa", "Há um driver do Linux para a caneta e a pressão.", ident, "melhorar" if u["drv"] else "falta"))
+        elif not u["drv"] and (u["v"] in TV_USB or (u["v"], u["d"]) in ((0x0bda, 0x2832), (0x0bda, 0x2838))): itens.append(com_receita("TV digital por USB", "video-television", u["nome"], "webcam", "Há um driver do Linux para receptores de TV. Depois de instalar, use o VLC para assistir.", ident))
+        elif u["drv"]: itens.append(Item(tipo, ic, u["nome"], "ok", "Funcionando", "", ident))
+        elif u["cl"] & {0x06, 0x0b}: internos += 1      # celular, câmera fotográfica e leitor de cartão com chip: quem cuida é o programa, não um driver
+        else: itens.append(Item(tipo, ic, u["nome"], "sem", "Nenhum driver compatível foi encontrado.", "", ident))
+
+    cpu = maq.get("cpu", ""); rec = "cpu-intel" if "Intel" in cpu else "cpu-amd" if "AMD" in cpu else None
+    if rec and not vm: itens.append(com_receita("Processador", "cpu", cpu, rec, "Correções de segurança e estabilidade do fabricante.", "", "melhorar"))
+    ramo = next((x for x in inst if re.fullmatch(r"nvidia-driver(-\d+)?", x)), ""); par = ramo.replace("nvidia-driver", "linux-nvidia-libs")
+    if ramo and "linux_base-rl9" in inst and par not in inst and par in serv: itens.append(Item("Programas e jogos de Linux", "applications-games", "Aceleração 3D da NVIDIA", "melhorar", "Deixa os programas da camada Linux usarem a placa de vídeo.", "nvidia-linux", "", True))
+    for i in itens:
+        i.linux = i.linux or do_linux(i.receita)
+        if i.estado == "ok" and i.tipo in ("Vídeo", "Câmera", "Mesa de desenho", "TV digital por USB") and not i.linux: i.linux = i.tipo != "Vídeo" or bool(carr & {"i915kms", "amdgpu", "radeonkms"})
+        if i.estado in ("desligado", "falhou") and i.receita in ("intel", "amd", "i915kms", "amdgpu") and "drm-612-kmod" in serv - inst: i.outro = {"i915kms": "intel", "amdgpu": "amd"}.get(i.receita, i.receita) + "-novo"
+    return itens, internos, bool(serv)
+
+# ---------- janela ----------
+GRUPOS = [("Precisam de atenção", ("desligado", "falhou", "falta", "reiniciar")), ("Recomendados", ("melhorar",)), ("Sem driver compatível", ("sem",)), ("Funcionando", ("ok",))]
+
+class Assistente(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Assistente de Drivers"); self.set_default_size(860, 620); vidrar(self); self.set_position(Gtk.WindowPosition.CENTER); self.set_icon_from_file(os.path.join(AQUI, "icones", "drivers.png"))
+        self.ocupado = False; v = Gtk.Box(orientation=1); self.add(v)
+        t = Gtk.Box(spacing=18, margin=26, margin_bottom=12); v.pack_start(t, False, False, 0); t.pack_start(imagem(os.path.join(AQUI, "icones", "drivers.png"), 64), False, False, 0)
+        x = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); t.pack_start(x, True, True, 0); self.titulo = classe(Gtk.Label(xalign=0, wrap=True), "titulo"); self.sub = classe(Gtk.Label(xalign=0, wrap=True), "suave"); x.add(self.titulo); x.add(self.sub)
+        self.tudo = classe(Gtk.Button(label="Instalar todos", valign=Gtk.Align.CENTER, no_show_all=True), "principal"); self.tudo.connect("clicked", lambda *_: self.instalar(self.pendentes)); t.pack_end(self.tudo, False, False, 0)
+        self.novo = Gtk.Button(label="Procurar de novo", valign=Gtk.Align.CENTER); self.novo.connect("clicked", lambda *_: self.procurar(True)); t.pack_end(self.novo, False, False, 0)
+        self.rol = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); v.pack_start(self.rol, True, True, 0)
+        self.pe = classe(Gtk.Box(spacing=16, no_show_all=True), "rodape"); v.pack_end(self.pe, False, False, 0); self.pe_txt = Gtk.Label(xalign=0); self.pe_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER); self.pe_bar.set_size_request(260, -1)
+        self.pe.pack_start(self.pe_txt, True, True, 0); self.pe.pack_end(self.pe_bar, False, False, 0); self.pe_txt.show(); self.pe_bar.show()
+        self.pendentes, self.texto = [], ""; self.connect("delete-event", self.sair); self.connect("destroy", Gtk.main_quit); self.show_all(); self.procurar()
+
+    def cabecalho(self, a, b): self.titulo.set_text(a); self.sub.set_text(b)
+    def procurar(self, servidor=False):
+        """Examina o hardware. servidor=True também baixa a lista atual de drivers, o que pede a senha."""
+        if self.ocupado or (servidor and not autorizar(self, "Digite sua senha para atualizar a lista de drivers")): return
+        self.travar(True); self.cabecalho("Procurando drivers...", "Examinando as peças do computador.")
+        def ler(*_): executar(["sudo", "-n", LER], lambda *_: None, self.mostrar)
+        executar(["sudo", "-n", MOTOR, "catalogo"], lambda *_: None, ler) if servidor else ler()
+    def travar(self, sim): self.ocupado = sim; self.novo.set_sensitive(not sim); self.tudo.set_sensitive(not sim); self.rol.set_sensitive(not sim)
+
+    def mostrar(self, ok, log):
+        self.travar(False); velho = self.rol.get_child(); velho and velho.destroy()
+        self.lido = list(log)
+        try:
+            if not ok: raise ValueError(motivo(log))
+            itens, internos, lista = analisar("\n".join(log))
+        except (ValueError, KeyError) as e:
+            self.pendentes = []; self.tudo.hide(); self.cabecalho("Não foi possível examinar o computador", str(e) or "Tente de novo."); return
+        self.pendentes = [i.receita for i in itens if i.estado == "falta"]; self.pendentes = list(dict.fromkeys(self.pendentes)); n = lambda e: sum(i.estado in e for i in itens)
+        atencao, sem = n(("falta",)), n(("sem",)); self.tudo.set_visible(len(self.pendentes) > 1)
+        if n(("reiniciar",)): self.cabecalho("Reinicie para terminar", "Os drivers instalados começam a funcionar no próximo início.")
+        elif n(("desligado", "falhou")): self.cabecalho("Um driver precisa de atenção", "Veja abaixo o que aconteceu. O computador continua funcionando.")
+        elif atencao: self.cabecalho("Falta 1 driver" if atencao == 1 else f"Faltam {atencao} drivers", "Há driver compatível para " + ("ele." if atencao == 1 else "eles."))
+        elif sem: self.cabecalho("Nada para instalar", ("1 aparelho não tem" if sem == 1 else f"{sem} aparelhos não têm") + " driver compatível com o Kairo OS.")
+        else: self.cabecalho("Está tudo certo", "Todas as peças encontradas têm driver.")
+        if not lista: self.sub.set_text(self.sub.get_text() + " A lista de drivers ainda não foi baixada: clique em Procurar de novo.")
+        cx = Gtk.Box(orientation=1, spacing=10, margin=26, margin_top=8)
+        for g, est in GRUPOS:
+            do = sorted((i for i in itens if i.estado in est), key=lambda i: est.index(i.estado))
+            if not do: continue
+            cx.pack_start(classe(Gtk.Label(label=g, xalign=0, margin_top=8), "subtitulo"), False, False, 0)
+            for i in do: cx.pack_start(self.cartao(i), False, False, 0)
+        if internos: cx.pack_start(classe(Gtk.Label(label=f"Mais {internos} " + ("componente interno, que não precisa" if internos == 1 else "componentes internos, que não precisam") + " de driver.", xalign=0, margin_top=6), "suave"), False, False, 0)
+        r = classe(Gtk.Box(spacing=16, margin_top=10), "cartao"); cx.pack_start(r, False, False, 0); t = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); r.pack_start(t, True, True, 0); t.add(classe(Gtk.Label(label="Relatório dos drivers", xalign=0), "nome"))
+        t.add(classe(Gtk.Label(label="Guarda na área de trabalho as peças do computador e o que aconteceu com cada driver no último início.", xalign=0, wrap=True, max_width_chars=60), "suave")); b = Gtk.Button(label="Salvar relatório", valign=Gtk.Align.CENTER); b.connect("clicked", self.relatorio); r.pack_end(b, False, False, 0)
+        n = classe(Gtk.Box(orientation=1, spacing=4, margin_top=10), "cartao"); cx.pack_start(n, False, False, 0); n.add(classe(Gtk.Label(label="Drivers do Linux no Kairo OS", xalign=0), "nome"))
+        n.add(classe(Gtk.Label(label="O Kairo OS usa drivers do Linux adaptados para vídeo, Wi-Fi, câmeras, TV digital e mesas de desenho. Eles aparecem aqui com um selo. Arquivos de driver baixados para Linux (.ko, .run ou DKMS) não funcionam direto: cada um precisa ser adaptado antes.", xalign=0, wrap=True, max_width_chars=90), "suave"))
+        self.rol.add(cx); self.rol.show_all()
+    def relatorio(self, b):
+        try:
+            with open(os.path.join(pasta("mesa"), "relatorio-drivers.txt"), "w", encoding="utf-8") as f: f.write("\n".join(l for l in self.lido if "iSerial" not in l) + "\n")
+            b.set_label("Salvo")
+        except OSError as e: avisar("Não foi possível salvar.", str(e), self)
+    def cartao(self, i):
+        c = classe(Gtk.Box(spacing=16), "cartao"); c.pack_start(imagem([i.icone, "cpu"], 40), False, False, 0); t = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); c.pack_start(t, True, True, 0)
+        a = Gtk.Box(spacing=10); a.add(classe(Gtk.Label(label=i.tipo, xalign=0), "nome")); i.linux and a.add(classe(Gtk.Label(label="Driver do Linux", valign=Gtk.Align.CENTER), "selo", "selo-linux")); t.add(a); t.add(Gtk.Label(label=i.nome, xalign=0, wrap=True, max_width_chars=60)); t.add(classe(Gtk.Label(label=i.texto, xalign=0, wrap=True, max_width_chars=60), "bom" if i.estado == "ok" else "suave"))
+        def bt(r, f, cl=None):
+            b = Gtk.Button(label=r, valign=Gtk.Align.CENTER); cl and classe(b, cl); b.connect("clicked", lambda *_: f(b)); c.pack_end(b, False, False, 0)
+        if i.outro: bt("Usar o driver mais novo", lambda _: self.instalar([i.outro]), "principal")
+        if i.estado in ("falta", "melhorar"): bt("Ativar" if i.receita.startswith("modulo:") else "Instalar", lambda _: self.instalar([i.receita]), "principal")
+        elif i.estado == "desligado": bt("Tentar de novo", lambda _: self.agir([["religar"]], "Religando o driver"))
+        elif i.estado == "falhou" and i.receita: bt("Desativar", lambda _: self.agir([["desligar", i.receita]], "Desativando o driver"))
+        elif i.estado == "reiniciar": bt("Reiniciar", lambda _: self.perguntar("Reiniciar o computador?", "Salve seus arquivos antes de continuar.", "Reiniciar") and Saida("reiniciar"), "principal")
+        elif i.estado == "sem" and i.ident:
+            def copiar(b): Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(f"{i.nome} ({i.ident})", -1); b.set_label("Copiado")
+            bt("Copiar modelo", copiar)
+        return c
+    def perguntar(self, texto, detalhe, sim):
+        return confirmar(self, texto, detalhe, sim)
+
+    # ---------- instalar ----------
+    def instalar(self, receitas):
+        arriscadas = [r for r in receitas if RECEITAS.get(r, ("", ""))[1] in ("i915kms", "amdgpu", "radeonkms", "nvidia", "vboxguest")]
+        if arriscadas and not self.perguntar("Instalar este driver?" if len(receitas) == 1 else f"Instalar {len(receitas)} drivers?", "A mudança começa a valer quando você reiniciar. Se o computador ligar duas vezes sem chegar ao login, o Kairo desfaz a mudança sozinho.", "Instalar"): return
+        self.agir([["instalar", r] for r in receitas], "Instalando drivers" if len(receitas) > 1 else "Instalando o driver")
+    def agir(self, passos, titulo):
+        if self.ocupado or not autorizar(self, "Digite sua senha para mudar os drivers"): return
+        self.travar(True); self.pe.set_no_show_all(False); self.pe.show(); falhas = []; total = len(passos)
+        def andar(f, t): self.pe_txt.set_text(titulo + t); self.pe_bar.set_fraction(min(1, (total - len(passos) - 1 + f) / total))
+        def seguir(ok=True, log=()):
+            if not ok: falhas.append(motivo(list(log)))
+            if passos: p = passos.pop(0); andar(0, ""); executar(["sudo", "-n", MOTOR] + p, andar, seguir); return
+            self.pe.hide(); self.travar(False); falhas and avisar("Não foi possível concluir.", "\n".join(dict.fromkeys(falhas)), self); self.procurar()
+        seguir()
+    def sair(self, *_):
+        if not self.pe.get_visible(): return False
+        avisar("Aguarde o fim da instalação.", "Fechar agora poderia deixar o driver pela metade.", self); return True
+
+if __name__ == "__main__":
+    GLib.set_prgname("kairo-drivers"); estilo(); Assistente()
+    GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()

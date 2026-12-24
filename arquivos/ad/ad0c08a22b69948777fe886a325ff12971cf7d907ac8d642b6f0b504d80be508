@@ -1,0 +1,25 @@
+#!/bin/sh
+# Instala um programa pelo canal mais novo. Se ele estiver em falta lá, busca só ele no canal trimestral, sem mexer no resto do sistema.
+# Uso, como administrador: kairo-reserva PROGRAMA
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes
+p=${1:?}; F=/usr/local/libexec/kairo-fluir; R=/var/db/kairo/reserva
+$F pkg update || exit 1
+[ -z "$(pkg rquery -U %n "$p" 2>/dev/null)" ] || exec $F pkg install "$p"
+! pkg info -e "$p" || exit 0
+echo "O canal mais novo está sem $p agora. Procurando no canal trimestral."
+limpar() { rm -rf $R /var/db/pkg/repos/Kairo-reserva; }
+trap limpar EXIT; limpar; mkdir -p $R
+U=${KAIRO_RESERVA:-}; [ -n "$U" ] || U='pkg+https://pkg.FreeBSD.org/${ABI}/quarterly'
+S="mirror_type: srv, signature_type: fingerprints, fingerprints: /usr/share/keys/pkg"; [ -z "${KAIRO_RESERVA:-}" ] || S="signature_type: none"	# KAIRO_RESERVA: só para testes
+# As mesmas lojas de sempre, na mesma ordem, e a reserva com a menor prioridade
+for f in /etc/pkg/*.conf; do [ ! -f "$f" ] || cp "$f" "$R/10-${f##*/}"; done
+for f in /usr/local/etc/pkg/repos/*.conf; do [ ! -f "$f" ] || cp "$f" "$R/20-${f##*/}"; done
+echo "Kairo-reserva: { url: \"$U\", $S, enabled: yes, priority: -5 }" > $R/30-reserva.conf
+K="pkg --repo-conf-dir $R"
+$F $K update -r Kairo-reserva || exit 1
+plano=$($K install -nU "$p" 2>&1)
+case "$plano" in *"to be REMOVED"*|*"to be DOWNGRADED"*) echo "$p do canal trimestral não combina com este sistema."; exit 1 ;; esac
+$F $K install -U "$p" || exit 1
+# Daqui em diante ele segue o canal normal: a próxima versão nova chega sozinha
+for q in $(pkg query '%R %n' | awk '$1 == "Kairo-reserva" {print $2}'); do pkg annotate -qy -M "$q" repository FreeBSD-ports; done
+pkg info -e "$p"

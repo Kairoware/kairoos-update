@@ -1,0 +1,90 @@
+#!/bin/sh
+# PROVIDE: kairo_drivers
+# REQUIRE: FILESYSTEMS kld ldconfig
+# BEFORE: DAEMON
+# KEYWORD: nojail
+# Liga os drivers escolhidos no Assistente de Drivers e escolhe o vídeo certo.
+# Proteção: conta os inícios que não chegam ao login; depois de dois seguidos, desliga esses drivers.
+. /etc/rc.subr
+name=kairo_drivers
+rcvar=kairo_drivers_enable
+start_cmd=kairo_drivers_start
+video_cmd=kairo_drivers_video
+extra_commands=video
+stop_cmd=:
+D=/var/db/kairo-drivers
+X=/usr/local/etc/X11/xorg.conf.d/20-kairo-video.conf
+kairo_drivers_start()
+{
+	local n m e
+	rm -f $D/falhas $D/esperando 2>/dev/null
+	# Sem estas pastas abertas a todos, a área de trabalho não abre. A primeira ISO da 0.20 instalava sem elas
+	mkdir -p /tmp /var/tmp 2>/dev/null; chmod 1777 /tmp /var/tmp 2>/dev/null
+	[ ! -e /var/db/kairo/aplicando ] || /usr/local/libexec/kairo-atualizar-motor consertar
+	# O firmware EFI do VirtualBox trava ao cortar a energia; o caminho comum (ACPI) funciona
+	[ "$(kenv -q smbios.system.product)" != VirtualBox ] || sysctl hw.efi.poweroff=0 >/dev/null
+	mkdir -p $D; [ ! -s $D/registro ] || mv -f $D/registro $D/registro.antes
+	echo "$(date '+%d/%m/%Y %H:%M') lista:$kairo_drivers_list seguro:$(kenv -q boot_safe)$(kenv -q kld_disable) sistema:$(uname -r)" > $D/registro
+	[ -z "$(kenv -q boot_safe)$(kenv -q kld_disable)" ] || kairo_drivers_list=
+	if [ -n "$kairo_drivers_list" ]; then
+		mkdir -p $D; n=$(cat $D/tentativas 2>/dev/null); n=${n:-0}
+		if [ "$n" -ge 2 ]; then
+			echo "$kairo_drivers_list" > $D/desligados; sysrc kairo_drivers_list="" >/dev/null; rm -f $D/tentativas
+		else
+			# Gravado de verdade antes de carregar: se o driver travar tudo, a contagem sobrevive
+			echo $((n + 1)) > $D/tentativas; fsync $D/tentativas $D
+			for m in $kairo_drivers_list; do
+				# Só conta como ligado o que o sistema confirma. O motivo fica anotado para o Assistente de Drivers mostrar
+				e=$(kldload -n "$m" 2>&1); if kldstat -qn "$m"; then echo "$m: ligado" >> $D/registro; continue; fi
+				echo "$m" >> $D/falhas; { echo "$m: não ligou. $e"; dmesg | tail -4 | sed 's/^/	/'; } >> $D/registro
+			done
+			# O módulo de vídeo pode carregar e mesmo assim não reconhecer a placa
+			case " $kairo_drivers_list " in *" i915kms "*|*" amdgpu "*|*" radeonkms "*) n=0; while [ ! -e /dev/dri/card0 ] && [ $n -lt 5 ]; do sleep 1; n=$((n + 1)); done
+				if [ -e /dev/dri/card0 ]; then echo "vídeo: ligado" >> $D/registro; else { echo "vídeo: a placa não respondeu ao driver."; dmesg | grep -iE 'drm|i915|amdgpu|radeon|firmware' | tail -12 | sed 's/^/	/'; } >> $D/registro; fi ;;
+			esac
+		fi
+	fi
+	kairo_drivers_video
+	# Traduz os programas do Kairo uma vez, para abrirem mais depressa. Refaz sozinho só o que mudou
+	[ ! -w /usr/local/share/kairo ] || /usr/local/bin/kairo-python -m compileall -q /usr/local/share/kairo >/dev/null 2>&1 &
+}
+escrever() { printf '# Escrito a cada início por rc.d/kairo_drivers\nSection "Device"\n\tIdentifier "Kairo Video"\n\tDriver "%s"\nEndSection\n' $1 > $X; }
+# O driver do VirtualBox muda a resolução sem reiniciar. Antes de confiar nele, abre um vídeo de teste, uma vez por versão
+virtualbox_serve()
+{
+	local f b p n
+	f=/usr/local/lib/xorg/modules/drivers/vboxvideo_drv.so; [ -f $f ] && [ -z "$(kenv -q boot_safe)" ] || return 1
+	pciconf -l | grep -q 'class=0x03.*vendor=0x80ee' || return 1
+	b=$(stat -f %m-%z $f); mkdir -p $D
+	[ "$(cat $D/video-ok 2>/dev/null)" != "$b" ] || return 0
+	[ "$(cat $D/video-ruim 2>/dev/null)" != "$b" ] || return 1
+	! pgrep -x Xorg >/dev/null || return 1	# com a tela em uso não dá para testar: fica para o próximo início
+	echo "$b" > $D/video-ruim; fsync $D/video-ruim $D	# se travar aqui, não tenta de novo
+	escrever vboxvideo; /usr/local/bin/Xorg :8 vt09 -nolisten tcp >$D/video.log 2>&1 & p=$!
+	n=0; while [ $n -lt 10 ] && ! /usr/local/bin/xrandr -display :8 -q >$D/video-modos 2>/dev/null; do n=$((n + 1)); sleep 1; done
+	kill $p 2>/dev/null; wait $p 2>/dev/null
+	[ "$(grep -c '^ *[0-9]*x[0-9]' $D/video-modos)" -gt 1 ] && mv $D/video-ruim $D/video-ok
+}
+# No VirtualBox, o driver de integração cria um segundo mouse, e a rodinha passa a chegar como "voltar" e "avançar".
+# O mouse USB da máquina virtual já faz tudo sozinho: com ele presente, o segundo é ignorado
+kairo_drivers_mouse()
+{
+	local f="${X%/*}/25-kairo-mouse.conf"
+	if sysctl -n kern.evdev.input 2>/dev/null | grep -q 'VirtualBox USB Tablet'; then
+		printf '# Escrito a cada início por rc.d/kairo_drivers\nSection "InputClass"\n\tIdentifier "Kairo Mouse"\n\tMatchDevicePath "/dev/vboxguest"\n\tOption "Ignore" "on"\nEndSection\n' > "$f"
+	else rm -f "$f"; fi
+}
+kairo_drivers_video()
+{
+	local d=scfb
+	[ -w "${X%/*}" ] || return 0	# disco de instalação: só leitura
+	kairo_drivers_mouse
+	if kldstat -qn nvidia-modeset || kldstat -qn nvidia; then d=nvidia
+	elif [ -e /dev/dri/card0 ]; then d=modesetting
+	elif [ ! -e $D/video-simples ] && virtualbox_serve; then d=vboxvideo; fi
+	escrever $d
+}
+load_rc_config $name
+: ${kairo_drivers_enable:=YES}
+: ${kairo_drivers_list:=}
+run_rc_command "$1"
