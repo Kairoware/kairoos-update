@@ -1,6 +1,0 @@
-#!/bin/sh
-# Abre a Steam na conta separada dos jogos. Aceita um endereço steam://
-[ -x /usr/local/steam-utils/bin/steam ] || exec kairo-loja steam
-xhost +si:localuser:steam >/dev/null
-command -v notify-send >/dev/null && notify-send -i steam "Abrindo a Steam" "Pode levar um minuto."
-exec sudo -n -u steam /usr/local/libexec/kairo-steam-sessao "$DISPLAY" "$@"

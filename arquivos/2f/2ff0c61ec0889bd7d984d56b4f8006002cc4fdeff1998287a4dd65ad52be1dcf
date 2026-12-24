@@ -1,7 +1,0 @@
-# Terminal do Kairo OS. Ajustes pessoais vão em ~/.shrc, lido no fim.
-export UNAME_KAIRO="Kairo OS $(cat /usr/local/share/kairo/versao 2>/dev/null)"
-# Só no uso interativo: scripts e instaladores continuam vendo o nome técnico, do qual dependem
-uname() { UNAME_s=KairoOS UNAME_v="$UNAME_KAIRO" command uname "$@"; }
-alias ls='ls -G' ll='ls -lh' ..='cd ..' ajuda=help
-[ -f "$HOME/.shrc" ] && . "$HOME/.shrc"
-PS1='\u@\h:\w \$ '

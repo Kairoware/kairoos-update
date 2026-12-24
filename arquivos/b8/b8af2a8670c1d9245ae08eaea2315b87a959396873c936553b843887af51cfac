@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Configurações
-Comment=Ajustes do computador
-Exec=kairo-painel
-Icon=/usr/local/share/kairo/icones/painel.png
-Categories=Settings;
-StartupWMClass=kairo-painel
-Keywords=painel;controle;ajustes;tela;som;rede;

@@ -12,7 +12,7 @@ def avisar_shell(): saida("pkill", "-HUP", "-f", "kairo_(shell|loja|drivers).py"
 def rc(nome): return saida("sysrc", "-qn", nome)
 def tamanho(b):
     for u in ("B", "KB", "MB", "GB"):
-        if b < 1024 or u == "GB": return f"{b:.0f} {u}" if u != "GB" else f"{b:.1f} GB".replace(".", ",")
+        if b < 1024 or u == "GB": return f"{b:.0f} {u}" if u != "GB" else virgula(f"{b:.1f} GB")
         b /= 1024
 def simples(t): import unicodedata; return "".join(c for c in unicodedata.normalize("NFD", t.casefold()) if not unicodedata.combining(c))
 
@@ -30,7 +30,7 @@ class Bola(Gtk.Button):
         return False
 class Painel(Gtk.Window):
     PAGS = PAGINAS
-    PAPEIS = [("aurora", "Seda violeta"), ("poente", "Seda laranja"), ("mata", "Seda verde"), ("manha", "Seda clara"), ("montanhas", "Montanhas ao amanhecer"), ("lago", "Lago"), ("floresta", "Floresta na névoa"), ("boreal", "Aurora boreal"), ("dunas", "Dunas"), ("mar", "Pôr do sol no mar")]
+    PAPEIS = [("aurora", "Seda violeta"), ("poente", "Seda laranja"), ("mata", "Seda verde"), ("manha", "Seda clara"), ("montanhas", "Montanhas ao amanhecer"), ("lago", "Lago"), ("floresta", "Floresta na névoa"), ("boreal", "Aurora boreal"), ("dunas", "Dunas"), ("mar", "Pôr do sol no mar"), ("pantanal", "Pantanal"), ("chapada", "Chapada"), ("luar", "Luar"), ("galaxia", "Galáxia"), ("nuvens", "Mar de nuvens")]
     def __init__(self, pagina="aparencia"):
         super().__init__(title="Configurações"); self.set_default_size(940, 640); vidrar(self); self.set_icon_from_file(os.path.join(AQUI, "icones", "painel.png")); self.set_position(Gtk.WindowPosition.CENTER)
         v = Gtk.Box(orientation=1); self.add(v); h = Gtk.Box(); v.pack_start(h, True, True, 0); fora = classe(Gtk.Box(orientation=1, spacing=8), "lado"); fora.set_size_request(232, -1); h.pack_start(fora, False, False, 0); self.nav = {}
@@ -43,7 +43,7 @@ class Painel(Gtk.Window):
         self.connect("destroy", Gtk.main_quit); self.ir(pagina if pagina in self.nav else "aparencia")
     def filtrar(self, e):
         q = simples(e.get_text().strip())
-        for p, nome, _, pal in self.PAGS: self.nav[p].set_visible(q in simples(nome + " " + pal))
+        for p, nome, _, pal in self.PAGS: self.nav[p].set_visible(q in simples(f"{T(nome)} {T(pal)} {nome} {pal}"))
     def primeira(self, *_):
         p = next((x[0] for x in self.PAGS if self.nav[x[0]].get_visible()), None); p and self.ir(p)
     def ir(self, p):
@@ -230,9 +230,17 @@ class Painel(Gtk.Window):
         self.acao(cx, "Procurar redes", lambda: self.motor("Procurando redes", "wifi-procurar", depois=mostrar), "principal"); self.linha(cx, cxr)
     def p_entrada(self, cx):
         c = ler_config(); self.texto(cx, "Teclado", "subtitulo")
-        self.lista(cx, "Tipo de teclado", "Vale na hora para este usuário.", [("br", "Português (Brasil, ABNT2)"), ("br-nodeadkeys", "Português (Brasil, sem teclas mortas)"), ("us", "Inglês (EUA)"), ("us-intl", "Inglês (EUA, internacional)"), ("pt", "Português (Portugal)"), ("es", "Espanhol"), ("latam", "Espanhol (América Latina)"), ("fr", "Francês"), ("de", "Alemão"), ("it", "Italiano")], c.get("teclado", "br"), lambda v: self.gravar(teclado=v))
+        tec = kairo_teclado.escolhidos(c); q = classe(Gtk.Box(orientation=1, spacing=8), "cartao"); self.linha(cx, q)
+        def mudar(l): self.gravar(teclados=kairo_teclado.validos(l) or ["br"]); preparar_login(); avisar_shell(); self.ir("entrada")
+        for n, t in enumerate(tec):
+            h = Gtk.Box(spacing=8); q.add(h); h.pack_start(classe(Gtk.Label(label=kairo_teclado.SIGLAS[t], width_chars=4), "nome"), False, False, 0); h.pack_start(Gtk.Label(label=kairo_teclado.NOMES[t], xalign=0, ellipsize=Pango.EllipsizeMode.END), True, True, 0)
+            if len(tec) > 1: h.pack_end(self.solto("Remover", lambda t=t: mudar([x for x in tec if x != t])), False, False, 0)
+            if n: h.pack_end(self.solto("Usar primeiro", lambda t=t: mudar([t] + [x for x in tec if x != t])), False, False, 0)
+            elif len(tec) > 1: h.pack_end(classe(Gtk.Label(label="Principal"), "suave"), False, False, 8)
+        if len(tec) < kairo_teclado.MAXIMO: self.lista(cx, "Adicionar um teclado", "Vale na hora e também na tela de entrada. Até quatro ao mesmo tempo.", [("", "Escolha...")] + sorted([(i, T(n)) for i, n, *_ in kairo_teclado.LISTA if i not in tec], key=lambda x: simples(x[1])), "", lambda v: v and mudar(tec + [v]))
+        if len(tec) > 1: self.lista(cx, "Trocar de teclado com", "A sigla do teclado em uso aparece na barra. Clicar nela também troca.", kairo_teclado.TROCAS, kairo_teclado.troca(c), lambda v: (self.gravar(troca=v), preparar_login()))
         self.lista(cx, "Repetir ao segurar", "Tempo até a tecla começar a repetir.", [(250, "Rápido"), (400, "Normal"), (650, "Lento")], c.get("espera", 400), lambda v: self.gravar(espera=int(v))); self.regua(cx, "Velocidade da repetição", "Letras por segundo.", 10, 60, c.get("repeticao", 30), lambda v: self.gravar(repeticao=v))
-        cp = classe(Gtk.Entry(placeholder_text="Teste aqui: ç ã é / ?", width_chars=26)); self.item(cx, "Testar o teclado", "", cp); self.texto(cx, "Mouse e touchpad", "subtitulo")
+        cp = classe(Gtk.Entry(placeholder_text="Teste aqui: ç ã é / ? @", width_chars=26)); self.item(cx, "Testar o teclado", "", cp); self.texto(cx, "Mouse e touchpad", "subtitulo")
         self.regua(cx, "Velocidade do ponteiro", "Não muda em máquinas virtuais, que seguem o mouse do computador.", -10, 10, c.get("mouse", 0), lambda v: self.gravar(mouse=v))
         self.chave(cx, "Rolagem natural", "O conteúdo acompanha o movimento dos dedos.", c.get("natural", False), lambda v: self.gravar(natural=v)); self.chave(cx, "Botões trocados", "Para usar o mouse com a mão esquerda.", c.get("canhoto", False), lambda v: self.gravar(canhoto=v))
     def p_contas(self, cx):
@@ -293,13 +301,17 @@ class Painel(Gtk.Window):
             self.motor("Acertando o relógio", "hora", time.strftime("%Y%m%d%H%M", t))
         if not auto: self.acao(cx, "Acertar o relógio...", acertar)
     def p_idioma(self, cx):
-        try: at = open(IDIOMA).read().strip()
-        except OSError: at = "pt_BR"
+        def ler_idioma():
+            try: return open(IDIOMA).read().strip()
+            except OSError: return kairo_idioma.LINGUA
+        at = ler_idioma()
         def usar(v):
             os.makedirs(os.path.dirname(IDIOMA), exist_ok=True)
             with open(IDIOMA, "w") as f: f.write(v + "\n")
             avisar("Pronto.", "O novo idioma vale quando você sair e entrar de novo.", self)
-        self.lista(cx, "Idioma dos programas", "A barra, a App Store e as Configurações do Kairo existem só em português.", [("pt_BR", "Português (Brasil)"), ("pt_PT", "Português (Portugal)"), ("en_US", "Inglês"), ("es_ES", "Espanhol")], at, usar); self.acao(cx, "Mudar o tipo de teclado", lambda: self.ir("entrada"))
+        self.lista(cx, "Idioma", "O Kairo OS tem português, inglês e espanhol. Nos outros idiomas, os programas mudam e as telas do Kairo aparecem em inglês.", [(k, Cru(n)) for k, n in kairo_idioma.IDIOMAS], at, usar)
+        if "wheel" in saida("id", "-Gn").split(): self.acao(cx, "Usar também na tela de entrada", lambda: self.motor("Mudando o idioma da tela de entrada", "idioma-entrada", ler_idioma(), pronto="Vale na próxima vez que o computador ligar."))
+        self.acao(cx, "Mudar o tipo de teclado", lambda: self.ir("entrada"))
     def p_padrao(self, cx):
         for nome, tipos in (("Navegador", ["x-scheme-handler/https", "x-scheme-handler/http", "text/html"]), ("E-mail", ["x-scheme-handler/mailto"]), ("Arquivos", ["inode/directory"]), ("Textos", ["text/plain"]), ("PDF", ["application/pdf"]), ("Imagens", ["image/png", "image/jpeg", "image/webp", "image/gif"]), ("Vídeos", ["video/mp4", "video/x-matroska", "video/webm"]), ("Músicas", ["audio/mpeg", "audio/flac", "audio/ogg"]), ("Arquivos compactados", ["application/zip", "application/x-7z-compressed", "application/x-tar"])):
             apps = {a.get_id(): a for a in Gio.AppInfo.get_all_for_type(tipos[0]) if a.get_id() and a.should_show()}; at = Gio.AppInfo.get_default_for_type(tipos[0], False)
@@ -345,7 +357,7 @@ class Painel(Gtk.Window):
         self.item(cx, "Kairo App Store", "Instale e remova programas.", self.solto("Abrir", lambda: abrir("kairo-loja"))); self.item(cx, "Atualizações", "Do Kairo OS e dos programas.", self.solto("Procurar", lambda: abrir("kairo-loja", "--pagina", "atualizacoes")))
         self.item(cx, "Windows e Linux", "Camadas para programas de outros sistemas.", self.solto("Abrir", lambda: abrir("kairo-loja", "--pagina", "compat"))); self.item(cx, "Drivers", "Encontre peças sem driver.", self.solto("Procurar", lambda: abrir("kairo-drivers"))); self.item(cx, "Aplicativos padrão", "Qual programa abre cada tipo de arquivo.", self.solto("Escolher", lambda: self.ir("padrao")))
     def p_sistema(self, cx):
-        u = os.uname(); d = shutil.disk_usage("/"); gb = lambda n: f"{n/1024**3:.1f} GB".replace(".", ",")
+        u = os.uname(); d = shutil.disk_usage("/"); gb = lambda n: virgula(f"{n/1024**3:.1f} GB")
         cpu = saida("sysctl", "-n", "hw.model") if BSD else platform.processor(); mem = int(saida("sysctl", "-n", "hw.physmem") or 0) if BSD else os.sysconf("SC_PAGE_SIZE")*os.sysconf("SC_PHYS_PAGES")
         h = Gtk.Box(spacing=16); h.pack_start(Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(os.path.join(AQUI, "icones", "kairo.png"), 84, 84)), False, False, 0)
         try: ver = open(os.path.join(AQUI, "versao")).read().strip()

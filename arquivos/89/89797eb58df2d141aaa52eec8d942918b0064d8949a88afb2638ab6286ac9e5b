@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Assistente de Drivers
-Comment=Encontra e instala drivers que faltam
-Exec=kairo-drivers
-Icon=/usr/local/share/kairo/icones/drivers.png
-Categories=Settings;System;
-StartupWMClass=kairo-drivers
-Keywords=driver;drivers;hardware;placa;video;wifi;rede;som;webcam;assistant;
