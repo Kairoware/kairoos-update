@@ -1,5 +1,0 @@
-%wheel ALL=(ALL:ALL) ALL
-%wheel ALL=(root) NOPASSWD: /usr/local/libexec/kairo-drivers-ler ""
-%wheel ALL=(root) NOPASSWD: /usr/local/libexec/kairo-pacotes-abrir
-%wheel ALL=(root) NOPASSWD: /usr/local/libexec/kairo-config-motor wifi-ver, /usr/local/libexec/kairo-bluetooth
-lightdm ALL=(root) NOPASSWD: /sbin/shutdown -p now, /sbin/shutdown -r now

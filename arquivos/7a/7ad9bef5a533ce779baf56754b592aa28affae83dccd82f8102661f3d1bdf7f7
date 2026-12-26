@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Central de controle
+Name[en]=Control Center
+Name[es]=Centro de control
+Comment=Rede, Bluetooth, som, brilho e modo escuro num painel só
+Comment[en]=Network, Bluetooth, sound, brightness and dark mode in one panel
+Comment[es]=Red, Bluetooth, sonido, brillo y modo oscuro en un solo panel
+Exec=kairo-central
+Icon=/usr/local/share/kairo/icones/painel.png
+Categories=Settings;
+Keywords=central;controle;rapido;wifi;bluetooth;volume;brilho;escuro;noturna;silencio;control;center;

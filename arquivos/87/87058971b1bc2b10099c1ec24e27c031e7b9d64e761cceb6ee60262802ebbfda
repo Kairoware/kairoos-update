@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Programa do Windows
-Name[en]=Windows program
-Name[es]=Programa de Windows
-Exec=kairo-windows %f
-Icon=wine
-NoDisplay=true
-MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;

@@ -1,0 +1,170 @@
+"""Central de controle: os ajustes do dia a dia num painel só, aberto pela barra ou por Windows+A.
+Rede, som e bateria chegam da barra, que já os lê (kairo_shell.py, mostrar_avisos). O resto é lido aqui, só com o painel aberto."""
+from kairo_comum import *
+import kairo_som
+
+BT = os.environ.get("KAIRO_BT_MOTOR", "/usr/local/libexec/kairo-bluetooth"); MOTOR = os.environ.get("KAIRO_CONFIG_MOTOR", "/usr/local/libexec/kairo-config-motor")
+LARG = 164          # largura de cada peça
+quieto = False          # "Não perturbe" ligado: a área de trabalho não toca o som dos avisos
+
+def ler_quieto(): return saida("xfconf-query", "-c", "xfce4-notifyd", "-p", "/do-not-disturb") == "true"
+def ler_brilho():
+    """Brilho da tela, de 0 a 100, ou None onde o sistema não o controla (computador de mesa, máquina virtual)."""
+    v = saida("backlight", "-q"); m = re.search(r"\d+", v); return min(100, int(m[0])) if m else None
+def tocadores():
+    """(endereço, tocando, título, artista) do programa que está com música ou vídeo. Quem está tocando vem primeiro."""
+    r = []
+    try:
+        b = Gio.bus_get_sync(Gio.BusType.SESSION, None); ped = lambda n, c, i, m, a, t: b.call_sync(n, c, i, m, a, GLib.VariantType(t), Gio.DBusCallFlags.NO_AUTO_START, 400, None).unpack()
+        for n in ped("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", None, "(as)")[0]:
+            if not n.startswith("org.mpris.MediaPlayer2."): continue
+            try: p = ped(n, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", GLib.Variant("(s)", ("org.mpris.MediaPlayer2.Player",)), "(a{sv})")[0]
+            except GLib.Error: continue
+            m = p.get("Metadata") or {}; t = m.get("xesam:title") or ""; a = m.get("xesam:artist") or ""; a = ", ".join(a) if isinstance(a, list) else a
+            if t and p.get("PlaybackStatus") != "Stopped": r.append((n, p.get("PlaybackStatus") == "Playing", str(t), str(a)))
+    except GLib.Error: return None
+    return max(r, key=lambda x: x[1], default=None)
+def mandar(n, acao):
+    try: Gio.bus_get_sync(Gio.BusType.SESSION, None).call(n, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", acao, None, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None, None)
+    except GLib.Error: pass
+
+class Simbolo(Gtk.DrawingArea):
+    """O botão da central na barra: dois controles deslizantes, na cor do texto."""
+    def __init__(self, t=16): super().__init__(valign=Gtk.Align.CENTER); self.t = px(t); self.set_size_request(self.t, self.t); self.connect("draw", self.pintar)
+    def pintar(self, w, c):
+        k = w.get_style_context().get_color(w.get_state_flags()); e = self.t/16; c.scale(e, e); c.set_source_rgba(k.red, k.green, k.blue, k.alpha); c.set_line_width(1.7); c.set_line_cap(cairo.LINE_CAP_ROUND)
+        for y, x in ((4.5, 10.5), (11.5, 5.5)):
+            for a, b in ((1.2, x - 2.9), (x + 2.9, 14.8)): c.move_to(a, y); c.line_to(b, y); c.stroke()
+            c.arc(x, y, 2.4, 0, 2*math.pi); c.stroke()
+        return False
+
+class Peca(Gtk.Box):
+    """Uma chave grande: clique liga e desliga; a seta, quando há, abre os detalhes nas Configurações."""
+    def __init__(self, icones, nome, clicar, seta=None):
+        super().__init__(); classe(self, "peca"); self.visto = None; self.im = imagem(icones, 18); self.nome = Gtk.Label(label=nome, xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1); classe(self.nome, "nome"); self.desc = classe(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1), "desc")
+        h = Gtk.Box(spacing=10); t = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); t.add(self.nome); t.add(self.desc); h.pack_start(self.im, False, False, 0); h.pack_start(t, True, True, 0)
+        b = classe(Gtk.Button(), "corpo"); b.add(h); b.connect("clicked", lambda *_: clicar()); self.pack_start(b, True, True, 0); self.set_size_request(px(LARG), px(58))
+        if seta: s = classe(Gtk.Button(tooltip_text="Abrir nas Configurações"), "seta"); s.add(imagem(["pan-end-symbolic", "go-next-symbolic"], 14)); s.connect("clicked", lambda *_: seta()); self.pack_start(s, False, False, 0)
+    def por(self, ligada, desc, icones=None, nome=None):
+        if self.visto == (ligada, desc, icones, nome): return
+        self.visto = (ligada, desc, icones, nome); c = self.get_style_context(); (c.add_class if ligada else c.remove_class)("ligada"); self.desc.set_text(desc)
+        if nome: self.nome.set_text(nome)
+        if icones: n = imagem(icones, 18); self.im.set_from_icon_name(n.get_icon_name()[0], Gtk.IconSize.DIALOG); self.im.set_pixel_size(px(18))
+
+class Regua(Gtk.Box):
+    """Ícone, controle deslizante e porcentagem. Enquanto a pessoa arrasta, manda no máximo um valor a cada 60 ms."""
+    def __init__(self, icones, dica, mudar, clicar=None, minimo=0):
+        super().__init__(spacing=6); self.mudar, self.mexendo, self.espera = mudar, False, 0; self.b = classe(Gtk.Button(tooltip_text=dica, sensitive=bool(clicar)), "icone"); self.icones = None; self.trocar(icones); clicar and self.b.connect("clicked", lambda *_: clicar())
+        self.e = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, minimo, 100, 1); self.e.set_draw_value(False); self.e.connect("value-changed", self.mexeu); self.n = classe(Gtk.Label(width_chars=4, xalign=1), "fraco")
+        self.pack_start(self.b, False, False, 0); self.pack_start(self.e, True, True, 0); self.pack_start(self.n, False, False, 0)
+    def trocar(self, icones):
+        if icones == self.icones: return
+        self.icones = icones; i = self.b.get_child(); i and i.destroy(); self.b.add(imagem(icones, 18)); self.b.show_all()
+    def por(self, v):
+        if self.espera: return          # a pessoa está arrastando
+        self.mexendo = True; self.e.set_value(v); self.n.set_text(f"{v:.0f}%"); self.mexendo = False
+    def mexeu(self, *_):
+        self.n.set_text(f"{self.e.get_value():.0f}%")
+        if not self.mexendo and not self.espera: self.espera = GLib.timeout_add(60, self.enviar)
+    def enviar(self): self.espera = 0; self.mudar(round(self.e.get_value())); return False
+
+class Central(Gtk.Box):
+    def __init__(self, shell):
+        super().__init__(orientation=1, spacing=12); self.shell = shell; self.fechar = lambda: None; self.ocupado = set(); self.lendo = False; self.vigia = 0; self.luz = None; self.midia = None; self.bt = "nenhum"; self.sem_fio = False; self.wifi = False; self.brilho = None
+        ir = lambda p: lambda: (self.fechar(), abrir("kairo-painel", p))
+        self.p_rede = Peca(["network-wired-symbolic", "network-wired"], "Rede", self.trocar_rede, lambda: ir("wifi" if self.sem_fio else "rede")())
+        self.p_bt = Peca(["bluetooth-active-symbolic", "bluetooth-symbolic", "bluetooth"], "Bluetooth", self.trocar_bt, ir("bluetooth"))
+        self.p_modo = Peca(["weather-clear-night-symbolic", "weather-clear-night"], "Modo escuro", self.trocar_escuro); self.p_luz = Peca(["night-light-symbolic", "display-brightness-symbolic", "weather-clear-symbolic"], "Luz noturna", self.trocar_luz)
+        self.p_quieto = Peca(["notifications-disabled-symbolic", "notification-disabled-symbolic", "audio-volume-muted-symbolic"], "Não perturbe", self.trocar_quieto); self.p_foto = Peca(["camera-photo-symbolic", "applets-screenshooter-symbolic", "camera-photo"], "Capturar tela", self.capturar); self.p_foto.por(False, "Escolher uma área")
+        self.grade = Gtk.Grid(row_spacing=8, column_spacing=8, column_homogeneous=True); self.pack_start(self.grade, False, False, 0); self.forma = None
+        cx = classe(Gtk.Box(orientation=1, spacing=4), "trilho"); self.pack_start(cx, False, False, 0)
+        self.r_som = Regua(["audio-volume-high-symbolic"], "Ligar ou desligar o som", lambda v: (por_volume(v), kairo_som.tocar("volume"), shell.barra.avisos()), lambda: (alternar_mudo(), shell.barra.avisos())); cx.add(self.r_som); self.sem_som = classe(Gtk.Label(label="Sem placa de som", xalign=0), "fraco"); cx.add(self.sem_som)
+        self.r_luz = Regua(["display-brightness-symbolic", "weather-clear-symbolic"], "Brilho da tela", lambda v: saida("backlight", str(v)), minimo=5); cx.add(self.r_luz)
+        m = self.c_midia = classe(Gtk.Box(spacing=4), "trilho"); t = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); self.titulo = classe(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1), "nome"); self.artista = classe(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1), "desc"); t.add(self.titulo); t.add(self.artista); m.pack_start(t, True, True, 6); self.pack_start(m, False, False, 0); self.tocar = None
+        for ic, dica, a in (("media-skip-backward", "Anterior", "Previous"), ("media-playback-start", "Tocar ou pausar", "PlayPause"), ("media-skip-forward", "Próxima", "Next")):
+            b = classe(Gtk.Button(tooltip_text=dica), "icone"); b.add(imagem([ic + "-symbolic", ic], 18)); b.connect("clicked", lambda _, a=a: self.midia and (mandar(self.midia[0], a), GLib.timeout_add(350, lambda: self.ler() and False))); m.pack_start(b, False, False, 0)
+            if a == "PlayPause": self.tocar = b
+        pe = Gtk.Box(spacing=4); self.pack_start(pe, False, False, 0); self.bateria = classe(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=1), "fraco"); pe.pack_start(self.bateria, True, True, 4)
+        for ic, dica, f in ((["system-shutdown-symbolic", "system-shutdown"], "Desligar, reiniciar ou sair", lambda b: self.menu(b)), (["emblem-system-symbolic", "preferences-system-symbolic", "preferences-system"], "Configurações", lambda b: (self.fechar(), abrir("kairo-painel")))):
+            b = classe(Gtk.Button(tooltip_text=dica), "icone"); b.add(imagem(ic, 18)); b.connect("clicked", f); pe.pack_end(b, False, False, 0)
+        self.show_all(); self.arrumar()
+        threading.Thread(target=self.primeira, daemon=True).start()
+    def primeira(self):
+        global quieto
+        quieto = ler_quieto()
+    # --- mostrar ---
+    def arrumar(self):
+        """Só aparecem as peças que este computador tem. Com número ímpar, a última ocupa a linha inteira."""
+        v = [self.p_rede] + ([self.p_bt] if self.bt != "nenhum" else []) + [self.p_modo] + ([self.p_luz] if self.luz else []) + [self.p_quieto, self.p_foto]; self.r_luz.set_visible(self.brilho is not None); self.c_midia.set_visible(bool(self.midia))
+        if self.forma == v: return
+        self.forma = v; [self.grade.remove(w) for w in self.grade.get_children()]
+        for i, p in enumerate(v): self.grade.attach(p, i % 2, i//2, 2 if i == len(v) - 1 and not i % 2 else 1, 1); p.show_all()
+        self.assentar()
+    def assentar(self):
+        """O painel cresce para cima quando algo aparece nele."""
+        j = self.get_toplevel()
+        if isinstance(j, Gtk.Window) and j.get_visible(): j.resize(1, 1); GLib.idle_add(lambda: j.posicionar(True) or j.queue_draw() or False)
+    def aberta(self):
+        """A janela apareceu: lê tudo agora e, enquanto estiver à vista, de tempos em tempos."""
+        self.arrumar(); self.mostrar_modo(); self.shell.barra.avisos(); self.ler()
+        if not self.vigia: self.vigia = GLib.timeout_add_seconds(3, self.bater)
+    def bater(self):
+        if not self.get_mapped(): self.vigia = 0; return False
+        self.ler(); return True
+    def ler(self):
+        if self.lendo: return
+        self.lendo = True
+        def fio():
+            try: x = (ler_brilho(), ler_quieto(), tocadores(), self.luz if self.luz is not None else pode_luz())
+            except Exception: x = None
+            GLib.idle_add(chegou, x)
+        def chegou(x):
+            global quieto
+            self.lendo = False
+            if not x: return False
+            antes = (self.brilho is None, bool(self.midia)); self.brilho, q, self.midia, self.luz = x
+            if self.brilho is not None: self.r_luz.por(max(5, self.brilho))
+            if "quieto" not in self.ocupado: quieto = q; self.p_quieto.por(q, "Ligado" if q else "Desligado")
+            self.p_luz.por(ler_config()["luz_noturna"], "Ligada" if ler_config()["luz_noturna"] else "Desligada")
+            if self.midia:
+                self.titulo.set_text(Cru(self.midia[2])); self.artista.set_text(Cru(self.midia[3])); self.artista.set_visible(bool(self.midia[3])); c = self.tocar.get_child(); n = "media-playback-" + ("pause" if self.midia[1] else "start") + "-symbolic"
+                if c.get_icon_name()[0] != n: c.set_from_icon_name(n, Gtk.IconSize.DIALOG); c.set_pixel_size(px(18))
+            self.arrumar(); antes != (self.brilho is None, bool(self.midia)) and self.assentar(); return False
+        threading.Thread(target=fio, daemon=True).start()
+    def receber(self, v, r, t, w, sem_fio, b):
+        """O que a barra acabou de ler: som, conexão, bateria, Wi-Fi, placas sem fio e Bluetooth."""
+        self.r_som.set_visible(bool(v)); self.sem_som.set_visible(not v)
+        if v: self.r_som.por(v[0]); self.r_som.trocar(["audio-volume-" + ("muted" if v[1] or not v[0] else "low" if v[0] < 34 else "medium" if v[0] < 67 else "high") + "-symbolic"])
+        cabo = bool(r) and not r[0].startswith("wlan"); self.sem_fio = bool(sem_fio) and not cabo; self.wifi = bool(w) or "wlan0" in self.placas
+        if "rede" not in self.ocupado:
+            if self.sem_fio: self.p_rede.por(self.wifi, Cru(w[0]) if w else "Sem conexão" if self.wifi else "Desligado", ("network-wireless-signal-excellent-symbolic", "network-wireless-symbolic", "network-wireless"), "Wi-Fi")
+            else: self.p_rede.por(cabo, "Conectada por cabo" if cabo else "Sem conexão", ("network-wired-symbolic", "network-wired"), "Rede")
+        self.bt = b[0]
+        if "bt" not in self.ocupado: self.p_bt.por(b[0] == "ligado", Cru(b[1]) if b[0] == "ligado" and b[1] else "Ligado" if b[0] == "ligado" else "Desligado")
+        self.bateria.set_text(f"Bateria: {t[0]}%" + (", na tomada" if t[1] else f", cerca de {t[2]//60}h{t[2]%60:02d} restantes" if t[2] > 0 else "") if t else ""); self.arrumar()
+    placas = ()
+    def mostrar_modo(self): e = ler_config()["modo"] != "claro"; self.p_modo.por(e, "Ligado" if e else "Desligado")
+    # --- mudar ---
+    def fazer(self, chave, peca, texto, cmd):
+        """Um ajuste que demora: a peça diz o que está acontecendo e não aceita outro clique até acabar."""
+        if chave in self.ocupado: return
+        self.ocupado.add(chave); peca.por(peca.visto[0] if peca.visto else False, texto); peca.set_sensitive(False)
+        def fim(ok, log):
+            self.ocupado.discard(chave); peca.set_sensitive(True); peca.visto = None; self.shell.barra.avisos()
+            if not ok: self.fechar(); avisar("Não foi possível concluir.", motivo(log))
+        executar(["sudo", "-n", *cmd], lambda *_: None, fim)
+    def trocar_rede(self):
+        if not self.sem_fio: self.fechar(); abrir("kairo-painel", "rede"); return
+        self.fazer("rede", self.p_rede, "Desligando..." if self.wifi else "Ligando...", [MOTOR, "wifi-desligar" if self.wifi else "wifi-ligar"])
+    def trocar_bt(self): s = self.bt == "ligado"; self.fazer("bt", self.p_bt, "Desligando..." if s else "Ligando...", [BT, "desligar" if s else "ligar"])
+    def trocar_escuro(self):
+        def x(): trocar_modo("escuro" if ler_config()["modo"] == "claro" else "claro"); self.shell.recarregar(); self.mostrar_modo(); self.get_toplevel().queue_draw(); return False
+        self.p_modo.por(ler_config()["modo"] == "claro", "Trocando..."); GLib.timeout_add(30, x)
+    def trocar_luz(self): n = not ler_config()["luz_noturna"]; gravar_config(luz_noturna=n); por_luz(n); self.p_luz.por(n, "Ligada" if n else "Desligada")
+    def trocar_quieto(self):
+        global quieto
+        quieto = not quieto; n = quieto; self.p_quieto.por(n, "Ligado" if n else "Desligado"); self.ocupado.add("quieto")
+        def x(): xfconf("xfce4-notifyd", "/do-not-disturb", "bool", "true" if n else "false"); GLib.idle_add(lambda: self.ocupado.discard("quieto"))
+        threading.Thread(target=x, daemon=True).start()
+    def capturar(self): self.fechar(); GLib.timeout_add(350, lambda: abrir("xfce4-screenshooter", "-r") and False)
+    def menu(self, b): self.shell.iniciar.menu_sair(b, self.get_toplevel())
