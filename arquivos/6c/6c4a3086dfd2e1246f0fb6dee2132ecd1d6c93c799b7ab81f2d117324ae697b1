@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Assistente de Compatibilidade: recebe um programa ou o nome de um jogo, diz se funciona, instala o que falta, abre e, se falhar, tenta de outro jeito sozinho.
+O que deu certo fica anotado: na próxima vez, dois cliques abrem direto. A análise está em kairo_analise.py."""
+import signal, time
+from kairo_comum import *
+import kairo_analise as an, kairo_biblioteca as bib, kairo_passos as passos, kairo_tradutor as tradutor, kairo_web as web
+
+MOTOR = os.environ.get("KAIRO_LOJA_MOTOR", "/usr/local/libexec/kairo-loja-motor"); CAMADA = os.environ.get("KAIRO_CAMADA", "/compat/linux/var/db/kairo")
+MEMORIA = os.path.join(GLib.get_user_config_dir(), "kairo", "compatibilidade.json"); REG = os.path.join(GLib.get_user_cache_dir(), "kairo-compativel.log")
+PREFIXO = os.environ.get("WINEPREFIX") or os.path.join(GLib.get_home_dir(), ".wine")
+ICONE = os.path.join(AQUI, "icones", "compativel.png"); SELO = {an.SIM: ("Deve abrir bem", "nivel-sim"), an.TALVEZ: ("Pode ter falhas", "nivel-talvez"), an.DIFICIL: ("Difícil", "nivel-dificil"), an.NAO: ("Não funciona", "nivel-nao")}
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+def botao(t, f, *cl, **k): b = classe(Gtk.Button(label=t, valign=Gtk.Align.CENTER, **k), *cl); b.connect("clicked", lambda *_: f()); return b
+
+# ---------- memória ----------
+def lembrancas():
+    try:
+        with open(MEMORIA, encoding="utf-8") as f: d = json.load(f); return d if isinstance(d, dict) else {}
+    except (OSError, ValueError): return {}
+def chave(c):
+    try: return f"{os.path.basename(c)}:{os.path.getsize(c)}"
+    except OSError: return os.path.basename(c)
+def lembrar(c, **k):
+    d = lembrancas(); d[chave(c)] = {**d.get(chave(c), {}), "caminho": c, "quando": int(time.time()), **k}
+    guardar(dict(sorted(d.items(), key=lambda x: -x[1].get("quando", 0))[:60]))
+def guardar(d):
+    try:
+        os.makedirs(os.path.dirname(MEMORIA), exist_ok=True)
+        with open(MEMORIA + ".novo", "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False, indent=1)
+        os.replace(MEMORIA + ".novo", MEMORIA)
+    except OSError: pass
+
+# ---------- abrir, acompanhar e consertar ----------
+def janelas():
+    """As janelas abertas agora."""
+    return set(re.findall(r"0x[0-9a-f]+", saida("xprop", "-root", "_NET_CLIENT_LIST")))
+def do_wine(j): return ".exe" in saida("xprop", "-id", j, "WM_CLASS").lower()
+def menus():
+    """Atalhos do menu Iniciar, para saber o que um instalador criou."""
+    r = set()
+    for d in (os.path.join(GLib.get_user_data_dir(), "applications"), "/usr/local/share/applications"):
+        for p, _, fs in os.walk(d): r |= {os.path.join(p, f) for f in fs if f.endswith(".desktop") and not re.search(r"unins|desinst|remov", f, re.I)}
+    return r
+class Abertura(threading.Thread):
+    """Abre o programa e fica de olho nos primeiros segundos. dizer(tipo, dados): "passo" (texto, detalhe), "aberto" ou "fim" (dados com funcionou, motivo, receita, partes, novos)."""
+    def __init__(self, a, receita, dizer, consertar=True):
+        super().__init__(daemon=True); self.a, self.receita, self.dizer, self.consertar = a, receita, lambda t, d=None: GLib.idle_add(dizer, t, d), consertar; self.proc = None; self.parado = False; self.partes = []
+    def parar(self):
+        self.parado = True
+        if self.proc and self.proc.poll() is None:
+            try: os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError: pass
+    def comando(self):
+        c = self.a["caminho"]; return ["java", "-jar", c] if self.a["rota"] == "java" else [c] if self.a["rota"] == "nativo" else ["kairo-windows" if self.a["rota"] == "windows" else "kairo-linux", c]
+    def tentar(self):
+        """(código, segundos, mostrou janela, registro). Código None = continua aberto."""
+        w = self.a["rota"] == "windows"; amb = {**os.environ, "KAIRO_REGISTRO": REG, "KAIRO_RECEITA": self.receita}
+        if w: amb.update(WINEDEBUG="fixme-all", WINEPREFIX=PREFIXO, WINEDLLOVERRIDES=";".join(x for x in (os.environ.get("WINEDLLOVERRIDES"), "winedbg.exe=d") if x))          # sem a caixa de erro do Wine: quem explica é o assistente
+        antes = janelas(); vistas = 0; viu = False; os.makedirs(os.path.dirname(REG), exist_ok=True); t0 = time.monotonic()
+        with open(REG, "wb") as f:
+            try: self.proc = p = subprocess.Popen(self.comando(), stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=amb, start_new_session=True, cwd=os.path.dirname(self.a["caminho"]) or None)
+            except OSError as e: return 1, 0, False, str(e)
+        espera = 30 if self.receita == "janela" else 8          # a moldura da janela própria aparece mesmo quando o programa cai
+        while p.poll() is None and not self.parado:
+            time.sleep(.5); s = time.monotonic() - t0; novas = janelas() - antes; novas = {j for j in novas if do_wine(j)} if w and novas else novas
+            if novas and not viu: viu = True; vistas = time.monotonic(); self.dizer("passo", ("Mostrou a janela", "Conferindo se continua aberto"))
+            if viu and time.monotonic() - vistas >= espera and not self.a["instalador"]: break
+            if viu and self.a["instalador"] and not getattr(self, "avisou", 0): self.avisou = 1; self.dizer("aberto")
+            if not viu and s >= 90 and not self.a["instalador"]: break
+        cod = p.poll(); s = time.monotonic() - t0
+        try:
+            with open(REG, "rb") as f: f.seek(max(0, os.path.getsize(REG) - 400000)); log = f.read().decode("utf-8", "replace")
+        except OSError: log = ""
+        return cod, s, viu, log
+    def run(self):
+        a = self.a; w = a["rota"] == "windows"; menu = menus(); usadas = [self.receita]; r = {"funcionou": False, "motivo": "", "novos": []}
+        if w and not os.path.exists(os.path.join(PREFIXO, "system.reg")):
+            self.dizer("passo", ("Preparando o suporte a Windows", "Só na primeira vez. Pode levar alguns minutos"))
+            try: subprocess.run(["wine", "wineboot", "-i"], env={**os.environ, "WINEPREFIX": PREFIXO, "WINEDEBUG": "-all"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+            except (OSError, subprocess.SubprocessError): pass
+            if not os.path.exists(os.path.join(PREFIXO, "drive_c")): self.dizer("fim", {**r, "motivo": "O suporte a programas do Windows não ligou neste computador. Reinicie e tente de novo.", "receita": self.receita, "partes": [], "parado": self.parado, "tentou": False}); return
+        while not self.parado:
+            self.dizer("passo", ("Abrindo", "") if self.receita == "normal" else ("Abrindo de outro jeito", an.RECEITAS[self.receita])); cod, s, viu, log = self.tentar()
+            if self.parado: break
+            if cod is None: r["funcionou"] = True; r["motivo"] = "" if viu else "Ele está aberto, mas não mostrou nenhuma janela."; break
+            if a["instalador"]:
+                for _ in range(8):          # o Wine cria os atalhos um pouco depois
+                    if menus() - menu: break
+                    time.sleep(.5)
+                r["novos"] = sorted(menus() - menu)
+                if r["novos"] or viu and not re.search(r"Unhandled (exception|page fault)", log): r["funcionou"] = True; r["motivo"] = "" if r["novos"] else "O instalador terminou, mas não criou nenhum atalho. Se você cancelou, está tudo certo."; break
+            if not w: r["funcionou"], r["motivo"] = an.diagnostico_linux(log, cod, s, viu); break
+            r["funcionou"], r["motivo"], partes, prox = an.diagnostico(log, cod, s, viu, usadas); repetidas = partes and set(partes) <= set(self.partes); partes = [p for p in partes if p not in self.partes]
+            if r["funcionou"] or not self.consertar: break
+            if partes and shutil.which("winetricks"):
+                if self.instalar(partes): continue
+                r["motivo"] = "Não foi possível baixar uma parte que ele usa. Verifique a internet e tente de novo."; break
+            if repetidas: r["motivo"] = "O assistente instalou o que faltava, mas ele continua não abrindo."
+            if not prox: break
+            self.receita = prox; usadas.append(prox)
+        self.dizer("fim", {**r, "receita": self.receita, "partes": self.partes, "parado": self.parado, "tentou": len(usadas) + len(self.partes) > 1})
+    def instalar(self, partes):
+        """Partes do Windows que o programa usa, dos endereços oficiais. Ficam na pasta da pessoa e não pedem senha."""
+        t = passos.Trabalho("Instalando partes do Windows", self.a["nome"], pasta=passos.MINHA); certo = True
+        for i, p in enumerate(partes, 1):
+            n = an.NOME_PARTE[p]; self.dizer("passo", ("Instalando partes que faltam", n)); x = t.passo("baixar", "Baixando"); x.update(i=i, n=len(partes), item=n); t.mudou = True; t.gravar(True)
+            try: self.proc = q = subprocess.Popen(["winetricks", "-q", p], env={**os.environ, "WINEPREFIX": PREFIXO, "WINEDEBUG": "-all"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); certo = q.wait(1800) == 0
+            except (OSError, subprocess.SubprocessError): self.parar(); self.parado = False; certo = False
+            if not certo or self.parado: certo = False; break
+            self.partes.append(p)
+        t.fim(certo); return certo
+
+# ---------- janela ----------
+class Assistente(Gtk.Window):
+    def __init__(self, arq=None):
+        super().__init__(title="Assistente de Compatibilidade"); self.set_default_size(px(800), px(660)); vidrar(self); self.set_position(Gtk.WindowPosition.CENTER); self.set_icon_from_file(ICONE)
+        v = Gtk.Box(orientation=1); self.add(v); t = Gtk.Box(spacing=18, margin=26, margin_bottom=12); v.pack_start(t, False, False, 0); self.ic = Gtk.Box(valign=Gtk.Align.CENTER); t.pack_start(self.ic, False, False, 0); self.ic.add(imagem(ICONE, 64))
+        x = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); t.pack_start(x, True, True, 0); self.tit = rot("", "titulo", wrap=True); self.sub = rot("", "suave", wrap=True); x.add(self.tit); x.add(self.sub)
+        self.volta = botao("Voltar", self.inicio, no_show_all=True); t.pack_end(self.volta, False, False, 0)
+        self.rol = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); v.pack_start(self.rol, True, True, 0); self.ab = None; self.vez = 0; self.direto = False
+        self.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY); self.drag_dest_add_uri_targets(); self.connect("drag-data-received", self.soltou); self.connect("delete-event", self.sair); self.connect("destroy", Gtk.main_quit)
+        if arq: self.arquivo(os.path.realpath(arq), True)
+        else: self.inicio()
+    def tela(self, tit, sub="", voltar=True):
+        """Limpa a janela e devolve a caixa onde vai o conteúdo."""
+        self.vez += 1; self.tit.set_text(tit); self.sub.set_text(sub); self.sub.set_visible(bool(sub)); self.volta.set_visible(voltar); w = self.rol.get_child(); w and w.destroy()
+        cx = Gtk.Box(orientation=1, spacing=10, margin=26, margin_top=8); self.rol.add(cx); GLib.idle_add(lambda: self.rol.show_all() and False); return cx
+    def mostrar(self): self.show_all(); self.present()
+    def cartao(self, cx, ic, nome, texto="", *lado):
+        c = classe(Gtk.Box(spacing=16), "cartao"); cx.pack_start(c, False, False, 0); c.pack_start(imagem(ic if isinstance(ic, list) else [ic], 40), False, False, 0); t = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); c.pack_start(t, True, True, 0)
+        t.add(rot(nome, "nome", ellipsize=Pango.EllipsizeMode.END)); texto and t.add(rot(texto, "suave", wrap=True, max_width_chars=56)); [c.pack_end(w, False, False, 0) for w in reversed(lado)]; return c
+
+    # ---------- início ----------
+    def inicio(self):
+        if self.ab: return
+        cx = self.tela("Assistente de Compatibilidade", "Abre jogos e programas do Windows e do Linux, e cuida do que falta.", False); self.direto = False
+        d = classe(Gtk.Box(orientation=1, spacing=10), "cartao", "solte"); cx.pack_start(d, False, False, 0); d.pack_start(imagem(["document-open-symbolic", "folder-open-symbolic", "document-open"], 34), False, False, 4)
+        d.add(rot("Arraste um programa para cá", "subtitulo", x=.5)); d.add(rot(".exe, .msi, .deb, AppImage, Flatpak, Snap, .jar, .zip ou .iso", "suave", x=.5)); d.pack_start(botao("Escolher arquivo", self.escolher, "principal", halign=Gtk.Align.CENTER), False, False, 6)
+        cx.pack_start(rot("Ou diga o nome", "subtitulo", margin_top=8), False, False, 0); h = Gtk.Box(spacing=10); cx.pack_start(h, False, False, 0); e = Gtk.Entry(placeholder_text="Nome de um jogo ou programa"); h.pack_start(e, True, True, 0)
+        ir = lambda *_: e.get_text().strip() and self.procurar(e.get_text().strip()); e.connect("activate", ir); h.pack_end(botao("Verificar", ir), False, False, 0)
+        l = [m for m in lembrancas().values() if isinstance(m, dict) and os.path.exists(m.get("caminho", "")) and not m.get("instalador")][:8]
+        if l: cx.pack_start(rot("Abertos por aqui", "subtitulo", margin_top=8), False, False, 0)
+        for m in l:
+            c = m["caminho"]; ok = m.get("funcionou"); self.cartao(cx, ["application-x-executable"], m.get("nome", os.path.basename(c)), ("Funcionou" + (" no modo: " + an.RECEITAS.get(m.get("receita"), "") if m.get("receita", "normal") != "normal" else "")) if ok else m.get("motivo") or "Não abriu", *([botao("Abrir", lambda c=c: self.arquivo(c, True), "principal")] if ok else []), botao("Opções", lambda c=c: self.arquivo(c)))
+    def escolher(self):
+        w = Gtk.FileChooserNative.new("Escolha um programa", self, Gtk.FileChooserAction.OPEN, "Abrir", "Cancelar"); b = pasta("downloads"); os.path.isdir(b) and w.set_current_folder(b); r = w.get_filename() if w.run() == Gtk.ResponseType.ACCEPT else None; w.destroy(); r and self.arquivo(r)
+    def soltou(self, w, cx, x, y, dados, info, t):
+        u = dados.get_uris(); c = u and Gio.File.new_for_uri(u[0]).get_path(); c and not self.ab and self.arquivo(c)
+
+    # ---------- um arquivo ----------
+    def arquivo(self, c, abrir_ja=False):
+        """Mostra a análise. abrir_ja: se já funcionou antes, abre sem perguntar nada."""
+        if self.jogo_linux(c): return
+        if os.path.isdir(c): self.programas(c, os.path.basename(c)); self.mostrar(); return
+        a = an.analisar(c); m = lembrancas().get(chave(c), {}); a["memoria"] = m
+        if abrir_ja and m.get("funcionou") and not a["instalador"] and not self.falta(a) and time.time() - m.get("quando", 0) > 90:          # abrir de novo logo em seguida é sinal de que algo não foi bem
+            self.direto = True; self.abrir(a, m.get("receita", "normal")); return
+        self.analise(a); self.mostrar()
+    def jogo_linux(self, c):
+        """Jogos de Linux passam pela Kairo Game Library, que escolhe como rodar cada um."""
+        l = c.lower()
+        if os.path.isfile(c) and not (l.endswith((".love", ".x86_64")) or l.endswith((".sh", ".zip")) and bib.e_pacote(c) or tradutor.elf(c) and not l.endswith(".appimage")): return False
+        if l.endswith((".sh", ".zip")) and os.path.isfile(c):
+            import zipfile
+            with zipfile.ZipFile(c) as z: ns = z.namelist()
+            if not any(n.startswith("data/noarch/") or n.lower().endswith((".x86_64", ".love", "/start.sh")) for n in ns): return False          # um .zip qualquer segue para o assistente
+        else:
+            a = tradutor.analisar(c)
+            if a["motivo"] or not (a["tipo"] or l.endswith(".x86_64") or a["exe"].endswith(("/start.sh", ".x86_64"))): return False
+        abrir("kairo-jogos", c); GLib.idle_add(self.destroy); self.direto = True; return True
+    def falta(self, a):
+        """O que instalar antes: [ação do motor da App Store]."""
+        r = [["windows"]] if "wine" in a["faltam"] and not shutil.which("wine") else [["linux"]] if "linux" in a["faltam"] and not os.path.isdir(CAMADA) else [["instalar", "openjdk25"]] if "java" in a["faltam"] and not shutil.which("java") else []
+        return r + ([["linux-deb", a["caminho"]]] if a["rota"] == "deb" else [])
+    def analise(self, a):
+        cx = self.tela(a["nome"], T(a["tipo"]) + ("  ·  " + a["empresa"] if a["empresa"] else "")); m = a["memoria"]; f = self.falta(a); n = a["nivel"]
+        c = classe(Gtk.Box(orientation=1, spacing=8), "cartao"); cx.pack_start(c, False, False, 0); h = Gtk.Box(spacing=12); c.add(h); h.pack_start(rot(a["titulo"], "nome", wrap=True), True, True, 0)
+        if a["rota"] != "extrair" and a["tipo"] != "Arquivo": h.pack_end(rot(SELO[n][0], "selo", SELO[n][1], valign=Gtk.Align.CENTER), False, False, 0)
+        if m.get("funcionou"): self.linha(c, True, "Já funcionou neste computador")
+        elif m.get("motivo"): self.linha(c, False, "Da última vez, não abriu. " + m["motivo"])
+        for bom, t in sorted(a["motivos"], key=lambda x: x[0]) if n == an.NAO else a["motivos"]: self.linha(c, bom, t)
+        if a["jogo"] and n and any("DirectX 12" in t or "Vulkan" in t for _, t in a["motivos"]) and an.video_antigo(): self.linha(c, False, "A placa de vídeo deste computador não tem o Vulkan que os jogos novos pedem")
+        ps, ws, obs = a["parecidos"]
+        if a["rota"] != "nenhuma":
+            q = {"extrair": "Extrair", "deb": "Instalar", "flatpak": "Continuar na App Store", "snap": "Continuar na App Store"}.get(a["rota"]) or ("Tentar mesmo assim" if n == an.NAO else "Instalar o que falta e abrir" if f else "Abrir o instalador" if a["instalador"] else "Abrir")
+            b = Gtk.Box(spacing=10, margin_top=8); c.add(b); x = botao(q, lambda: self.comecar(a, self.modo), *(["principal"] if n > an.NAO else [])); b.add(x); GLib.idle_add(lambda: x.grab_focus() and False); self.modo = m.get("receita") if m.get("funcionou") else a["receita"]
+            if a["rota"] == "windows":
+                l = Gtk.ComboBoxText(valign=Gtk.Align.CENTER, tooltip_text="Modo de abrir"); [l.append(k, t) for k, t in an.RECEITAS.items()]; l.set_active_id(self.modo); l.connect("changed", lambda w: setattr(self, "modo", w.get_active_id())); b.add(l)
+            if f and a["rota"] != "deb": c.add(rot("O Kairo instala o suporte a programas do Windows. É só uma vez." if f[0] == ["windows"] else "O Kairo instala a camada Linux. É só uma vez." if f[0] == ["linux"] else "O Kairo instala o Java. É só uma vez.", "suave", wrap=True))
+            if n and a["rota"] != "extrair": c.add(rot("Abra só programas de quem você confia: ele terá acesso aos seus arquivos.", "suave", wrap=True))
+        if a.get("steam"): self.cartao(cx, ["steam"], "Usar a Steam", "Se você tem este jogo na Steam, instale por ela: ela já escolhe o melhor modo.", botao("Procurar na Steam", lambda: self.procurar(a["nome"])))
+        if a["tipo"] == "Driver do Windows": self.cartao(cx, os.path.join(AQUI, "icones", "drivers.png"), "Assistente de Drivers", "Procura o driver certo para as suas peças.", botao("Abrir", lambda: abrir("kairo-drivers")))
+        self.iguais(cx, ps, ws, obs, "Feitos para o Kairo OS")
+    def linha(self, c, bom, t):
+        l = Gtk.Box(spacing=12); c.add(l); i = imagem(["object-select-symbolic", "emblem-ok-symbolic"] if bom else ["dialog-warning-symbolic", "dialog-warning"], 16); i.set_valign(Gtk.Align.START); l.pack_start(i, False, False, 0); l.pack_start(rot(t, wrap=True, max_width_chars=76), True, True, 0)
+    def iguais(self, cx, ps, ws, obs, titulo):
+        """Opções que já existem para o Kairo: na App Store ou na web."""
+        cat = an.catalogo(); ps = [cat[p] for p in ps if p in cat]; ws = [(i, web.LISTA[i]) for i in ws if i in web.LISTA]
+        if not (ps or ws or obs): return
+        cx.pack_start(rot(titulo, "subtitulo", margin_top=8), False, False, 0); obs and cx.pack_start(rot(obs, "suave", wrap=True, max_width_chars=90), False, False, 0)
+        for x in ps: self.cartao(cx, [x[2], "package-x-generic"], x[0], x[3], botao("Ver na App Store", lambda n=x[0]: abrir("kairo-loja", n)))
+        for i, x in ws: self.cartao(cx, [x[1].lstrip("@"), "web-browser"], x[0], x[2], botao("Ver na App Store", lambda n=x[0]: abrir("kairo-loja", n)))
+
+    # ---------- abrir ----------
+    def comecar(self, a, receita):
+        if a["rota"] in ("flatpak", "snap"): abrir("kairo-loja", "--deb", a["caminho"]); self.destroy(); return
+        if a["rota"] == "extrair": self.extrair(a); return
+        f = self.falta(a)
+        if a["rota"] == "windows" and not shutil.which("winetricks") and f[:1] != [["windows"]] and not a.get("sem_partes"): f = [*f, ["instalar", "winetricks"]]          # instalações antigas do Wine não o traziam
+        if not f: self.abrir(a, receita); return
+        if not autorizar(self, "Digite sua senha para instalar o que falta"): return
+        menu = menus(); total = len(f); self.andamento("Preparando", "Você pode continuar usando o computador."); self.ab = "instalando"
+        def seguir(ok=True, log=()):
+            feito = total - len(f)
+            if not ok and f_atual[0] != ["instalar", "winetricks"]: self.ab = None; self.resultado(a, {"funcionou": False, "motivo": motivo(list(log)), "receita": receita, "novos": [], "tentou": False}, False); return
+            if not ok: a["sem_partes"] = True
+            if f: f_atual[0] = p = f.pop(0); self.passo({"windows": "Instalando o suporte a Windows", "linux": "Instalando a camada Linux", "linux-deb": "Instalando o programa"}.get(p[0], "Instalando o Java" if p[-1] != "winetricks" else "Instalando o que falta"), ""); executar(["sudo", "-n", MOTOR, *p], lambda x, t: self.fracao((feito + x) / total, t), seguir); return
+            self.ab = None
+            if a["rota"] == "deb": self.resultado(a, {"funcionou": True, "motivo": "", "receita": "normal", "novos": sorted(menus() - menu), "tentou": False}, False)
+            else: self.abrir(a, receita)
+        f_atual = [None]; seguir()
+    def andamento(self, tit, sub):
+        cx = self.tela(tit, sub, False); c = classe(Gtk.Box(orientation=1, spacing=10), "cartao"); cx.pack_start(c, False, False, 0); self.lista = Gtk.Box(orientation=1, spacing=10); c.add(self.lista); self.bar = Gtk.ProgressBar(no_show_all=True); c.add(self.bar); self.ultimo = None
+        b = Gtk.Box(spacing=10); cx.pack_start(b, False, False, 0); self.para = botao("Cancelar", lambda: isinstance(self.ab, Abertura) and self.ab.parar(), no_show_all=True); b.add(self.para); b.add(botao("Ver os passos", lambda: abrir("kairo-atividade")))
+    def passo(self, t, det):
+        """Um passo novo termina o anterior."""
+        if self.ultimo and self.ultimo[1] == t: self.ultimo[2].set_text(det); self.ultimo[2].set_visible(bool(det)); return
+        if self.ultimo: l, _, d, g = self.ultimo; g.destroy(); i = imagem(["object-select-symbolic", "emblem-ok-symbolic"], 16); i.set_valign(Gtk.Align.START); l.pack_start(i, False, False, 0); l.reorder_child(i, 0); d.set_visible(False)
+        l = Gtk.Box(spacing=12); g = Gtk.Spinner(active=True, valign=Gtk.Align.START); g.set_size_request(16, 16); l.pack_start(g, False, False, 0); x = Gtk.Box(orientation=1, spacing=2); l.pack_start(x, True, True, 0); x.add(rot(t)); d = rot(det, "suave", wrap=True, no_show_all=True); d.set_visible(bool(det)); x.add(d); self.lista.add(l); self.lista.show_all(); self.ultimo = (l, t, d, g); self.bar.hide()
+    def fracao(self, f, t): self.bar.show(); self.bar.set_fraction(min(1, f)); t = t.lstrip(": "); t and self.passo(self.ultimo[1], t[:1].upper() + t[1:])
+    def abrir(self, a, receita, consertar=True):
+        self.andamento("Abrindo " + a["nome"], "Se algo faltar, o Kairo tenta resolver sozinho."); self.para.show(); t = GLib.get_monotonic_time()
+        def dizer(tipo, d):
+            if tipo == "passo":
+                self.passo(*d)
+                if self.direto and d[0] in ("Instalando partes que faltam", "Abrindo de outro jeito"): self.mostrar()
+            elif tipo == "aberto": self.tit.set_text("Instalador aberto"); self.sub.set_text("Siga as instruções dele. O assistente espera terminar."); self.sub.show()
+            else: self.ab = None; self.resultado(a, d)
+            return False
+        self.ab = Abertura(a, receita or "normal", dizer, consertar); self.ab.start()
+        if self.direto: saida("notify-send", "-a", "Kairo OS", "-i", ICONE, T("Abrindo") + " " + a["nome"])
+        elif self.get_visible(): self.mostrar()
+    def resultado(self, a, r, anotar=True):
+        if r.get("parado"): self.inicio(); self.mostrar(); return
+        if anotar: lembrar(a["caminho"], nome=a["nome"], funcionou=r["funcionou"], receita=r["receita"], motivo=r["motivo"], instalador=a["instalador"])
+        if r["funcionou"] and not a["instalador"] and a["rota"] != "deb" and not r["motivo"] and self.direto: self.destroy(); return
+        self.direto = False
+        if r["funcionou"]:
+            inst = a["instalador"] or a["rota"] == "deb"; cx = self.tela(("Instalado" if r["novos"] else "Terminado") if inst else "Funcionou", r["motivo"] or ("Da próxima vez, dois cliques abrem direto." if not inst else "")); novos = [x for x in map(self.app, r["novos"]) if x]
+            for x in novos[:6]: c = self.cartao(cx, ["application-x-executable"], x.get_name(), "Está no menu Iniciar", botao("Abrir", lambda x=x: (abrir_app(x), self.destroy()), "principal")); g = x.get_icon(); w = c.get_children()[0]; g and isinstance(w, Gtk.Image) and (w.set_from_gicon(g, Gtk.IconSize.DIALOG), w.set_pixel_size(40))
+            if r["tentou"]: self.linha(cx, True, "O modo que deu certo foi guardado: " + an.RECEITAS[r["receita"]] if r["receita"] != "normal" else "O que faltava foi instalado")
+            b = Gtk.Box(spacing=10, margin_top=6); cx.pack_start(b, False, False, 0); b.add(botao("Fechar", self.destroy, *([] if novos else ["principal"])))
+            if not inst: b.add(botao("Não abriu como devia", lambda: self.falhou(a, {**r, "motivo": "Escolha outro modo e tente de novo."})))
+        else: self.falhou(a, r)
+        self.mostrar()
+    def app(self, f):
+        try: x = Gio.DesktopAppInfo.new_from_filename(f); return x if x and x.should_show() else None
+        except TypeError: return None
+    def falhou(self, a, r):
+        cx = self.tela("Não abriu", a["nome"]); c = classe(Gtk.Box(orientation=1, spacing=10), "cartao"); cx.pack_start(c, False, False, 0); self.linha(c, False, r["motivo"] or "Não foi possível abrir."); a = {**a, "memoria": lembrancas().get(chave(a["caminho"]), {})}
+        if r.get("tentou"): c.add(rot("O assistente já tentou outros modos e o que faltava.", "suave", wrap=True))
+        b = Gtk.Box(spacing=10); c.add(b); y = botao("Tentar de novo", lambda: self.comecar(a, self.modo), "principal"); b.add(y); GLib.idle_add(lambda: y.grab_focus() and False); self.modo = r["receita"]
+        if a["rota"] == "windows": l = Gtk.ComboBoxText(valign=Gtk.Align.CENTER, tooltip_text="Modo de abrir"); [l.append(k, t) for k, t in an.RECEITAS.items()]; l.set_active_id(self.modo); l.connect("changed", lambda w: setattr(self, "modo", w.get_active_id())); b.add(l)
+        if os.path.exists(REG): x = botao("Copiar detalhes", lambda: self.copiar(x, a, r)); b.add(x)
+        if a["rota"] == "linux": self.cartao(cx, os.path.join(AQUI, "icones", "loja.png"), "Procurar na App Store", "A versão Flatpak ou Snap costuma funcionar melhor.", botao("Procurar", lambda: abrir("kairo-loja", re.split(r"[-_. ]\d", a["nome"])[0])))
+        ps, ws, obs = a["parecidos"]; self.iguais(cx, ps, ws, obs, "Feitos para o Kairo OS")
+    def copiar(self, b, a, r):
+        try:
+            with open(REG, encoding="utf-8", errors="replace") as f: t = "".join(f.readlines()[-80:])
+        except OSError: t = ""
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(f"{a['nome']} ({a['tipo']}, {r['receita']})\n{r['motivo']}\n\n{t}", -1); b.set_label("Copiado")
+
+    # ---------- arquivos compactados e pastas ----------
+    def extrair(self, a):
+        c = a["caminho"]; base = os.path.splitext(c)[0]; d = base; n = 2
+        while os.path.exists(d): d = f"{base} {n}"; n += 1
+        try: os.mkdir(d)
+        except OSError: d = os.path.join(GLib.get_home_dir(), os.path.basename(d)); os.makedirs(d, exist_ok=True)
+        self.andamento("Extraindo", os.path.basename(c)); self.passo("Extraindo", d.replace(GLib.get_home_dir() + "/", "")); self.ab = "extraindo"
+        def fim(ok, log):
+            self.ab = None
+            if not ok and not os.listdir(d): os.rmdir(d); self.resultado(a, {"funcionou": False, "motivo": "Não foi possível extrair. O arquivo pode estar incompleto ou ter senha.", "receita": "normal", "novos": [], "tentou": False}, False); return
+            self.programas(d, a["nome"])
+        executar([shutil.which("bsdtar") or "tar", "-xf", c, "-C", d], lambda *_: None, fim)
+    def programas(self, d, nome):
+        """Os programas de uma pasta, o principal primeiro."""
+        if self.jogo_linux(d): return
+        l = []
+        for p, ds, fs in os.walk(d):
+            if p[len(d):].count("/") > 4: ds.clear()
+            for f in fs:
+                if not re.search(r"\.(exe|msi|appimage|deb|jar)$", f, re.I): continue
+                c = os.path.join(p, f); s = an.simples(f); ruim = bool(re.search(r"unins|redist|vc_?red|dxsetup|dotnet|crash|helper|update|report|directx|physx|oalinst", f, re.I))
+                try: l.append((ruim, not (s.split()[0] in an.simples(nome) or re.match(r"set-?up|autorun|instal", f, re.I)), p.count("/"), -os.path.getsize(c), c))
+                except (OSError, IndexError): pass
+        l.sort(); cx = self.tela(nome, "Escolha o programa principal. O primeiro é o mais provável." if l else "Não encontrei nenhum programa aqui.")
+        for x in l[:12]: self.cartao(cx, ["application-x-executable"], os.path.basename(x[4]), os.path.dirname(x[4])[len(d):].strip("/"), botao("Escolher", lambda c=x[4]: self.arquivo(c), *(["principal"] if x is l[0] else [])))
+        h = Gtk.Box(spacing=10); cx.pack_start(h, False, False, 0); h.add(botao("Abrir a pasta", lambda: abrir("kairo-arquivos", d)))
+
+    # ---------- pelo nome ----------
+    def procurar(self, nome):
+        cx = self.tela(nome, "Veja a melhor forma de usar no Kairo OS."); vez = self.vez; ps, ws, obs = an.parecidos(nome); trava = an.bloqueado(nome)
+        if trava: c = classe(Gtk.Box(orientation=1, spacing=8), "cartao"); cx.pack_start(c, False, False, 0); self.linha(c, False, f"Usa o antitrapaça {trava}, que não aceita outros sistemas"); self.linha(c, True, "Se o jogo existir em um serviço de jogos na nuvem, ele abre no Kairo Internet")
+        self.iguais(cx, ps, ws, obs, "Feitos para o Kairo OS"); cx.pack_start(rot("Jogos na Steam", "subtitulo", margin_top=8), False, False, 0); esp = Gtk.Box(spacing=12); esp.add(Gtk.Spinner(active=True)); esp.add(rot("Procurando...", "suave")); cx.pack_start(esp, False, False, 0)
+        def chegou(l, erro):
+            if vez != self.vez: return False
+            esp.destroy()
+            if erro: cx.pack_start(rot("Não foi possível procurar na Steam. Verifique a internet.", "suave", wrap=True), False, False, 0)
+            elif not l: cx.pack_start(rot("Nenhum jogo com este nome.", "suave"), False, False, 0)
+            else:
+                cx.pack_start(rot("Notas de quem joga no Linux com o Proton, o mesmo recurso que a Steam usa aqui. No Kairo pode variar.", "suave", wrap=True, max_width_chars=90), False, False, 0)
+                if velho: self.linha(cx, False, "A placa de vídeo deste computador não tem o Vulkan que os jogos novos pedem. Jogos mais antigos e leves têm mais chance.")
+            for i, n, nv, t in l: self.cartao(cx, ["steam", "applications-games"], n, t, rot(SELO[nv][0], "selo", SELO[nv][1], valign=Gtk.Align.CENTER), *([botao("Instalar", lambda i=i: abrir("kairo-steam", f"steam://install/{i}"), "principal")] if nv else []))
+            cx.pack_start(rot("É um programa do Windows? Baixe o instalador e arraste para esta janela.", "suave", wrap=True, margin_top=8), False, False, 0); cx.show_all(); return False
+        velho = False
+        def fio():
+            nonlocal velho
+            try: velho = an.video_antigo(); l, e = an.jogos(nome), False
+            except (OSError, ValueError, KeyError, TypeError): l, e = [], True
+            GLib.idle_add(chegou, l, e)
+        threading.Thread(target=fio, daemon=True).start()
+    def sair(self, *_):
+        if isinstance(self.ab, Abertura): self.ab.parar(); return False
+        if not self.ab: return False
+        avisar("Aguarde o fim da instalação.", "Fechar agora poderia deixar a instalação pela metade.", self); return True
+
+if __name__ == "__main__":
+    GLib.set_prgname("kairo-compativel"); estilo(); a = sys.argv[1:]; j = Assistente(a[0] if a and os.path.exists(a[0]) else None); a and not os.path.exists(a[0]) and j.procurar(" ".join(a)); j.direto or j.mostrar()
+    GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()

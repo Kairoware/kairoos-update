@@ -1,0 +1,44 @@
+#!/bin/sh
+# Aplica o nome e a aparência do Kairo OS no boot, no login em texto e no terminal. $1 = pasta do sistema (vazio = o atual)
+R=${1:-}
+sysrc -f "$R/boot/loader.conf" autoboot_delay=-1 loader_brand=kairo loader_logo=none loader_menu_title="Kairo OS" boot_mute=YES \
+	splash=/boot/images/kairo.png shutdown_splash=/boot/images/kairo-sair.png >/dev/null || exit 1
+# Mantém a resolução que o usuário já escolheu
+grep -q '^efi_max_resolution' "$R/boot/loader.conf" || sysrc -f "$R/boot/loader.conf" efi_max_resolution=1280x800 >/dev/null || exit 1
+sed -i '' 's|im=\\r\\n%s/%m (%h) (%t)|im=\\r\\nKairo OS (%h) (%t)|' "$R/etc/gettytab"
+grep -q 'desenvolvimento' "$R/etc/motd.template" 2>/dev/null || printf 'Bem-vindo ao Kairo OS. Digite "help" para ver os comandos.\n\n' > "$R/etc/motd.template"
+sed -i '' 's|FreeBSD em /usr/src|codigo da base em /usr/src|' "$R/etc/motd.template"
+# Não esperar o USB ao desligar: no VirtualBox isso leva mais de dez segundos
+# (o sysrc não aceita nomes com ponto)
+grep -q '^hw\.usb\.no_shutdown_wait' "$R/boot/loader.conf" || echo 'hw.usb.no_shutdown_wait="1"' >> "$R/boot/loader.conf"
+[ -n "$R" ] || sysctl hw.usb.no_shutdown_wait=1 >/dev/null
+[ -n "$R" ] || [ "$(kenv -q smbios.system.product)" != VirtualBox ] || sysctl hw.efi.poweroff=0 >/dev/null	# a cada início: rc.d/kairo_drivers
+# Nada escreve por cima da logo: os avisos já ficam em /var/log/messages e o login em texto começa no segundo terminal (Ctrl+Alt+F2)
+sed -i '' '/^\*\.err;.*\/dev\/console/s/^/#/' "$R/etc/syslog.conf"
+sed -i '' '/^ttyv0[[:space:]]/s/[[:space:]]on\(ifexists\)\{0,1\}[[:space:]]/ off /' "$R/etc/ttys"
+# O pacote da tela de entrada padrão escreve o próprio nome no arquivo principal do lightdm, que vence os da pasta lightdm.conf.d
+L="$R/usr/local/etc/lightdm/lightdm.conf"
+[ ! -f "$L" ] || sed -i '' 's/^[[:space:]]*greeter-session[[:space:]]*=.*/greeter-session=kairo-login/' "$L"
+# Ponteiros do mouse, com os de carregamento animados. Só refaz quando mudam
+kairo-python "$R/usr/local/share/kairo/kairo_ponteiro.py" "$R/usr/local/share/icons" || echo "aviso: os ponteiros do mouse não foram gerados."
+kairo-python "$R/usr/local/share/kairo/kairo_icones.py" "$R/usr/local/share/icons" || echo "aviso: os ícones das pastas não foram gerados."
+# O Chromium do sistema se chama Kairo Internet
+[ ! -d "$R/usr/local/share/chromium" ] || kairo-python "$R/usr/local/share/kairo/kairo_marca_internet.py" "$R"
+[ -n "$R" ] || cp /usr/local/share/kairo/os-release /var/run/os-release
+# Primeira linha que o carregador escreve na tela. Troca por um texto do mesmo tamanho; se algo não bater, não mexe
+[ -n "$R" ] || kairo-python - /boot/loader.efi /boot/efi/EFI/BOOT/BOOTX64.EFI /boot/efi/EFI/freebsd/loader.efi <<'P'
+import os, sys
+de = b"FreeBSD/amd64 EFI loader"; para = b"Kairo OS".ljust(len(de))
+for f in filter(os.path.exists, sys.argv[1:]):
+    try:
+        d = open(f, "rb").read()
+        if d[:2] != b"MZ" or d.count(de) != 1: continue
+        n = d.replace(de, para); assert len(n) == len(d)
+        if not os.path.exists(f + ".bak"): open(f + ".bak", "wb").write(d)
+        with open(f, "r+b") as g: g.seek(d.index(de)); g.write(para); g.flush(); os.fsync(g.fileno())
+        assert open(f, "rb").read() == n
+    except (OSError, AssertionError) as e: print(f"aviso: {f}: {e}")
+P
+# Tipos de arquivo que o Kairo acrescenta (.xapk, .apks, .apkm)
+[ ! -d "$R/usr/local/share/mime/packages" ] || ! command -v update-mime-database >/dev/null || update-mime-database "$R/usr/local/share/mime" >/dev/null 2>&1
+exit 0

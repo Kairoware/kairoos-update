@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""Programas em Flatpak (Flathub) e Snap (Snap Store) no Kairo OS.
+
+Os programas oficiais "flatpak" e "snapd" dependem de recursos do núcleo Linux que o Kairo não tem.
+Aqui os pacotes são baixados das lojas oficiais, conferidos e abertos pela camada Linux, cada um na sua pasta raiz.
+Isso troca as bibliotecas, mas NÃO isola o programa: ele enxerga a pasta pessoal, como um .deb.
+
+Como administrador:  instalar flatpak|snap NOME | remover flatpak|snap NOME | atualizar | lancar flatpak|snap NOME ...
+Como usuário:        buscar TEXTO | listar | abrir flatpak|snap NOME [argumentos]"""
+import base64, concurrent.futures, configparser, contextlib, fcntl, glob, gzip, hashlib, http.client, json, lzma, os, pwd, re, shlex, shutil, stat, struct, subprocess, sys, tempfile, threading, urllib.error, urllib.parse, urllib.request, zlib
+
+CX = os.path.realpath("/compat/kairo")  # /compat costuma ser um atalho; as montagens aparecem com o caminho real
+#                      # flatpak/ e snap/ guardam os pacotes; raiz/ é onde cada programa roda
+FLATHUB, FLATHUB_API, SNAP_API = "https://dl.flathub.org/repo", "https://flathub.org/api/v2", "https://api.snapcraft.io/v2/snaps"
+ATALHOS, AGENTE = "/usr/local/share/applications", "KairoOS-pacotes/1"
+IDIOMAS = ("pt", "es")                    # traduções baixadas (inglês já vem)
+class Falha(Exception): pass
+
+# ---------- utilidades ----------
+def passo(n, t): print(f"@{int(n)} {t}", flush=True)
+def aviso(t): print("AVISO: " + t, flush=True)
+def id_flatpak(s):
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+){2,}", s or "") or len(s) > 255: raise Falha(f"identificador inválido: {s}. Exemplo: org.gnome.Calculator")
+    return s
+def id_ramo(s):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", s or ""): raise Falha(f"versão inválida: {s}")
+    return s
+def id_snap(s):
+    if not re.fullmatch(r"[a-z0-9-]*[a-z][a-z0-9-]*", s or "") or len(s) > 40: raise Falha(f"nome de snap inválido: {s}")
+    return s
+def pedir(url, cab=None, dados=None, prazo=60):
+    for n in range(4):
+        try: return urllib.request.urlopen(urllib.request.Request(url, dados, {"User-Agent": AGENTE, **(cab or {})}), timeout=prazo)
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or n == 3: raise
+        except (OSError, http.client.HTTPException) as e:
+            if n == 3: raise Falha("sem acesso à loja. Verifique a internet.") from e
+def baixar(url, destino, tam, conferir, de, ate, texto):
+    """Baixa um arquivo grande mostrando o andamento. conferir = (algoritmo, valor esperado)."""
+    h = hashlib.new(conferir[0]); feito = 0; ult = -1
+    with pedir(url) as r, open(destino, "wb") as f:
+        while b := r.read(1 << 18):
+            f.write(b); h.update(b); feito += len(b); p = de + (ate - de) * min(1, feito / max(1, tam))
+            if int(p) != ult: ult = int(p); passo(p, texto)
+    if h.hexdigest() != conferir[1]: raise Falha("o arquivo baixado veio danificado. Tente de novo.")
+def ini(texto):
+    c = configparser.RawConfigParser(strict=False, delimiters=("=",), comment_prefixes=("#",), interpolation=None); c.optionxform = str
+    try: c.read_string(texto)
+    except configparser.Error as e: raise Falha("pacote com identificação inválida.") from e
+    return {s: dict(c[s]) for s in c.sections()}
+def lista(s): return [x for x in (s or "").split(";") if x]
+def ler_json(p):
+    try:
+        with open(p, encoding="utf-8") as f: return json.load(f)
+    except (OSError, ValueError): return {}
+def gravar(p, t):
+    with open(p, "w", encoding="utf-8") as f: f.write(t)
+def espaco(b):
+    livre = shutil.disk_usage(CX).free
+    if livre < b * 1.1 + 200e6: raise Falha(f"falta espaço em disco: são precisos {b/1e9:.1f} GB e há {livre/1e9:.1f} GB livres.".replace(".", ",", 1))
+def apagar(p):
+    """Apaga uma pasta de CX sem nunca entrar em outra coisa montada ali dentro."""
+    if not p.startswith(CX + "/") or ".." in p.split("/"): raise Falha("caminho recusado: " + p)
+    if not os.path.lexists(p): return
+    if any(m == p or m.startswith(p + "/") for m in montados()): raise Falha("o programa está aberto. Feche-o e tente de novo.")
+    disco = os.lstat(p).st_dev
+    def ir(d):
+        with os.scandir(d) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False):
+                    if e.stat(follow_symlinks=False).st_dev != disco: raise Falha("há outro disco montado em " + e.path)
+                    ir(e.path)
+                else: os.unlink(e.path)
+        os.rmdir(d)
+    ir(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+def sanear(pasta):
+    """Tira permissões especiais e dispositivos do que veio no pacote."""
+    for d, ds, fs in os.walk(pasta):
+        for n in ds + fs:
+            p = os.path.join(d, n); m = os.lstat(p).st_mode
+            if stat.S_ISLNK(m): continue
+            if not (stat.S_ISREG(m) or stat.S_ISDIR(m)): os.unlink(p); continue
+            novo = stat.S_IMODE(m) & 0o755 | (0o755 if stat.S_ISDIR(m) else 0o444)
+            if novo != stat.S_IMODE(m): os.chmod(p, novo)
+def seguro(raiz, rel):
+    """Caminho dentro de raiz, criando as pastas que faltam. Recusa se algum pedaço for um atalho para fora dela."""
+    partes = [x for x in rel.split("/") if x and x != "."]
+    if not partes or ".." in partes: raise Falha("caminho recusado: " + rel)
+    p = raiz
+    for x in partes[:-1]:
+        p = os.path.join(p, x)
+        if os.path.islink(p):
+            r = os.readlink(p); r = os.path.normpath(raiz + r if r.startswith("/") else os.path.join(os.path.dirname(p), r))
+            if not (r + "/").startswith(raiz + "/") or not os.path.isdir(r) or os.path.realpath(r) != r: raise Falha("caminho recusado: " + rel)
+            p = r
+        elif not os.path.isdir(p): os.mkdir(p, 0o755)
+    return os.path.join(p, partes[-1])
+def pasta(raiz, rel):
+    p = seguro(raiz, rel)
+    if os.path.islink(p) or (os.path.lexists(p) and not os.path.isdir(p)): os.unlink(p)
+    if not os.path.isdir(p): os.mkdir(p, 0o755)
+    return p
+def escrever(raiz, rel, texto):
+    p = seguro(raiz, rel); t = p + ".kairo-novo"
+    with contextlib.suppress(FileNotFoundError): os.unlink(t)
+    gravar(t, texto); os.chmod(t, 0o644); os.rename(t, p)
+def ligar(raiz, rel, alvo):
+    p = seguro(raiz, rel)
+    if os.path.isdir(p) and not os.path.islink(p): apagar(p)
+    elif os.path.lexists(p): os.unlink(p)
+    os.symlink(alvo, p)
+@contextlib.contextmanager
+def trava():
+    os.makedirs(CX, 0o755, exist_ok=True)
+    with open(CX + "/.trava", "w") as f: fcntl.flock(f, fcntl.LOCK_EX); yield
+@contextlib.contextmanager
+def temporaria():
+    t = tempfile.mkdtemp(prefix=".tmp-", dir=CX); os.chmod(t, 0o755)
+    try: yield t
+    finally: apagar(t)
+
+# ---------- montagens ----------
+def montados():
+    """Pastas onde há algo montado. Sem essa lista nada é apagado: a pasta pessoal fica montada dentro da raiz dos programas."""
+    r = [c[1] for l in subprocess.run(["mount", "-p"], capture_output=True, text=True).stdout.splitlines() if len(c := l.split()) > 2]
+    if "/" not in r: raise Falha("não foi possível ler a lista de discos.")
+    return r
+def montar(tipo, origem, destino, *op): subprocess.run(["mount", "-t", tipo, *(["-o", ",".join(op)] if op else []), origem, destino], check=True, capture_output=True)
+def desmontar(raiz):
+    for m in sorted((m for m in montados() if m.startswith(raiz + "/")), key=len, reverse=True):
+        if subprocess.run(["umount", m], capture_output=True).returncode: raise Falha("o programa está aberto. Feche-o e tente de novo.")
+
+# ---------- leitor de YAML (só o que o snap.yaml usa) ----------
+def yaml(texto):
+    ls = [l.rstrip("\n") for l in texto.split("\n")]; i = 0
+    def recuo(l): return len(l) - len(l.lstrip(" "))
+    def util():
+        nonlocal i
+        while i < len(ls) and (not ls[i].strip() or ls[i].lstrip().startswith("#") or ls[i].rstrip() in ("---", "...")): i += 1
+        return i < len(ls)
+    def flui(s, p=0):
+        def pula(p):
+            while p < len(s) and s[p] in " \t": p += 1
+            return p
+        p = pula(p)
+        if s[p] in "[{":
+            mapa = s[p] == "{"; r = {} if mapa else []; p = pula(p + 1)
+            while s[p] not in "]}":
+                v, p = flui(s, p); p = pula(p)
+                if mapa:
+                    if s[p] == ":": x, p = flui(s, p + 1); r[v] = x
+                    else: r[v] = None
+                else: r.append(v)
+                p = pula(p)
+                if s[p] == ",": p = pula(p + 1)
+            return r, p + 1
+        if s[p] in "\"'": return aspas(s, p)
+        q = p
+        while q < len(s) and s[q] not in ",]}" and not (s[q] == ":" and (q + 1 == len(s) or s[q + 1] in " ,]}")): q += 1
+        return simples(s[p:q].strip()), q
+    def aspas(s, p):
+        c = s[p]; r = []; p += 1; esc = {"n": "\n", "t": "\t", "0": "\0", "e": "\x1b", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+        while True:
+            if c == "'" and s[p] == "'":
+                if s[p + 1:p + 2] == "'": r.append("'"); p += 2; continue
+                return "".join(r), p + 1
+            if c == '"' and s[p] == '"': return "".join(r), p + 1
+            if c == '"' and s[p] == "\\":
+                x = s[p + 1]
+                if x in "xuU": n = {"x": 2, "u": 4, "U": 8}[x]; r.append(chr(int(s[p + 2:p + 2 + n], 16))); p += 2 + n
+                else: r.append(esc.get(x, x)); p += 2
+                continue
+            r.append(s[p]); p += 1
+    def simples(s): return None if s in ("", "~", "null") else s
+    def fecha(s):
+        try: return flui(s)
+        except IndexError: return None
+    def valor(resto, ind):
+        """Valor depois de "chave:" ou "- ". ind = recuo do dono."""
+        nonlocal i
+        resto = resto.strip(); resto = "" if resto.startswith("#") else resto
+        if resto[:1] in ("|", ">"):
+            dobra = resto[0] == ">"; fim = "-" if "-" in resto else "+" if "+" in resto else ""; b = []; n = re.search(r"\d", resto); base = ind + int(n[0]) if n else None
+            while i < len(ls):
+                l = ls[i]
+                if l.strip():
+                    if base is None and recuo(l) > ind: base = recuo(l)
+                    if base is None or recuo(l) < base: break
+                b.append(l[base:] if base is not None else ""); i += 1
+            v = 0
+            while b and not b[-1].strip(): b.pop(); v += 1
+            t = "\n".join(b)
+            if dobra: t = re.sub(r"(?<!\n)\n(?![\n ])", " ", t); t = re.sub(r"\n(\n+)", r"\1", t)
+            return t + ("" if fim == "-" or not b else "\n" * (1 + v) if fim == "+" else "\n")
+        if resto[:1] in tuple("[{\"'"):
+            r = fecha(resto)
+            while r is None:
+                if i >= len(ls): raise Falha("pacote com identificação inválida.")
+                l = ls[i].strip(); i += 1
+                if not l: resto = resto.rstrip(" ") + "\n"
+                elif resto[:1] != "'" and (len(resto) - len(resto.rstrip("\\"))) % 2: resto = resto[:-1] + l
+                else: resto += l if resto.endswith("\n") else " " + l
+                r = fecha(resto)
+            return r[0]
+        if resto:
+            resto = re.split(r"\s+#", resto)[0]; vazias = 0
+            while i < len(ls) and (not ls[i].strip() or recuo(ls[i]) > ind):
+                l = ls[i].strip(); i += 1
+                if not l: vazias += 1; continue
+                resto += "\n" * vazias + l if vazias else " " + l; vazias = 0
+            return simples(resto)
+        if not util(): return None
+        r = recuo(ls[i])
+        if r > ind or (r == ind and re.match(r"-( |$)", ls[i].lstrip())): return bloco(r)
+        return None
+    def bloco(ind):
+        nonlocal i
+        if re.match(r"-( |$)", ls[i][ind:]):
+            r = []
+            while util() and recuo(ls[i]) == ind and re.match(r"-( |$)", ls[i][ind:]):
+                resto = ls[i][ind + 1:]; d = len(resto) - len(resto.lstrip(" "))
+                if re.match(r"-( |$)", resto.strip()) or re.match(r"(\"[^\"]*\"|'[^']*'|[^\s\[{\"'#|>][^#]*?):( |$)", resto.strip()): ls[i] = " " * (ind + 1 + d) + resto.strip(); r.append(bloco(ind + 1 + d))
+                else: i += 1; r.append(valor(resto, ind))
+            return r
+        r = {}
+        while util() and recuo(ls[i]) == ind:
+            l = ls[i][ind:]
+            if l[0] in "\"'": k, p = aspas(l, 0); m = re.match(r"\s*:(.*)", l[p:]); resto = m[1] if m else None
+            else: m = re.match(r"(.*?):(?: (.*)|$)", l); k, resto = (m[1].strip(), m[2] or "") if m else (None, None)
+            if resto is None: raise Falha("pacote com identificação inválida.")
+            i += 1; r[k] = valor(resto, ind)
+        return r
+    if not util(): return {}
+    r = valor(ls[(i := i + 1) - 1], -1) if ls[i][:1] in ("{", "[") else bloco(recuo(ls[i]))
+    if util(): raise Falha("pacote com identificação inválida.")
+    return r
+
+# ---------- repositório do Flathub ----------
+def variante(tipo, b):
+    from gi.repository import GLib
+    return GLib.Variant.new_from_bytes(GLib.VariantType.new(tipo), GLib.Bytes.new(b), False)
+def bruto(v): return v.get_data_as_bytes().get_data() or b""
+COMMIT, ARVORE, META, CABECA = "(a{sv}aya(say)sstayay)", "(a(say)a(sayay))", "(uuua(ayay))", "(uuuusa(ayay))"
+troca = lambda n: struct.unpack("<I", struct.pack(">I", n))[0]
+
+class Repo:
+    """Baixa conteúdo do Flathub conferindo cada pedaço pela sua soma sha256."""
+    def __init__(self, url=None): self.url, self.resumo, self.local, self.vars = url or FLATHUB, None, threading.local(), {}
+    def pegar(self, rel, limite=1 << 30):
+        u = urllib.parse.urlsplit(self.url + "/" + rel); C = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        for n in range(5):
+            try:
+                c = getattr(self.local, "c", None)
+                if c is None: c = self.local.c = C(u.netloc, timeout=60)
+                c.request("GET", u.path, headers={"User-Agent": AGENTE}); r = c.getresponse()
+                if r.status in (301, 302, 307, 308): r.read(); return pedir(r.headers["Location"]).read(limite)
+                b = r.read()
+                if r.status in (403, 404): return None
+                if r.status == 200: return b
+            except (OSError, http.client.HTTPException): pass
+            with contextlib.suppress(Exception): self.local.c.close()
+            self.local.c = None
+        raise Falha("a internet caiu durante o download. Tente de novo.")
+    def ref(self, ref):
+        """Código da versão atual de um pacote, ou None."""
+        if self.resumo is None:
+            b = self.pegar("summary.idx"); s = None
+            if b:
+                d = variante("(a{s(ayaaya{sv})}a{sv})", b).get_child_value(0)
+                for i in range(d.n_children()):
+                    e = d.get_child_value(i)
+                    if e.get_child_value(0).get_string() == "x86_64":
+                        h = bruto(e.get_child_value(1).get_child_value(0)).hex(); z = self.pegar(f"summaries/{h}.gz")
+                        if z:
+                            s = gzip.decompress(z)
+                            if hashlib.sha256(s).hexdigest() != h: raise Falha("a lista do Flathub veio danificada. Tente de novo.")
+            s = s or self.pegar("summary")
+            if not s: raise Falha("sem acesso ao Flathub. Verifique a internet.")
+            self.resumo = variante("(a(s(taya{sv}))a{sv})", s).get_child_value(0)
+        a, b = 0, self.resumo.n_children()          # a lista vem em ordem alfabética
+        while a < b:
+            m = (a + b) // 2; e = self.resumo.get_child_value(m); k = e.get_child_value(0).get_string().encode()
+            if k == ref.encode(): return bruto(e.get_child_value(1).get_child_value(1)).hex()
+            if k < ref.encode(): a = m + 1
+            else: b = m
+        return None
+    def meta(self, tipo, soma):
+        if (tipo, soma) not in self.vars:
+            b = self.pegar(f"objects/{soma[:2]}/{soma[2:]}.{tipo}")
+            if b is None or hashlib.sha256(b).hexdigest() != soma: raise Falha("parte do pacote veio danificada. Tente de novo.")
+            self.vars[tipo, soma] = b
+        return self.vars[tipo, soma]
+    def commit(self, soma): return variante(COMMIT, self.meta("commit", soma))
+
+    @staticmethod
+    def guardar(obj, soma, uid, gid, modo, alvo, xattrs, conteudo):
+        from gi.repository import GLib
+        cab = GLib.Variant("(uuuusa(ayay))", (troca(uid), troca(gid), troca(modo), 0, alvo, xattrs)); c = cab.get_data_as_bytes().get_data()
+        h = hashlib.sha256(struct.pack(">II", len(c), 0) + c); h.update(conteudo)
+        if h.hexdigest() != soma: raise Falha("parte do pacote veio danificada. Tente de novo.")
+        p = os.path.join(obj, soma)
+        if stat.S_ISLNK(modo): os.symlink(alvo, p); return
+        t = f"{p}.{threading.get_ident()}"
+        with open(t, "wb") as f: f.write(conteudo)
+        os.chmod(t, modo & 0o755 | 0o444); os.rename(t, p)
+    def arquivo(self, obj, soma):
+        if os.path.lexists(os.path.join(obj, soma)): return
+        b = self.pegar(f"objects/{soma[:2]}/{soma[2:]}.filez")
+        if b is None: raise Falha("o Flathub não tem uma parte deste pacote. Tente mais tarde.")
+        n = struct.unpack(">I", b[:4])[0]; v = variante("(tuuuusa(ayay))", b[8:8 + n]).unpack()
+        self.guardar(obj, soma, troca(v[1]), troca(v[2]), troca(v[3]), v[5], v[6], zlib.decompress(b[8 + n:], -15) if len(b) > 8 + n else b"")
+    def delta(self, obj, soma, de, ate, texto):
+        """Pacote inteiro em poucos arquivos grandes. Devolve False se o servidor não tiver."""
+        n = base64.b64encode(bytes.fromhex(soma)).decode().rstrip("=").replace("/", "_"); base = f"deltas/{n[:2]}/{n[2:]}/"; sb = self.pegar(base + "superblock")
+        if not sb: return False
+        v = variante("(a{sv}tayay" + COMMIT + "aya(uayttay)a(yaytt))", sb); com = bruto(v.get_child_value(4))
+        if hashlib.sha256(com).hexdigest() != soma: return False
+        self.vars["commit", soma] = com; md = v.get_child_value(0).unpack(); partes = v.get_child_value(6); total = partes.n_children()
+        for k in range(total):
+            passo(de + (ate - de) * k / max(1, total), texto); e = partes.get_child_value(k); b = bytes(md[base + str(k)]) if base + str(k) in md else self.pegar(base + str(k))
+            if b is None or hashlib.sha256(b).digest() != bruto(e.get_child_value(1)): return False
+            if b[:1] == b"x": corpo = lzma.decompress(b[1:])
+            elif b[:1] == b"\0": corpo = b[1:]
+            else: return False
+            if not self.executar(obj, bruto(e.get_child_value(4)), variante("(a(uuu)aa(ayay)ayay)", corpo)): return False
+        fb = v.get_child_value(7)
+        for t, s in [(e.get_child_value(0).get_byte(), bruto(e.get_child_value(1)).hex()) for e in map(fb.get_child_value, range(fb.n_children()))]:
+            if t == 1: self.arquivo(obj, s)
+        return True
+    def executar(self, obj, lst, corpo):
+        modos = [tuple(map(troca, m)) for m in corpo.get_child_value(0).unpack()]; xs = corpo.get_child_value(1).unpack(); dados = bruto(corpo.get_child_value(2)); ops = bruto(corpo.get_child_value(3)); i = n = 0; aberto = None
+        def num():
+            nonlocal i; r = d = 0
+            while True:
+                b = ops[i]; i += 1; r |= (b & 127) << d; d += 7
+                if not b & 128: return r
+        def fechar(tipo, soma, m, x, c):
+            if tipo == 1: u, g, modo = modos[m]; lnk = stat.S_ISLNK(modo); self.guardar(obj, soma, u, g, modo, c.decode() if lnk else "", xs[x], b"" if lnk else c)
+            elif hashlib.sha256(c).hexdigest() != soma: raise Falha("parte do pacote veio danificada. Tente de novo.")
+            else: self.vars[{2: "dirtree", 3: "dirmeta", 4: "commit"}[tipo], soma] = c
+        while i < len(ops):
+            op = chr(ops[i]); i += 1; tipo = lst[n * 33] if n * 33 < len(lst) else 0; soma = lst[n * 33 + 1:n * 33 + 33].hex()
+            if op == "S":
+                m = x = 0
+                if tipo == 1: m, x = num(), num()
+                t, o = num(), num(); fechar(tipo, soma, m, x, dados[o:o + t]); n += 1
+            elif op == "o": aberto = (num(), num(), num(), bytearray())
+            elif op == "w": t, o = num(), num(); aberto[3].extend(dados[o:o + t])
+            elif op == "c": fechar(tipo, soma, aberto[0], aberto[1], bytes(aberto[3])); aberto = None; n += 1
+            else: return False
+        return True
+
+    def puxar(self, soma, destino, de, ate, texto, so=None):
+        """Monta em destino a pasta do pacote. so = lista de subpastas (traduções), para não baixar todas."""
+        with temporaria() as obj:
+            passo(de, texto); completo = so is None and self.delta(obj, soma, de, ate, texto)
+            c = self.commit(soma); raiz = bruto(c.get_child_value(6)).hex(); arqs, pastas = [], []; fio = concurrent.futures.ThreadPoolExecutor(12)
+            quer = lambda r: so is None or any(r == s or r.startswith(s + "/") or s.startswith(r + "/") for s in so)
+            nivel = [("", raiz)]
+            while nivel:           # um andar de pastas por vez, em paralelo
+                prox = []
+                for (r, _), b in zip(nivel, list(fio.map(lambda x: self.meta("dirtree", x[1]), nivel))):
+                    pastas.append(r); v = variante(ARVORE, b); fs, ds = v.get_child_value(0), v.get_child_value(1)
+                    for lst, eh in ((fs, False), (ds, True)):
+                        for k in range(lst.n_children()):
+                            e = lst.get_child_value(k); nome = e.get_child_value(0).get_string()
+                            if not nome or nome in (".", "..") or "/" in nome: raise Falha("pacote com conteúdo inválido.")
+                            rel = f"{r}/{nome}" if r else nome; s = bruto(e.get_child_value(1)).hex()
+                            if eh: quer(rel) and prox.append((rel, s))
+                            elif so is None or not r or any(rel.startswith(x + "/") for x in so): arqs.append((rel, s))
+                nivel = prox
+            if not completo:
+                falta = sorted({s for _, s in arqs}); fut = [fio.submit(self.arquivo, obj, s) for s in falta]
+                try:
+                    for k, f in enumerate(concurrent.futures.as_completed(fut)):
+                        f.result()
+                        if k % 100 == 0: passo(de + (ate - de) * k / max(1, len(fut)), texto)
+                except BaseException: fio.shutdown(cancel_futures=True); raise
+            fio.shutdown(); os.mkdir(destino, 0o755)
+            for r in pastas[1:]: os.mkdir(os.path.join(destino, r), 0o755)
+            for r, s in arqs:
+                o, d = os.path.join(obj, s), os.path.join(destino, r)
+                os.symlink(os.readlink(o), d) if os.path.islink(o) else os.link(o, d)
+        return c
+
+# ---------- Flatpak ----------
+FP = lambda *p: os.path.join(CX, "flatpak", *p)
+def partes_ref(r):
+    p = (r or "").split("/")
+    if len(p) != 3 or p[1] != "x86_64": raise Falha("este programa não tem versão para este computador.")
+    return id_flatpak(p[0]), id_ramo(p[2])
+def trocar(novo, final):
+    """Põe a versão nova no lugar da antiga."""
+    os.makedirs(os.path.dirname(final), 0o755, exist_ok=True); velho = final + ".velho"; apagar(velho)
+    if os.path.lexists(final): os.rename(final, velho)
+    os.rename(novo, final); apagar(velho)
+def extensao(repo, meta, ramo_dono, base, arqs, de, ate):
+    """Traduções e vídeo: ficam dentro da própria pasta do pacote (arqs)."""
+    for sec, op in meta.items():
+        if not sec.startswith("Extension "): continue
+        nome = sec[10:].split("@")[0]; video = nome.endswith(".GL") and op.get("subdirectories") == "true"          # o vídeo vem marcado como "não baixar sozinho": lá, quem escolhe o driver é o próprio Flatpak
+        if not video and (op.get("no-autodownload") == "true" or "download-if" in op or "extra-data" in op): continue
+        dirt = op.get("directory", ""); ramos = lista(op.get("versions")) or [op.get("version") or ramo_dono]; so = None
+        if nome.endswith(".Locale"): so = ["files/" + x for x in IDIOMAS]
+        elif video: nome += ".default"; dirt += "/default"
+        else: continue
+        for r in ramos:
+            s = repo.ref(f"runtime/{nome}/x86_64/{r}")
+            if not s: continue
+            with temporaria() as t:
+                repo.puxar(s, t + "/x", de, ate, "Baixando traduções" if so else "Baixando suporte a vídeo", so); origem = t + "/x/files"
+                if not os.path.isdir(origem): break
+                alvo = seguro(arqs, dirt)
+                if so:
+                    pasta(arqs, dirt)
+                    for l in os.listdir(origem):
+                        d = os.path.join(alvo, l); os.path.lexists(d) and apagar(d); os.rename(os.path.join(origem, l), d)
+                else:
+                    if os.path.lexists(alvo): apagar(alvo)
+                    os.rename(origem, alvo)
+                    for m in lista(op.get("merge-dirs")):          # pastas que o sistema de vídeo procura num só lugar
+                        d = os.path.join(alvo, m)
+                        if os.path.isdir(d) and os.path.realpath(d).startswith(alvo):
+                            j = pasta(arqs, op["directory"] + "/" + m)
+                            for f in os.listdir(d): l = os.path.join(j, f); os.path.lexists(l) and os.unlink(l); os.symlink(os.path.relpath(os.path.join(d, f), j), l)
+            break
+def sem_video(p):
+    """A base foi instalada sem o driver de vídeo? Até a 0.35 ele era pulado."""
+    try: m = ini(open(p + "/metadata", encoding="utf-8").read())
+    except (OSError, UnicodeDecodeError, Falha): return False
+    return any(s.endswith(".GL") and s.startswith("Extension ") and op.get("directory") and op.get("subdirectories") == "true" and not os.path.isdir(os.path.join(p, "files", op["directory"], "default")) for s, op in m.items())
+def runtime(repo, nome, ramo, de, ate):
+    p = FP("runtime", nome, ramo); s = repo.ref(f"runtime/{nome}/x86_64/{ramo}")
+    if not s:
+        if os.path.isdir(p): return False
+        raise Falha(f"o Flathub não tem mais a base {nome} {ramo}.")
+    if ler_json(p + "/kairo.json").get("commit") == s:
+        if not sem_video(p): return False
+        extensao(repo, {k: y for k, y in ini(open(p + "/metadata", encoding="utf-8").read()).items() if k.endswith(".GL")}, ramo, nome, p + "/files", de, ate); return True          # só o vídeo, sem baixar a base de novo
+    for a in instalados_flatpak():
+        if a.get("runtime") == [nome, ramo]: desmontar(FP_RAIZ(a["id"]))
+    with temporaria() as t:
+        repo.puxar(s, t + "/n", de, de + (ate - de) * .8, "Baixando a base dos programas"); sanear(t + "/n")
+        m = ini(open(t + "/n/metadata", encoding="utf-8").read()); extensao(repo, m, ramo, nome, t + "/n/files", de + (ate - de) * .8, ate)
+        gravar(t + "/n/kairo.json", json.dumps({"commit": s})); trocar(t + "/n", p)
+    return True
+FP_RAIZ = lambda a: os.path.join(CX, "raiz", "flatpak-" + a)
+def instalados_flatpak(): return [j for p in sorted(glob.glob(FP("app", "*", "kairo.json"))) if (j := ler_json(p))]
+def flatpak_instalar(ident, repo=None):
+    repo = repo or Repo(); ident = id_flatpak(ident); passo(4, "Procurando no Flathub"); p = FP("app", ident); ant = ler_json(p + "/kairo.json")
+    ramo = "stable"; s = repo.ref(f"app/{ident}/x86_64/{ramo}")
+    if not s: raise Falha(f"o Flathub não tem {ident} para este computador.")
+    c = repo.commit(s); m = c.get_child_value(0).lookup_value("xa.metadata", None); meta = ini(m.get_string()) if m else {}
+    rn, rr = partes_ref(meta.get("Application", {}).get("runtime")); tam = c.get_child_value(0).lookup_value("xa.installed-size", None)
+    espaco((struct.unpack("<Q", struct.pack(">Q", tam.get_uint64()))[0] if tam else 0) + (0 if os.path.isdir(FP("runtime", rn, rr)) else 1.5e9))
+    mudou = runtime(repo, rn, rr, 8, 60)
+    if ant.get("commit") == s: atalhos(); return mudou
+    desmontar(FP_RAIZ(ident))
+    with temporaria() as t:
+        n = t + "/n"; c = repo.puxar(s, n, 62, 85, "Baixando o programa"); sanear(n); meta = ini(open(n + "/metadata", encoding="utf-8").read())
+        if partes_ref(meta["Application"].get("runtime")) != (rn, rr) or not os.path.isdir(n + "/files"): raise Falha("pacote com identificação inválida.")
+        extensao(repo, meta, ramo, ident, n + "/files", 85, 90); extras(c, meta, n, rn, rr)
+        nome, _ = atalhos_flatpak(ident, n); gravar(n + "/kairo.json", json.dumps({"id": ident, "commit": s, "runtime": [rn, rr], "nome": nome})); trocar(n, p)
+    passo(96, "Criando o atalho"); atalhos(); limpar(); return True
+def extras(c, meta, n, rn, rr):
+    """Programas que o Flathub não pode redistribuir (Chrome, Spotify...): baixa do site do fabricante e monta aqui."""
+    from gi.repository import GLib
+    v = c.get_child_value(0).lookup_value("xa.extra-data-sources", None)
+    if not v or not v.n_children(): return
+    d = pasta(n, "extra-novo"); fim = pasta(n, "files/extra"); be = lambda x: struct.unpack("<Q", struct.pack(">Q", x))[0]
+    for k in range(v.n_children()):
+        e = v.get_child_value(k); nome = e.get_child_value(0).get_bytestring(); nome = nome.decode() if isinstance(nome, bytes) else bytes(nome).rstrip(b"\0").decode(); url = e.get_child_value(4).get_string()
+        if not nome or "/" in nome or nome in (".", "..") or not url.startswith(("https://", "http://")): raise Falha("pacote com conteúdo inválido.")
+        try: baixar(url, os.path.join(d, nome), be(e.get_child_value(1).get_uint64()), ("sha256", bruto(e.get_child_value(3)).hex()), 90, 94, "Baixando do fabricante")
+        except urllib.error.HTTPError as x: raise Falha("o fabricante tirou do ar o arquivo desta versão. Tente mais tarde.") from x
+        os.chmod(os.path.join(d, nome), 0o644)
+    if meta.get("Extra Data", {}).get("NoRuntime") == "true" or not os.path.isfile(n + "/files/bin/apply_extra"): os.rmdir(fim); os.rename(d, fim); return
+    # O instalador do fabricante roda numa pasta raiz provisória, com uma conta sem poderes.
+    # Os arquivos baixados ficam fora de files até o fim: o núcleo recusa montar uma pasta por cima dela mesma (EDEADLK em nullfs)
+    with temporaria() as t:
+        r = t + "/r"; os.mkdir(r, 0o755); u = pwd.getpwnam("nobody")
+        for x in os.listdir(d): os.chown(os.path.join(d, x), u.pw_uid, u.pw_gid)
+        os.chown(d, u.pw_uid, u.pw_gid); raiz_flatpak(r, FP("runtime", rn, rr, "files"))
+        for x in ("usr", "app", "app/extra", "tmp", "dev", "proc"): x != "app/extra" and pasta(r, x)
+        try:
+            montar("nullfs", FP("runtime", rn, rr, "files"), r + "/usr", "ro", "nosuid"); montar("nullfs", n + "/files", r + "/app", "ro", "nosuid"); montar("nullfs", d, r + "/app/extra", "nosuid"); montar("tmpfs", "tmpfs", r + "/tmp", "mode=1777"); montar("devfs", "devfs", r + "/dev"); montar("linprocfs", "linprocfs", r + "/proc")
+            def cair(): os.chroot(r); os.chdir("/app/extra"); os.setgroups([]); os.setgid(u.pw_gid); os.setuid(u.pw_uid)
+            x = subprocess.run(["/app/bin/apply_extra"], preexec_fn=cair, env={"PATH": "/app/bin:/usr/bin", "HOME": "/tmp", "LD_LIBRARY_PATH": "/app/lib"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+            if x.returncode: print(x.stdout.decode("utf-8", "replace")[-600:]); raise Falha("não foi possível montar este programa.")
+        except subprocess.CalledProcessError as e: raise Falha(f"não foi possível preparar o instalador do fabricante ({(e.stderr or b'').decode('utf-8', 'replace').strip()[:200]}).") from e
+        finally: desmontar(r)
+    for b, ds, fs in os.walk(d):
+        for f in [b] + [os.path.join(b, x) for x in fs + ds]: os.lchown(f, 0, 0)
+    sanear(d); os.rmdir(fim); os.rename(d, fim)
+def raiz_flatpak(r, usr):
+    for x in ("bin", "sbin", "lib", "lib32", "lib64"):
+        if os.path.lexists(os.path.join(usr, x)): ligar(r, x, "usr/" + x)
+    pasta(r, "etc")
+    for x in os.listdir(usr + "/etc") if os.path.isdir(usr + "/etc") else []:
+        if x not in ("passwd", "group", "resolv.conf", "hosts", "machine-id", "localtime"): ligar(r, "etc/" + x, "/usr/etc/" + x)
+
+# ---------- Snap ----------
+SN = lambda *p: os.path.join(CX, "snap", *p)
+SN_RAIZ = lambda n: os.path.join(CX, "raiz", "snap-" + n)
+CAB_SNAP = {"Snap-Device-Series": "16"}
+def info_snap(nome):
+    try: j = json.load(pedir(f"{SNAP_API}/info/{urllib.parse.quote(nome)}?" + urllib.parse.urlencode({"architecture": "amd64", "fields": "base,confinement,download,revision,snap-yaml,title,type,version"}), CAB_SNAP))
+    except urllib.error.HTTPError as e:
+        if e.code == 404: raise Falha(f"a Snap Store não tem {nome}.") from e
+        raise Falha("a Snap Store não respondeu. Tente mais tarde.") from e
+    cs = [c for c in j.get("channel-map", []) if c["channel"].get("architecture") in ("amd64", "all", None) and c["channel"].get("risk") == "stable"]
+    if not cs: raise Falha(f"{nome} não tem versão estável para este computador.")
+    c = next((c for c in cs if c["channel"].get("track") == (j.get("default-track") or "latest")), cs[0]); c["titulo"] = j.get("snap", {}).get("title") or nome; return c
+def snap_meta(nome): return ler_json(SN(nome, "kairo.json"))
+def abrir_squash(arq, destino):
+    r = subprocess.run(["unsquashfs", "-no-progress", "-no-xattrs", "-d", destino, arq], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if r.returncode or not os.path.isfile(destino + "/meta/snap.yaml"): print(r.stdout.decode("utf-8", "replace")[-600:]); raise Falha("não foi possível abrir o pacote.")
+    os.chmod(destino, 0o755); sanear(destino)
+def snap_por(nome, de, ate, arquivo=None, titulo=None):
+    """Baixa e abre um snap. Devolve True se mudou."""
+    id_snap(nome); ant = snap_meta(nome)
+    if arquivo: rev, titulo = "x" + hashlib.sha256(open(arquivo, "rb").read()).hexdigest()[:8], titulo or nome
+    else: c = info_snap(nome); rev = str(int(c["revision"])); titulo = c["titulo"]
+    if ant.get("rev") == rev: return False
+    for r in glob.glob(SN_RAIZ("*")): desmontar(r)
+    with temporaria() as t:
+        if arquivo: a = arquivo
+        else:
+            d = c["download"]; espaco(int(d["size"]) * 3.5); a = t + "/p.snap"
+            if not d["url"].startswith(("https://", SNAP_API.split("/v2")[0])): raise Falha("endereço recusado.")
+            baixar(d["url"], a, int(d["size"]), ("sha3_384", d["sha3-384"]), de, de + (ate - de) * .8, f"Baixando {titulo}")
+        passo(de + (ate - de) * .85, f"Abrindo {titulo}"); abrir_squash(a, t + "/n/" + rev if os.makedirs(t + "/n") is None else ""); y = yaml(open(f"{t}/n/{rev}/meta/snap.yaml", encoding="utf-8").read())
+        if y.get("name") != nome: raise Falha("pacote com identificação inválida.")
+        os.symlink(rev, t + "/n/current"); gravar(t + "/n/kairo.json", json.dumps({"id": nome, "rev": rev, "nome": titulo, "versao": y.get("version"), "tipo": y.get("type") or "app", "base": y.get("base") or "core", "explicito": ant.get("explicito", False)})); trocar(t + "/n", SN(nome))
+    return True
+def snap_yaml(nome):
+    with open(SN(nome, "current", "meta/snap.yaml"), encoding="utf-8") as f: return yaml(f.read())
+def snap_instalar(alvo):
+    arq = os.path.realpath(alvo) if alvo.endswith(".snap") else None
+    if arq:
+        if not os.path.isfile(arq): raise Falha("arquivo não encontrado.")
+        r = subprocess.run(["unsquashfs", "-cat", arq, "meta/snap.yaml"], capture_output=True); y = yaml(r.stdout.decode("utf-8", "replace")) if r.returncode == 0 else {}; nome, tipo = id_snap(y.get("name")), y.get("type")
+    else: nome = id_snap(alvo); passo(4, "Procurando na Snap Store"); tipo = info_snap(nome).get("type")
+    if (tipo or "app") != "app": raise Falha("este snap é uma parte do Ubuntu, não um programa.")
+    mudou = snap_por(nome, 6, 45, arq); y = snap_yaml(nome)
+    base = y.get("base") or "core"
+    if base == "bare": base = "core22"
+    if base == "none": raise Falha("este snap não tem programas.")
+    prov = provedores(y); mudou |= snap_por(id_snap(base), 46, 65)
+    for k, p in enumerate(prov): mudou |= snap_por(p, 66 + 24 * k / len(prov), 66 + 24 * (k + 1) / len(prov))
+    j = snap_meta(nome); j["explicito"] = True; gravar(SN(nome, "kairo.json"), json.dumps(j))
+    if mudou or not os.path.isdir(SN_RAIZ(nome)): passo(92, "Preparando"); raiz_snap(nome, base, y)
+    passo(97, "Criando o atalho"); atalhos(); limpar(); return mudou
+def conteudos(y): return [(k, p) for k, p in (y.get("plugs") or {}).items() if isinstance(p, dict) and p.get("interface", k) == "content" and p.get("target")]
+def provedores(y): return sorted({id_snap(p["default-provider"].split(":")[0]) for _, p in conteudos(y) if p.get("default-provider")})
+def expandir(s, var): return re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: var.get(m[1] or m[2], ""), str(s))
+def raiz_snap(nome, base, y):
+    """Pasta raiz do programa: a base do snap (sem gastar espaço, com os mesmos arquivos) mais o que ele pede por cima."""
+    r = SN_RAIZ(nome); desmontar(r); apagar(r); rev = snap_meta(nome)["rev"]; pkg = SN(nome, rev); orig = SN(base, snap_meta(base)["rev"])
+    os.makedirs(os.path.dirname(r), 0o755, exist_ok=True)
+    for d, ds, fs in os.walk(orig):
+        q = r + d[len(orig):]; os.mkdir(q, 0o755)
+        for f in fs + [x for x in ds if os.path.islink(os.path.join(d, x))]:
+            o = os.path.join(d, f); os.symlink(os.readlink(o), os.path.join(q, f)) if os.path.islink(o) else os.link(o, os.path.join(q, f))
+    for x in ("snap", "dev", "proc", "sys", "tmp", "home", "run", "var/snap", "etc", "usr/lib/snapd"): pasta(r, x)
+    # Perguntas que o programa faria ao snapd: "não" para integrações de isolamento, "sim" para o resto
+    escrever(r, "usr/lib/snapd/snapctl", '#!/bin/sh\ncase "$1 $2" in "is-connected desktop"*|"is-connected wayland") exit 1 ;; esac\nexit 0\n'); os.chmod(seguro(r, "usr/lib/snapd/snapctl"), 0o755); ligar(r, "usr/bin/snapctl", "../lib/snapd/snapctl")
+    var = {"SNAP": f"/snap/{nome}/{rev}", "SNAP_DATA": f"/var/snap/{nome}/current", "SNAP_COMMON": f"/var/snap/{nome}/common", "SNAP_ARCH_TRIPLET": "x86_64-linux-gnu", "SNAP_LAUNCHER_ARCH_TRIPLET": "x86_64-linux-gnu"}
+    pasta(r, var["SNAP_DATA"][1:]); pasta(r, var["SNAP_COMMON"][1:])
+    for plug, p in conteudos(y):
+        q, _, sl = (p.get("default-provider") or "").partition(":")
+        if not q or not snap_meta(q): continue
+        cont = p.get("content") or sl or plug; slots = [s for k, s in (snap_yaml(q).get("slots") or {}).items() if isinstance(s, dict) and s.get("interface", k) == "content" and s.get("content", k) == cont]; s = slots[0] if slots else {}
+        fonte = s.get("source") if isinstance(s.get("source"), dict) else None; lst = [x for k in ("read", "write") for x in ((fonte or s).get(k) or [])] or ["$SNAP"]
+        qr = f"/snap/{q}/current"; cam = [os.path.normpath(e if (e := expandir(x, {"SNAP": qr})).startswith(qr) else qr + "/" + e.lstrip("/")) for x in lst]; cam = [c for c in cam if (c + "/").startswith(qr + "/")]
+        alvo = os.path.normpath(expandir(p["target"], var)); alvo = alvo if alvo.startswith("/") else f"{var['SNAP']}/{alvo}"
+        if not alvo.startswith(var["SNAP"] + "/") or not cam: continue
+        rel = alvo[len(var["SNAP"]) + 1:]
+        if fonte or len(cam) > 1:
+            pasta(pkg, rel)
+            for c in cam: ligar(pkg, f"{rel}/{os.path.basename(c)}", c)
+        else: ligar(pkg, rel, cam[0])
+    for onde, op in (y.get("layout") or {}).items():
+        onde = os.path.normpath(expandir(onde, var)); fonte = next((op[k] for k in ("bind", "bind-file", "symlink") if isinstance(op, dict) and op.get(k)), None)
+        if not fonte or not onde.startswith("/") or onde.split("/")[1] in ("snap", "dev", "proc", "sys", "home", "tmp", "root", "boot") or onde.count("/") < 2: continue
+        try: ligar(r, onde[1:], os.path.normpath(expandir(fonte, var)))
+        except (Falha, OSError) as e: print("layout ignorado:", onde, e)
+
+# ---------- atalhos, remoção e limpeza ----------
+def dentro(base, p): return os.path.isfile(p) and os.path.realpath(p).startswith(os.path.realpath(base) + "/")
+def atalhos_flatpak(ident, p):
+    """(nome, {arquivo: conteúdo}) dos atalhos que o pacote exporta."""
+    r = {}; nome = None; final = FP("app", ident)
+    for f in sorted(glob.glob(glob.escape(p) + "/export/share/applications/*.desktop")):
+        if not dentro(p, f): continue
+        try: d = ini(open(f, encoding="utf-8").read()).get("Desktop Entry", {})
+        except (UnicodeDecodeError, Falha): continue
+        ics = [x for x in glob.glob(f"{glob.escape(p)}/export/share/icons/hicolor/*/apps/{glob.escape(d.get('Icon') or '-')}.*") if dentro(p, x)]
+        def peso(x): m = re.search(r"/(\d+)x\d+/", x); return 1e6 if x.endswith(".svg") and "symbolic" not in x else int(m[1]) if m else 0
+        ic = final + max(ics, key=peso)[len(p):] if ics else "application-x-executable"; t = shlex.split(d.get("Exec", ""))[1:] if d.get("Exec", "").find("flatpak run") >= 0 else None
+        if d.get("Type") != "Application" or not t: continue
+        r[f"kairo-flatpak-{os.path.basename(f)}"] = montar_atalho(d, "/usr/local/bin/flatpak " + " ".join(cita(x) for x in t), ic)
+        if os.path.basename(f) == ident + ".desktop" or nome is None: nome = d.get("Name[pt_BR]") or d.get("Name[pt]") or d.get("Name")
+    return nome or ident.split(".")[-1], r
+def cita(x): return x if re.fullmatch(r"[A-Za-z0-9%@_.,:/=+-]+", x) else '"' + re.sub(r'(["`$\\])', r"\\\1", x) + '"'
+def montar_atalho(d, ex, ic):
+    um = lambda v: re.sub(r"[\r\n]", " ", v)
+    l = ["[Desktop Entry]", "Type=Application"] + [f"{k}={um(v)}" for k, v in d.items() if v is not None and re.fullmatch(r"(Name|GenericName|Comment|Keywords)(\[pt(_BR)?\])?|Categories|MimeType|StartupWMClass|Terminal|NoDisplay", k)]
+    return "\n".join(l + [f"Exec={um(ex)}", f"Icon={ic}", "X-Kairo-Linux=true"]) + "\n"
+def atalhos_snap(nome):
+    p = SN(nome, "current"); r = {}; y = snap_yaml(nome); apps = y.get("apps") or {}
+    for f in sorted(glob.glob(p + "/meta/gui/*.desktop")):
+        if not dentro(p, f): continue
+        try: d = ini(open(f, encoding="utf-8").read()).get("Desktop Entry", {}); t = shlex.split(d.get("Exec", ""))
+        except (UnicodeDecodeError, Falha, ValueError): continue
+        if d.get("Type") != "Application" or not t: continue
+        while t and ("=" in t[0] or t[0] == "env"): t.pop(0)
+        if not t or t[0].split(".")[0] != nome: continue
+        ic = (d.get("Icon") or "").replace("${SNAP}", p).replace("$SNAP", p); ic = os.path.normpath(ic) if ic.startswith(p) else next(iter(glob.glob(p + "/meta/gui/icon.*")), "")
+        r[f"kairo-snap-{nome}_{os.path.basename(f)}"] = montar_atalho(d, "/usr/local/bin/snap run " + " ".join(cita(x) for x in t), ic if ic and dentro(p, ic) else "application-x-executable")
+    return r
+def atalhos():
+    novos = {}
+    for a in instalados_flatpak(): novos.update(atalhos_flatpak(a["id"], FP("app", a["id"]))[1])
+    for s in instalados_snap(): novos.update(atalhos_snap(s["id"]))
+    for f in glob.glob(ATALHOS + "/kairo-flatpak-*.desktop") + glob.glob(ATALHOS + "/kairo-snap-*.desktop"):
+        if os.path.basename(f) not in novos: os.unlink(f)
+    os.makedirs(ATALHOS, exist_ok=True)
+    for n, t in novos.items(): gravar(os.path.join(ATALHOS, n), t); os.chmod(os.path.join(ATALHOS, n), 0o644)
+    if shutil.which("update-desktop-database"): subprocess.run(["update-desktop-database", "-q", ATALHOS], capture_output=True)
+def instalados_snap(): return [j for p in sorted(glob.glob(SN("*", "kairo.json"))) if (j := ler_json(p)) and j.get("explicito")]
+def limpar():
+    """Tira bases que nenhum programa usa mais."""
+    usa = {tuple(a["runtime"]) for a in [*instalados_flatpak(), ler_json(AMBIENTE)] if a.get("runtime")}
+    for p in glob.glob(FP("runtime", "*", "*")):
+        if tuple(p.split("/")[-2:]) not in usa and not p.endswith(".velho"): apagar(p); os.listdir(os.path.dirname(p)) or os.rmdir(os.path.dirname(p))
+    fica = set()
+    for s in instalados_snap(): y = snap_yaml(s["id"]); fica |= {s["id"], *provedores(y), "core22" if (b := y.get("base") or "core") == "bare" else b}
+    for p in glob.glob(SN("*")):
+        if os.path.basename(p) not in fica: apagar(p)
+def remover(tipo, nome):
+    if tipo == "flatpak":
+        id_flatpak(nome)
+        if not os.path.isdir(FP("app", nome)): raise Falha("este programa não está instalado.")
+        passo(20, "Removendo"); desmontar(FP_RAIZ(nome)); apagar(FP_RAIZ(nome)); apagar(FP("app", nome))
+    else:
+        id_snap(nome)
+        if not snap_meta(nome).get("explicito"): raise Falha("este programa não está instalado.")
+        passo(20, "Removendo"); [desmontar(r) for r in glob.glob(SN_RAIZ("*"))]; apagar(SN_RAIZ(nome)); apagar(SN(nome))
+    limpar(); atalhos()
+AMBIENTE = os.path.join(CX, "jogos.json")
+def jogos_instalar(repo=None):
+    """Ambiente moderno da Kairo Game Library: a base do Flathub, com bibliotecas e vídeo novos. A mesma dos programas, quando já está aqui."""
+    repo = repo or Repo(); passo(4, "Procurando o ambiente dos jogos"); nome = "org.freedesktop.Platform"; tem = [os.path.basename(p) for p in glob.glob(FP("runtime", nome, "*"))]; ramo = next((r for r in (*sorted(tem, reverse=True), "26.08", "25.08", "24.08") if repo.ref(f"runtime/{nome}/x86_64/{r}")), None)
+    if not ramo: raise Falha("o Flathub não respondeu com o ambiente dos jogos. Tente mais tarde.")
+    if not os.path.isdir(FP("runtime", nome, ramo)): espaco(2e9)
+    desmontar(os.path.join(CX, "raiz", "jogos")); mudou = runtime(repo, nome, ramo, 6, 98); gravar(AMBIENTE, json.dumps({"runtime": [nome, ramo], "nome": "Ambiente dos jogos"})); limpar(); return mudou
+def atualizar():
+    repo = Repo(); n = 0; ruins = []
+    if os.path.exists(AMBIENTE):
+        try: n += bool(jogos_instalar(repo))
+        except (Falha, OSError, zlib.error, lzma.LZMAError, EOFError, ValueError, KeyError) as e: ruins.append(f"Jogos: {e}")
+    for f, x in [(lambda i: flatpak_instalar(i, repo), a) for a in instalados_flatpak()] + [(snap_instalar, s) for s in instalados_snap() if not s["rev"].startswith("x")]:
+        try: n += bool(f(x["id"]))
+        except (Falha, OSError, zlib.error, lzma.LZMAError, EOFError, ValueError, KeyError) as e: ruins.append(f"{x['nome']}: {e}")
+    print(f"{n} programas atualizados." if n else "Os programas Flatpak e Snap já estão atualizados.")
+    if ruins: aviso("nem tudo foi atualizado. " + " ".join(ruins))
+
+# ---------- abrir ----------
+PASSA = ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL", "PULSE_SERVER", "PULSE_COOKIE", "TERM", "ADW_DEBUG_COLOR_SCHEME")
+def som():
+    """Endereço do servidor de som, que é iniciado se estiver parado."""
+    if not shutil.which("pulseaudio"): return {}
+    subprocess.run(["pulseaudio", "--start"], stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    r = subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C"}).stdout; m = re.search(r"^Server String: (?:unix:)?(/\S+)", r, re.M)
+    if not m: return {}
+    p = os.path.realpath(m[1]); casa = os.path.expanduser("~"); ck = next((c for c in (casa + "/.config/pulse/cookie", casa + "/.pulse-cookie") if os.path.exists(c)), "")
+    return {"PULSE_SERVER": "unix:" + p, **({"PULSE_COOKIE": ck} if ck else {})} if p.startswith(("/tmp/", casa + "/")) else {}
+def comando_abrir(tipo, nome, args, comando=None, onde=None):
+    """Parte do usuário: junta o que a janela precisa. O comando devolvido chama a parte que prepara a pasta raiz."""
+    if os.getuid() == 0: raise Falha("abra o programa com a sua conta, não como administrador.")
+    env = {k: os.environ[k] for k in PASSA if os.environ.get(k)}; env.setdefault("LANG", "pt_BR.UTF-8"); x = os.path.expanduser("~/.Xauthority")
+    if os.path.exists(x): env.setdefault("XAUTHORITY", x)          # nos snaps a pasta pessoal do programa é outra
+    try: env.update(som())
+    except (OSError, subprocess.SubprocessError): pass
+    return ["sudo", "-n", "/usr/local/libexec/kairo-pacotes-abrir", tipo, nome, json.dumps(env), comando or "", onde or os.getcwd(), *args]
+def abrir(tipo, nome, args, comando=None):
+    c = comando_abrir(tipo, nome, args, comando)
+    if not os.environ.get("KAIRO_REGISTRO") and not sys.stdout.isatty() and not sys.stderr.isatty():          # pelo menu, ninguém vê o que ele diz: guarda, para saber o motivo quando não abre
+        d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "kairo-linux"); os.makedirs(d, exist_ok=True); f = os.open(os.path.join(d, re.sub(r"[^\w.-]", "_", os.path.basename(nome)) + ".log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644); os.dup2(f, 1); os.dup2(f, 2)
+    os.execvp(c[0], c)
+def lancar(tipo, nome, env, comando, onde, args):
+    """Roda como administrador, chamada por kairo-pacotes-abrir. Prepara a raiz do programa e só então vira o usuário."""
+    uid = int(os.environ.get("SUDO_UID", "0"))
+    if not uid: raise Falha("abra o programa com a sua conta, não como administrador.")
+    u = pwd.getpwuid(uid); casa = u.pw_dir; env = {k: str(v) for k, v in json.loads(env).items() if k in PASSA and "\0" not in str(v)}
+    if not re.fullmatch(r"/[\w.@/+-]+", casa) or casa.count("/") < 2 or ".." in casa: raise Falha("pasta pessoal não aceita.")
+    if tipo == "flatpak":
+        id_flatpak(nome); j = ler_json(FP("app", nome, "kairo.json"))
+        if not j: raise Falha("este programa não está instalado.")
+        rt = FP("runtime", *j["runtime"]); r = FP_RAIZ(nome)
+    elif tipo == "jogo":          # jogos de Linux da Kairo Game Library: a base do Flathub, sem programa nenhum dentro
+        j = ler_json(AMBIENTE)
+        if not j or not os.path.isdir(FP("runtime", *j["runtime"])): raise Falha("o ambiente dos jogos não está instalado.")
+        if not os.path.realpath(comando).startswith((os.path.realpath(casa) + "/", "/tmp/")): raise Falha("o jogo precisa estar dentro da sua pasta pessoal.")
+        rt = FP("runtime", *j["runtime"]); r = os.path.join(CX, "raiz", "jogos")
+    elif tipo == "completo":          # programa .deb instalado pelo apt (libexec/kairo-linux-completo)
+        r = COMPLETO
+        if not os.path.exists(r + "/etc/kairo-pronto"): raise Falha("o ambiente Linux completo não está instalado.")
+    elif tipo == "snap":
+        nome, _, sub = nome.partition("."); id_snap(nome); r = SN_RAIZ(nome); j = snap_meta(nome)
+        if not j.get("explicito") or not os.path.isdir(r): raise Falha("este programa não está instalado.")
+    else: raise Falha("tipo desconhecido.")
+    with trava():
+        os.makedirs(r, 0o755, exist_ok=True); run = f"/var/run/kairo/{uid}"
+        for d, dono, m in (("/var/run/kairo", 0, 0o755), (run, uid, 0o700)):
+            if not os.path.isdir(d) or os.path.islink(d): os.mkdir(d, m)
+            os.chown(d, dono, u.pw_gid if dono else 0); os.chmod(d, m)
+        mt = []
+        if tipo == "flatpak": raiz_flatpak(r, rt + "/files"); mt += [("nullfs", rt + "/files", "usr", "ro", "nosuid"), ("nullfs", FP("app", nome, "files"), "app", "ro", "nosuid")]
+        elif tipo == "jogo": raiz_flatpak(r, rt + "/files"); mt.append(("nullfs", rt + "/files", "usr", "ro", "nosuid"))
+        elif tipo == "snap": mt.append(("nullfs", SN(), "snap", "ro", "nosuid"))
+        # Mesmas opções que o próprio sistema usa na camada Linux
+        mt += [("devfs", "devfs", "dev", "nocover"), ("fdescfs", "fdescfs", "dev/fd", "nocover", "linrdlnk"), ("tmpfs", "tmpfs", "dev/shm", "nocover", "mode=1777"), ("linprocfs", "linprocfs", "proc", "nocover"), ("linsysfs", "linsysfs", "sys", "nocover"),
+               ("nullfs", "/tmp", "tmp", "nosuid"), ("nullfs", os.path.realpath(casa), casa[1:], "nosuid"), ("nullfs", run, f"run/user/{uid}", "nosuid")]
+        if os.path.isdir("/usr/local/share/fonts"): mt.append(("nullfs", "/usr/local/share/fonts", {"snap": "usr/share/fonts", "completo": "usr/share/fonts/kairo"}.get(tipo, "run/host/fonts"), "ro", "nosuid"))
+        ja = set(montados())
+        for t, o, d, *op in mt:
+            p = os.path.join(r, d)
+            if p in ja: continue
+            if not d.startswith("dev/"): p = pasta(r, d)
+            try: montar(t, o, p, *op)
+            except subprocess.CalledProcessError as e:
+                if d in ("sys", "dev/fd", "dev/shm", "run/host/fonts", "usr/share/fonts", "usr/share/fonts/kairo"): continue
+                raise Falha(f"não foi possível preparar o programa ({d}: {e.stderr.decode('utf-8', 'replace').strip()}).") from e
+            ja.add(p)
+        import grp
+        us = [x for x in pwd.getpwall() if 1000 <= x.pw_uid < 60000 or x.pw_uid == uid]
+        def somar(arq, novas):          # o apt cria contas próprias aqui: elas ficam
+            novas = novas.splitlines(True); q = {l.split(":")[0] for l in novas} | {"#" + l.split(":")[2] for l in novas}
+            try: velhas = open(os.path.join(r, arq), encoding="utf-8").readlines()
+            except OSError: velhas = []
+            return "".join([l for l in velhas if l.count(":") > 2 and l.split(":")[0] not in q and "#" + l.split(":")[2] not in q] + novas)
+        if tipo == "completo": escrever(r, "etc/passwd", somar("etc/passwd", "".join(f"{x.pw_name}:x:{x.pw_uid}:{x.pw_gid}::{x.pw_dir}:/bin/sh\n" for x in us))); escrever(r, "etc/group", somar("etc/group", f"{grp.getgrgid(u.pw_gid).gr_name}:x:{u.pw_gid}:\n"))
+        else: escrever(r, "etc/passwd", "root:x:0:0:root:/root:/bin/sh\n" + "".join(f"{x.pw_name}:x:{x.pw_uid}:{x.pw_gid}:{x.pw_gecos.split(',')[0]}:{x.pw_dir}:/bin/sh\n" for x in us) + "nobody:x:65534:65534:nobody:/:/bin/false\n")
+        if tipo != "completo": escrever(r, "etc/group", "".join(f"{g.gr_name}:x:{g.gr_gid}:\n" for g in grp.getgrall()))
+        for a, b in (("/etc/resolv.conf", "etc/resolv.conf"), ("/etc/hosts", "etc/hosts"), ("/etc/machine-id", "etc/machine-id"), ("/var/lib/dbus/machine-id", "etc/machine-id")):
+            if os.path.isfile(a): escrever(r, b, open(a, encoding="utf-8", errors="replace").read())
+        # Links e pastas abertos dentro do programa chegam ao Kairo: um recado na pasta da pessoa, que a área de trabalho recebe (kairo_shell.py)
+        pasta(r, "kairo"); [pasta(r, "kairo/" + d) for d in ("bin", "share", "share/applications")]; escrever(r, "kairo/bin/xdg-open", ABRIR); os.chmod(os.path.join(r, "kairo/bin/xdg-open"), 0o755)
+        escrever(r, "kairo/share/applications/kairo-abrir.desktop", "[Desktop Entry]\nType=Application\nName=Kairo OS\nExec=/kairo/bin/xdg-open %u\nNoDisplay=true\nMimeType=x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/mailto;inode/directory;\n")
+        escrever(r, "kairo/share/applications/mimeapps.list", "[Default Applications]\n" + "".join(f"{x}=kairo-abrir.desktop\n" for x in ("x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handler/mailto", "inode/directory", "text/html")))
+        escrever(r, "etc/kairo-pulse.conf", "autospawn = no\nenable-shm = no\n")
+        try:
+            z = open("/var/db/zoneinfo").read().strip()
+            if re.fullmatch(r"[\w/+-]+", z): ligar(r, "etc/localtime", "/usr/share/zoneinfo/" + z); escrever(r, "etc/timezone", z + "\n")
+        except OSError: pass
+    base = {"KAIRO_ABRIR": casa + "/.cache/kairo-linux/abrir", "BROWSER": "/kairo/bin/xdg-open", "HOME": casa, "USER": u.pw_name, "LOGNAME": u.pw_name, "SHELL": "/bin/sh", "XDG_RUNTIME_DIR": f"/run/user/{uid}", "XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "XFCE", "GDK_BACKEND": "x11", "QT_QPA_PLATFORM": "xcb", "NO_AT_BRIDGE": "1", "PULSE_CLIENTCONFIG": "/etc/kairo-pulse.conf", **({"LIBGL_DRI3_DISABLE": "1"} if subprocess.run(["kldstat", "-q", "-m", "amdgpu"], capture_output=True).returncode == 0 else {}),          # só as placas AMD precisam do caminho antigo, mais lento
+            # Isolamentos internos que dependem do núcleo Linux
+            "MOZ_DISABLE_CONTENT_SANDBOX": "1", "MOZ_DISABLE_GMP_SANDBOX": "1", "MOZ_DISABLE_RDD_SANDBOX": "1", "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX": "1", "MOZ_DISABLE_UTILITY_SANDBOX": "1", "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS": "1", "QTWEBENGINE_DISABLE_SANDBOX": "1", "ELECTRON_DISABLE_SANDBOX": "1", **env}
+    cmd, env, pre = (cmd_flatpak(nome, rt, base, comando, uid) if tipo == "flatpak" else cmd_jogo(rt, base, comando) if tipo == "jogo" else cmd_completo(r, base, comando or nome) if tipo == "completo" else cmd_snap(nome, sub, base, casa))
+    env["PATH"] = "/kairo/bin:" + env.get("PATH", "/usr/bin:/bin"); env["XDG_DATA_DIRS"] = "/kairo/share:" + env.get("XDG_DATA_DIRS", "/usr/share")
+    grupos = os.getgrouplist(u.pw_name, u.pw_gid); os.chroot(r); os.chdir("/"); os.setgroups(grupos); os.setgid(u.pw_gid); os.setuid(uid)
+    if os.getuid() != uid or os.geteuid() != uid: raise Falha("não foi possível trocar de usuário.")
+    os.umask(0o022)
+    for d in pre: os.makedirs(d, 0o700, exist_ok=True)
+    if tipo == "flatpak":          # as cores do Kairo nos programas do GNOME, que só olham a própria pasta de configurações
+        a, b = casa + "/.config/gtk-4.0/gtk.css", env["XDG_CONFIG_HOME"] + "/gtk-4.0/gtk.css"
+        try:
+            x = open(a, encoding="utf-8").read()
+            if x.startswith("/* Tema Kairo") and (not os.path.exists(b) or open(b, encoding="utf-8", errors="replace").read(20).startswith("/* Tema Kairo")): os.makedirs(os.path.dirname(b), exist_ok=True); open(b, "w", encoding="utf-8").write(x)
+        except (OSError, KeyError): pass
+    if tipo == "snap" and env.get("HOME") != casa:          # os snaps têm outra pasta pessoal: o tema em uso vai junto
+        import shutil
+        try: shutil.copytree(casa + "/.themes", env["HOME"] + "/.themes", dirs_exist_ok=True, ignore=lambda d, ns: [n for n in ns if d == casa + "/.themes" and not n.startswith("Kairo")])
+        except (OSError, shutil.Error): pass
+    try: os.chdir(onde)
+    except OSError: os.chdir(casa)
+    try: os.execvpe(cmd[0], cmd + args, env)
+    except OSError as e: raise Falha(f"o programa não abriu ({cmd[0]}: {e.strerror}).") from e
+def electron(pasta_app):
+    for d, ds, fs in os.walk(pasta_app):
+        if "chrome-sandbox" in fs or "chrome_sandbox" in fs or "v8_context_snapshot.bin" in fs: return ["--no-sandbox", "--no-zygote", "--test-type"]
+        if d[len(pasta_app):].count("/") >= 4: ds[:] = []
+    return []
+ABRIR = """#!/bin/sh
+# Entrega ao Kairo OS o endereço ou a pasta que o programa quer abrir
+for a; do case "$a" in -*) ;; *)
+	[ -n "$KAIRO_ABRIR" ] && mkdir -p "$KAIRO_ABRIR" || exit 3
+	n=$$.$(date +%s%N); printf '%s\\n' "$a" > "$KAIRO_ABRIR/.$n" && mv "$KAIRO_ABRIR/.$n" "$KAIRO_ABRIR/$n"; exit ;;
+esac; done
+exit 1
+"""
+COMPLETO = os.path.join(CX, "completo")
+def cmd_completo(r, env, prog):
+    env = {**env, "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games", "XDG_DATA_DIRS": "/usr/local/share:/usr/share"}
+    c = prog if prog.startswith("/") else next((d + "/" + prog for d in env["PATH"].split(":") if os.path.lexists(r + d + "/" + prog)), "")
+    if not c: raise Falha(f"o comando {prog} não existe no ambiente Linux.")
+    p = c
+    for _ in range(10):          # atalhos absolutos valem a partir da raiz dele, não da do Kairo
+        if not os.path.islink(r + p): break
+        p = os.path.normpath(os.path.join(os.path.dirname(p), os.readlink(r + p)))
+    return [c] + (electron(r + os.path.dirname(p)) if p.startswith("/opt/") or p.startswith("/usr/share/") or os.path.dirname(p).startswith("/usr/lib/") else []), env, []
+def cmd_jogo(rt, env, exe):
+    mr = ini(open(rt + "/metadata", encoding="utf-8").read()); gl = [f"/usr/{op['directory']}/default/{op.get('add-ld-path', 'lib')}" for s, op in mr.items() if s.endswith(".GL") and op.get("directory")]; env = {**env, "PATH": "/usr/bin", "XDG_DATA_DIRS": "/usr/share", "SDL_VIDEODRIVER": "x11"}
+    for k, y in mr.get("Environment", {}).items(): env.setdefault(k, y)
+    env["LD_LIBRARY_PATH"] = ":".join(gl); return [exe] + electron(os.path.dirname(exe)), env, []
+def cmd_flatpak(ident, rt, env, comando, uid):
+    m = ini(open(FP("app", ident, "metadata"), encoding="utf-8").read()); mr = ini(open(rt + "/metadata", encoding="utf-8").read()); ap = m.get("Application", {}); casa = env["HOME"]; v = f"{casa}/.var/app/{ident}"
+    gl = [f"/usr/{op['directory']}/default/{op.get('add-ld-path', 'lib')}" for s, op in mr.items() if s.endswith(".GL") and op.get("directory")]
+    env = {**env, "PATH": "/app/bin:/usr/bin", "LD_LIBRARY_PATH": ":".join(["/app/lib"] + gl), "XDG_DATA_DIRS": "/app/share:/usr/share:/usr/share/runtime/share", "XDG_CONFIG_DIRS": "/app/etc/xdg:/etc/xdg", "GI_TYPELIB_PATH": "/app/lib/girepository-1.0", "GST_PLUGIN_SYSTEM_PATH": "/app/lib/gstreamer-1.0:/usr/lib/extensions/gstreamer-1.0:/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+           "XDG_DATA_HOME": v + "/data", "XDG_CONFIG_HOME": v + "/config", "XDG_CACHE_HOME": v + "/cache", "XDG_STATE_HOME": v + "/.local/state", "FLATPAK_ID": ident, "container": "flatpak"}
+    for x in (mr, m): env.update({k: y for k, y in x.get("Environment", {}).items()})
+    for k in [k for k, y in env.items() if y == "" and k in m.get("Environment", {})]: del env[k]
+    c = comando or ap.get("command") or "/bin/sh"
+    return [c] + (electron(FP("app", ident, "files")) if not comando or comando == ap.get("command") else []), env, [env["XDG_DATA_HOME"], env["XDG_CONFIG_HOME"], env["XDG_CACHE_HOME"], env["XDG_STATE_HOME"], f"/run/user/{uid}/app/{ident}"]
+def cmd_snap(nome, sub, env, casa):
+    y = snap_yaml(nome); apps = y.get("apps") or {}; j = snap_meta(nome); a = apps.get(sub or nome) or (next((x for x in apps.values() if not x.get("daemon")), None) if not sub else None)
+    if not a or not a.get("command"): raise Falha("este snap não tem esse comando. Opções: " + ", ".join(k for k, x in apps.items() if x.get("command") and not x.get("daemon")))
+    S = f"/snap/{nome}/{j['rev']}"; ud = f"{casa}/snap/{nome}/current"; uc = f"{casa}/snap/{nome}/common"
+    env = {**env, "SNAP": S, "SNAP_NAME": nome, "SNAP_INSTANCE_NAME": nome, "SNAP_REVISION": j["rev"], "SNAP_VERSION": str(j.get("versao") or ""), "SNAP_ARCH": "amd64", "SNAP_DATA": f"/var/snap/{nome}/current", "SNAP_COMMON": f"/var/snap/{nome}/common", "SNAP_USER_DATA": ud, "SNAP_USER_COMMON": uc, "SNAP_REAL_HOME": casa, "SNAP_REEXEC": "", "SNAP_CONTEXT": "", "SNAP_LIBRARY_PATH": "",
+           "HOME": ud, "PATH": f"{S}/usr/sbin:{S}/usr/bin:{S}/sbin:{S}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "XDG_DATA_DIRS": "/usr/local/share:/usr/share"}
+    if (y.get("confinement") or "strict") == "classic": env["HOME"] = casa
+    for bloco in (y.get("environment") or {}, a.get("environment") or {}):
+        for k, v in bloco.items():
+            if re.fullmatch(r"\w+", k): env[k] = expandir("" if v is None else v, env)
+    env = {k: v for k, v in env.items() if k not in ("SNAP_REEXEC", "SNAP_CONTEXT")}
+    p = shlex.split(expandir(a["command"], env)); no = lambda c: c if c.startswith("/") else f"{S}/{c}"
+    return [no(expandir(c, env)) for c in (a.get("command-chain") or [])] + [no(p[0]), *p[1:]] + electron(SN(nome, "current")), env, [ud, uc]
+
+# ---------- buscar e listar ----------
+def buscar(q, limite=12):
+    """Resultados das duas lojas: [(tipo, id, nome, resumo, ícone)]. Falha de uma não atrapalha a outra."""
+    def fl():
+        j = json.load(pedir(FLATHUB_API + "/search", {"Content-Type": "application/json"}, json.dumps({"query": q, "filters": []}).encode(), 15)); r = []
+        for h in j.get("hits", []):
+            i = h.get("app_id") or (h.get("id") or "").replace("_", "."); re.fullmatch(r"[\w.-]+", i) and r.append(("flatpak", i, h.get("name") or i, h.get("summary") or "", h.get("icon") or ""))
+        return r[:limite]
+    def sn():
+        j = json.load(pedir(SNAP_API + "/find?" + urllib.parse.urlencode({"q": q, "architecture": "amd64", "fields": "title,summary,media,type"}), CAB_SNAP, prazo=15)); r = []
+        for h in j.get("results", []):
+            s = h.get("snap", {})
+            if h.get("revision", {}).get("type", "app") == "app": r.append(("snap", h["name"], s.get("title") or h["name"], s.get("summary") or "", next((m["url"] for m in s.get("media", []) if m.get("type") == "icon"), "")))
+        return r[:limite]
+    r = []; erro = 0
+    with concurrent.futures.ThreadPoolExecutor(2) as f:
+        for x in [f.submit(fl), f.submit(sn)]:
+            try: r += x.result()
+            except Exception: erro += 1
+    if erro == 2: raise Falha("sem acesso às lojas. Verifique a internet.")
+    return r
+def instalados(): return [("flatpak", a["id"], a["nome"]) for a in instalados_flatpak()] + [("snap", s["id"], s["nome"]) for s in instalados_snap()]
+
+# ---------- comandos "flatpak" e "snap" do terminal ----------
+def motor(*a):
+    c = ["/usr/local/libexec/kairo-pacotes-motor", *a]; os.execvp(c[0], c) if os.getuid() == 0 else os.execvp("sudo", ["sudo", *c])
+def tabela(l): [print(f"{i:<42} {n[:28]:<28} {s[:70]}") for _, i, n, s, *_ in l] or print("Nada encontrado.")
+def terminal(tipo, a):
+    cmd = a[0] if a else "ajuda"; op = [x for x in a[1:] if x.startswith("-")]; nomes = [x for x in a[1:] if not x.startswith("-")]
+    if cmd == "run":
+        k = 1; comando = None
+        while k < len(a) and a[k].startswith("-"): comando = a[k][10:] if a[k].startswith("--command=") else comando; k += 1
+        if k >= len(a): raise Falha("diga qual programa abrir.")
+        alvo = a[k].split("/")[0] if tipo == "flatpak" else a[k]; resto = [x for x in a[k + 1:] if x not in ("@@", "@@u")]; abrir(tipo, alvo, resto, comando)
+    elif cmd in ("install", "instalar"):
+        if tipo == "flatpak": nomes = [n for n in nomes if n not in ("flathub", "--")]
+        if not nomes: raise Falha("diga o nome do programa.")
+        if nomes[0].endswith(".flatpakref"): nomes = [ler_ref(nomes[0])]
+        motor("instalar", tipo, *[n.split("/")[1] if n.startswith("app/") else n.split("//")[0] for n in nomes])
+    elif cmd in ("uninstall", "remove", "remover"):
+        if not nomes: raise Falha("diga o nome do programa.")
+        motor("remover", tipo, *nomes)
+    elif cmd in ("update", "refresh", "atualizar"): motor("atualizar")
+    elif cmd in ("search", "find", "buscar"): tabela([r for r in buscar(" ".join(nomes), 25) if r[0] == tipo])
+    elif cmd in ("list", "listar"): tabela([(t, i, n, "") for t, i, n in instalados() if t == tipo])
+    elif cmd == "remote-add": print("O Flathub já vem configurado no Kairo OS.")
+    elif cmd in ("--version", "version"): print(f"{tipo} do Kairo OS")
+    else:
+        e = "org.gnome.Calculator" if tipo == "flatpak" else "gnome-calculator"
+        print(f"""Programas {'Flatpak, do Flathub' if tipo == 'flatpak' else 'Snap, da Snap Store'}, no Kairo OS
+
+  {tipo} search TEXTO      procura um programa
+  {tipo} install NOME      instala (ex.: {tipo} install {e})
+  {tipo} run NOME          abre
+  {tipo} list              mostra os instalados
+  {tipo} {'uninstall' if tipo == 'flatpak' else 'remove'} NOME{'' if tipo == 'flatpak' else '   '}    remove
+  {tipo} {'update' if tipo == 'flatpak' else 'refresh'}{' ' if tipo == 'flatpak' else ''}           atualiza todos
+
+Os programas usam a camada Linux e enxergam a sua pasta pessoal: não há isolamento.""")
+        if cmd not in ("ajuda", "help", "--help", "-h"): raise Falha(f"o Kairo OS não tem o comando \"{tipo} {cmd}\".")
+def ler_ref(f):
+    """Arquivo .flatpakref, do botão "Instalar" do Flathub."""
+    with open(f, encoding="utf-8") as h: d = ini(h.read(65536)).get("Flatpak Ref", {})
+    if urllib.parse.urlsplit(d.get("Url", "")).hostname not in ("dl.flathub.org", "flathub.org"): raise Falha("só são aceitos programas do Flathub.")
+    return id_flatpak(d.get("Name"))
+def principal(a):
+    if a[:1] == ["terminal"]: return terminal(a[1], a[2:])
+    if a[:1] == ["completo"] and len(a) > 1: return abrir("completo", a[1], a[2:])
+    if a[:1] == ["lancar"] and len(a) >= 6: return lancar(a[1], a[2], a[3], a[4], a[5], a[6:])
+    if a[:1] == ["buscar"]: return tabela(buscar(" ".join(a[1:])))
+    if a == ["falta"]: sys.exit(9 if any(sem_video(p) for p in glob.glob(FP("runtime", "*", "*"))) else 0)
+    if os.getuid(): raise Falha("precisa de administrador.")
+    with trava():
+        for t in glob.glob(CX + "/.tmp-*"): desmontar(t); apagar(t)
+        for t in glob.glob(CX + "/*/*/*.velho") + glob.glob(CX + "/*/*.velho"): apagar(t)
+        if a == ["instalar", "jogos", "ambiente"]: jogos_instalar()
+        elif a[:1] == ["instalar"] and len(a) > 2:
+            for n in a[2:]: (flatpak_instalar if a[1] == "flatpak" else snap_instalar)(n)
+        elif a[:1] == ["remover"] and len(a) > 2:
+            for n in a[2:]: remover(a[1], n)
+        elif a == ["atualizar"]: atualizar()
+        else: raise Falha("ação desconhecida.")
+    passo(100, "Pronto")
+if __name__ == "__main__":
+    try: principal(sys.argv[1:])
+    except Falha as e: print(f"ERRO: {e}"); sys.exit(1)
+    except urllib.error.HTTPError as e: print(f"ERRO: a loja respondeu com erro {e.code}. Tente mais tarde."); sys.exit(1)
+    except subprocess.CalledProcessError as e: print(f"ERRO: um passo da instalação falhou ({e.cmd[0]}: {(e.stderr or b'').decode('utf-8', 'replace').strip()[:200] or e.returncode})."); sys.exit(1)
+    except OSError as e: print(f"ERRO: {'falta espaço em disco' if e.errno == 28 else e}"); sys.exit(1)
+    except (zlib.error, lzma.LZMAError, EOFError, ValueError, KeyError, struct.error) as e: print(f"ERRO: o pacote veio danificado ou num formato desconhecido. Detalhe: {e!r}"[:300]); sys.exit(1)
+    except KeyboardInterrupt: sys.exit(130)

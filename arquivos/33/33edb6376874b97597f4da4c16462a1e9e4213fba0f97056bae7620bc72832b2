@@ -1,0 +1,250 @@
+/* Barra, menu Iniciar e área de trabalho. As cores @txt, @fraco, @realce etc. vêm do modo claro/escuro (kairo_comum.py). */
+#barra, #iniciar, #balao, #mesa { font-family: "Noto Sans", "DejaVu Sans", sans-serif; font-size: 12px; }
+#barra, #iniciar, #balao { background: transparent; }
+#barra label, #barra image, #iniciar label, #iniciar image, #balao label { color: @txt; text-shadow: none; }
+#barra button, #iniciar button { background-color: transparent; background-image: none; border: 1px solid transparent; border-radius: 12px; box-shadow: none; padding: 0; transition: 140ms ease; }
+#barra button:hover, #iniciar button:hover, #iniciar button:focus { background-color: @realce; }
+#barra button.tarefa { min-width: 46px; min-height: 44px; margin: 5px 2px; }
+#barra button.aberta { background-image: linear-gradient(@ponto, @ponto); background-size: 6px 3px; background-position: 50% 97%; background-repeat: no-repeat; }
+#barra button.ativa { background-color: @realce; background-image: linear-gradient(#5aa5ff, #5aa5ff); background-size: 20px 3px; }
+#barra button.orbe { margin: 5px 6px 5px 0; min-width: 46px; }
+#barra button.aviso { padding: 0 8px; margin: 9px 1px; }
+#barra button.relogio { padding: 0 12px; margin: 7px 2px; font-size: 12px; }
+#balao button.janela { background: transparent; border: 1px solid transparent; box-shadow: none; border-radius: 12px; padding: 9px; }
+#balao button.janela:hover { background: @realce; }
+#balao button.janela.ativa { border-color: @borda; }
+#balao button.fecha { background: transparent; border: none; box-shadow: none; border-radius: 9px; padding: 3px; min-width: 18px; min-height: 18px; }
+#balao button.fecha:hover { background: #e5484d; }
+#balao button.fecha:hover image { color: white; }
+/* Configurações, Barra: tamanho */
+#barra .pequena button.tarefa { min-width: 34px; min-height: 34px; margin: 4px 1px; }
+#barra .pequena button.orbe { min-width: 36px; margin: 4px 4px 4px 0; }
+#barra .pequena button.aviso { padding: 0 6px; margin: 6px 1px; }
+#barra .pequena button.relogio { padding: 0 9px; margin: 5px 1px; }
+#barra .grande button.tarefa { min-width: 58px; min-height: 56px; margin: 6px 2px; }
+#barra .grande button.orbe { min-width: 58px; margin: 6px 6px 6px 0; }
+#barra .grande button.aviso { margin: 15px 1px; }
+#barra .grande button.relogio { margin: 13px 2px; font-size: 13px; }
+#barra button.mostrar { min-width: 9px; margin: 9px 8px 9px 4px; border-radius: 6px; background-color: @realce; }
+
+#iniciar entry { background: @campo; border: 1px solid @borda; border-radius: 22px; color: @txt; padding: 9px 18px; min-height: 24px; font-size: 14px; }
+#iniciar entry image { color: @fraco; }
+#iniciar entry:focus { border-color: #7fc4ff; box-shadow: 0 0 0 3px alpha(#7fc4ff,.28); }
+#iniciar .secao { font-size: 14px; font-weight: bold; }
+#iniciar .fraco { color: @fraco; }
+#iniciar .ola { font-size: 21px; font-weight: 300; }
+#iniciar button.app { padding: 9px 4px 8px 4px; border-radius: 18px; }
+#iniciar .azulejo { min-width: 58px; min-height: 58px; border-radius: 17px; background-color: @cartao; background-image: linear-gradient(to bottom, alpha(#fff,.13), alpha(#fff,.02)); border: 1px solid @borda; transition: 140ms ease; }
+#iniciar button.app:hover, #iniciar button.app:focus { background-color: transparent; }
+#iniciar button.app:hover .azulejo, #iniciar button.app:focus .azulejo { background-color: @realce; border-color: alpha(#7fc4ff,.75); box-shadow: 0 6px 16px rgba(0,0,0,.22); }
+#iniciar button.recente { background-color: @cartao; border-color: @borda; border-radius: 15px; padding: 7px 12px; }
+#iniciar button.recente:hover, #iniciar button.recente:focus { background-color: @realce; }
+#iniciar button.melhor { background-color: @realce; border-color: alpha(#7fc4ff,.6); border-radius: 15px; padding: 9px 12px; }
+#iniciar button.cat { padding: 7px 14px 7px 10px; border-radius: 13px; }
+#iniciar button.cat.atual { background-color: @realce; box-shadow: inset 3px 0 0 #5aa5ff; }
+#iniciar .cats { border-right: 1px solid @borda; padding-right: 10px; }
+#iniciar button.pasta { padding: 7px 13px; border-radius: 19px; }
+#iniciar button.sair { background-color: @realce; }
+#iniciar button.sair:hover { background-color: #e5484d; }
+#iniciar button.sair:hover image { color: #fff; }
+#iniciar button.linha { padding: 6px 10px; }
+#iniciar button.pilula { padding: 5px 13px; background-color: @realce; border-radius: 11px; }
+#iniciar button.redondo { min-width: 38px; min-height: 38px; border-radius: 19px; }
+#iniciar button.conta { padding: 5px 16px 5px 6px; border-radius: 32px; }
+#iniciar .pe { background-color: @pe; border-top: 1px solid @borda; padding: 12px 22px; border-radius: 0 0 28px 28px; }
+#iniciar scrolledwindow, #iniciar viewport, #iniciar flowbox, #iniciar flowboxchild { background: transparent; border: none; padding: 0; }
+
+#balao .grande { font-size: 30px; font-weight: 300; }
+#balao .fraco { color: @fraco; }
+#balao calendar { color: @txt; background: transparent; border: none; }
+#balao calendar:selected { background: #3a7bea; color: #fff; }
+
+#mesa button { background: transparent; border: 1px solid transparent; box-shadow: none; border-radius: 14px; padding: 4px 1px; min-width: 0; min-height: 0; }
+#mesa button label { color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.95), 0 0 3px rgba(0,0,0,.9), 0 0 5px rgba(0,0,0,.75), 0 1px 8px rgba(0,0,0,.6); }
+/* O menu do ícone herda as regras do ícone: a letra volta a ser a do tema */
+#mesa menu menuitem label, #mesa button menu menuitem label { color: @txt; text-shadow: none; }
+#mesa menu menuitem:disabled label, #mesa button menu menuitem:disabled label { color: @fraco; }
+#mesa button:hover { background: rgba(255,255,255,.14); border-color: rgba(255,255,255,.22); }
+#mesa button.escolhido, #mesa button.escolhido:hover { background: rgba(90,160,255,.36); border-color: rgba(190,220,255,.75); }
+#mesa button:focus { background: rgba(120,180,255,.30); border-color: rgba(190,220,255,.55); }
+
+#barra menu label, #iniciar menu label, #iniciar menu image { color: @txtmenu; }
+
+/* janelas de vidro: Loja e Configurações */
+.vidrada { background: transparent; }
+.vidrada .lado { background: @lado; border-right: 1px solid @borda; }
+.vidrada .conteudo, .vidrada .conteudo viewport { background: transparent; }
+.vidrada .cartao, .vidrada button.cartao { background: @cartao; border: 1px solid @borda; }
+.vidrada button.logo { background: transparent; border: 1px solid @borda; border-radius: 14px; padding: 9px 4px; }
+.vidrada button.logo:hover { background: @realce; }
+.vidrada button.logo.atual { border: 2px solid #5aa5ff; background: @realce; }
+.vidrada button.cartao:hover, .vidrada .lado button:hover, .vidrada .lado button.atual { background: @realce; }
+.vidrada .lado button.atual { box-shadow: inset 0 0 0 1px @borda; }
+.vidrada .rodape { background: @lado; border-top: 1px solid @borda; }
+.vidrada .suave { color: @fraco; }
+.vidrada .selo { background: @realce; color: @txt; }
+.vidrada entry { background: @campo; }
+
+/* Kairo App Store */
+.vidrada .marca { padding: 4px 6px 12px 6px; }
+.vidrada .marca .nome { font-size: 17px; }
+.vidrada .cartao.em-uso { background: alpha(#4f8df5, .24); border-color: alpha(#7fb0ff, .60); }
+.vidrada .cartao.app { padding: 6px 12px 6px 6px; }
+.vidrada .cartao.app:hover { background: @realce; }
+.vidrada button.miolo { background: transparent; border-color: transparent; box-shadow: none; padding: 8px; }
+.vidrada button.obter { background: alpha(#3a86f0,.18); border: none; border-radius: 15px; padding: 4px 14px; min-height: 22px; color: #3f8cf5; font-weight: bold; font-size: 12px; }
+.vidrada button.obter label { color: @obter; }
+.vidrada button.obter:hover { background: #2f7df0; }
+.vidrada button.obter:hover label { color: #fff; }
+.vidrada button.obter.tem { background: @realce; }
+.vidrada .faixa { padding: 30px 34px; }
+.vidrada .faixa.baixa { padding: 18px 24px; }
+.vidrada .faixa .titulo { font-size: 27px; font-weight: bold; color: #fff; }
+.vidrada .faixa progressbar trough { background: alpha(#fff,.25); border: none; min-height: 7px; border-radius: 4px; }
+.vidrada .faixa progressbar progress { background: #fff; border: none; min-height: 7px; border-radius: 4px; }
+.vidrada .faixa button.claro { background: #fff; border-color: transparent; padding: 7px 20px; border-radius: 18px; font-weight: bold; }
+.vidrada .faixa button.claro label { color: #14509c; }
+.vidrada .faixa button.claro:hover { background: #e4efff; }
+.vidrada .faixa button.vidro { background: alpha(#fff,.16); border: 1px solid alpha(#fff,.30); padding: 7px 18px; border-radius: 18px; }
+.vidrada .faixa button.vidro label { color: #fff; }
+.vidrada .faixa button.vidro:hover { background: alpha(#fff,.28); }
+.vidrada .faixa button:disabled { opacity: .55; }
+.vidrada .cartao.lista { padding: 6px 18px; }
+.vidrada .cartao.kairo-novo { padding: 20px 22px; border-radius: 18px; }
+.vidrada .cartao separator { background: @borda; min-height: 1px; }
+.vidrada .grande { font-size: 21px; font-weight: bold; }
+.vidrada .lado.loja button { padding: 5px 10px; }
+.vidrada .conta { background: #2f7df0; color: #fff; font-size: 11px; font-weight: bold; padding: 1px 7px; border-radius: 9px; }
+.vidrada .capa-ok { background: linear-gradient(115deg, #0b5f4c, #14906a 55%, #35c78c); }
+.vidrada .etiqueta { background: alpha(#4f8df5,.20); color: @txt; font-size: 12px; font-weight: 600; padding: 2px 11px; border-radius: 10px; }
+.vidrada .pingo { min-width: 8px; min-height: 8px; border-radius: 4px; background: #4d95f7; }
+.selo-vivo { background: rgba(10,30,70,.62); color: #fff; font-size: 10px; font-weight: bold; padding: 1px 7px; border-radius: 8px; }
+.vidrada .olho { font-size: 11px; opacity: .85; }
+.vidrada .numero { font-size: 26px; font-weight: 300; color: @txt; }
+.vidrada button.ponto { min-width: 8px; min-height: 8px; padding: 0; border: none; border-radius: 4px; background: @realce; box-shadow: none; transition: 200ms ease; }
+.vidrada button.ponto.atual { min-width: 24px; background: #4d95f7; }
+.vidrada button.telha { border: none; border-radius: 16px; padding: 14px 16px; box-shadow: none; }
+.vidrada button.telha label { color: #fff; text-shadow: none; }
+.vidrada button.telha:hover { box-shadow: inset 0 0 0 60px alpha(white,.12); }
+.vidrada .capa-azul { background: linear-gradient(115deg, #0b2f6b, #1767c4 55%, #35a7e8); }
+.vidrada .capa-verde { background: linear-gradient(115deg, #0d6b53, #1f9d62 55%, #d9a928); }
+.vidrada .capa-roxa { background: linear-gradient(115deg, #3a2a9c, #6a4be0 55%, #a86cf0); }
+.vidrada .capa-rosa { background: linear-gradient(115deg, #8a1f7a, #d1427f 55%, #f28a5b); }
+.vidrada .capa-laranja { background: linear-gradient(115deg, #8f2d1c, #d9622b 55%, #efae3f); }
+.vidrada .cor0 { background: linear-gradient(120deg, #1666c9, #3aa0ee); } .vidrada .cor1 { background: linear-gradient(120deg, #4348d6, #1aa3cc); }
+.vidrada .cor2 { background: linear-gradient(120deg, #a5307f, #e0608f); } .vidrada .cor3 { background: linear-gradient(120deg, #5a3cc4, #9170ec); }
+.vidrada .cor4 { background: linear-gradient(120deg, #b3541a, #e8963a); } .vidrada .cor5 { background: linear-gradient(120deg, #127a62, #2fb283); }
+.vidrada .cor8 { background: linear-gradient(120deg, #8636b6, #d765b4); } .vidrada .cor9 { background: linear-gradient(120deg, #4f6796, #869dcb); }
+.vidrada .cor6 { background: linear-gradient(120deg, #3d4a63, #66799c); } .vidrada .cor7 { background: linear-gradient(120deg, #a83240, #dc6464); }
+
+/* Widgets da área de trabalho e Kairo Search */
+#mesa .widget label, #mesa .widget image { color: @txt; text-shadow: none; }
+#mesa .widget .suave, #mesa .widget .fraco { color: @fraco; }
+#mesa .widget .fraco { font-size: 14px; }
+#mesa .widget .campo { font-size: 15px; color: @fraco; }
+#mesa .widget .subtitulo { font-size: 15px; font-weight: bold; }
+#mesa .widget .numero { font-size: 28px; font-weight: 300; }
+#mesa .widget .relogio-grande { font-size: 58px; font-weight: 300; }
+#mesa .widget calendar { color: @txt; background: transparent; border: none; }
+#mesa .widget calendar:selected { background: #3a7bea; color: #fff; border-radius: 8px; }
+#mesa .widget calendar.button { color: @txt; }
+#mesa .widget calendar.header { border: none; background: transparent; }
+#mesa .widget scrolledwindow, #mesa .widget viewport { background: transparent; border: none; }
+#mesa .widget textview, #mesa .widget textview text { background: transparent; color: @txt; caret-color: @txt; font-size: 13px; }
+#mesa .widget .nota { background: @campo; border-radius: 12px; }
+#mesa .widget progressbar trough { background: @campo; border: none; border-radius: 4px; min-height: 7px; }
+#mesa .widget progressbar progress { background: #4f8df5; border: none; border-radius: 4px; min-height: 7px; }
+#iniciar .busca-grande { font-size: 17px; min-height: 32px; }
+#iniciar .suave { color: @fraco; }
+
+/* caixas de diálogo */
+.caixa, .caixa box, .caixa buttonbox { background: transparent; }
+.caixa { color: @txt; }
+.caixa label { color: @txt; text-shadow: none; }
+.caixa .suave { color: @fraco; }
+.caixa .erro { color: #e5606c; font-weight: bold; }
+.caixa .bolha { min-width: 44px; min-height: 44px; border-radius: 22px; background: linear-gradient(135deg, #4a98ff, #6a5cf5); }
+.caixa .bolha image { color: #fff; }
+.caixa entry { background: @campo; border: 1px solid @borda; border-radius: 12px; min-height: 28px; }
+.caixa button { border-radius: 12px; min-height: 26px; padding: 6px 20px; background: @realce; border: 1px solid @borda; color: @txt; font-weight: 600; }
+.caixa buttonbox button { min-width: 84px; }
+.caixa button:hover { background: alpha(@txt,.20); }
+.caixa button:focus { box-shadow: 0 0 0 3px alpha(#5b9cff,.45); }
+.caixa button.suggested-action { background: linear-gradient(120deg, #2f86ff, #6a5cf5); border-color: transparent; }
+.caixa button.suggested-action:hover { background: linear-gradient(120deg, #4a98ff, #7f72ff); }
+.caixa button.destructive-action { background: #c93347; border-color: transparent; }
+.caixa button.destructive-action:hover { background: #dc4459; }
+.caixa button.suggested-action label, .caixa button.destructive-action label { color: #fff; }
+.caixa scrolledwindow, .caixa viewport, .caixa list, .caixa row { background: transparent; }
+.caixa row { border-radius: 10px; }
+.caixa row:hover, .caixa row:selected { background: @realce; }
+button.bola, .vidrada button.bola { padding: 3px; border: none; border-radius: 40px; background: transparent; box-shadow: none; }
+button.bola:hover, button.bola:focus { background: @realce; }
+
+/* Gerenciador de Tarefas */
+.vidrada .quadro { background: @cartao; border: 1px solid @borda; border-radius: 14px; }
+.vidrada .lista-tarefas, .vidrada .lista-tarefas:not(:selected) { background: transparent; color: @txt; }
+.vidrada .lista-tarefas:selected { border-radius: 0; background: alpha(#4d95f7, .38); color: @txt; }
+.vidrada .lista-tarefas header button { background: transparent; border: none; border-bottom: 1px solid @borda; border-radius: 0; box-shadow: none; color: @txt; padding: 8px 10px; font-weight: 600; }
+.vidrada button.medidor { padding: 10px 12px; }
+.vidrada button.medidor.atual { background: @realce; box-shadow: inset 0 0 0 1.5px #4d95f7; }
+#barra button.teclado label { font-size: 12px; font-weight: 600; }
+
+/* Arquivos */
+.vidrada .arquivos-grade { background: transparent; color: @txt; }
+.vidrada .arquivos-grade:selected { background: alpha(#4d95f7, .38); color: @txt; border-radius: 12px; }
+.vidrada .detalhes { border-left: 1px solid @borda; background: @lado; }
+.vidrada .previa-texto, .vidrada textview.previa-texto text { font-family: "DejaVu Sans Mono", monospace; font-size: 11px; background: transparent; color: @txt; }
+.calculadora .visor { background: @campo; border: 1px solid @borda; border-radius: 16px; padding: 8px 12px; }
+.calculadora entry.conta { background: transparent; border: none; box-shadow: none; font-size: 27px; font-weight: 300; padding: 4px 0; min-height: 40px; color: @txt; }
+.calculadora .resultado { font-size: 16px; color: @fraco; min-height: 24px; }
+.calculadora .resultado.erro { color: #ff8a96; }
+.calculadora button.modo { background: transparent; border: none; box-shadow: none; border-radius: 11px; padding: 5px 9px; color: @fraco; font-size: 12px; }
+.calculadora button.modo.atual { background: @realce; color: @txt; }
+.calculadora button.tecla { background: @cartao; border: 1px solid @borda; border-radius: 15px; padding: 2px; min-height: 34px; font-size: 15px; color: @txt; }
+.calculadora button.tecla.num { font-size: 19px; background: @realce; }
+.calculadora button.tecla.sinal { font-size: 21px; color: #5aa5ff; }
+.calculadora button.tecla.igual { font-size: 21px; color: #fff; border-color: transparent; background-image: linear-gradient(120deg, #1477c9, #4f5fe0); }
+.calculadora button.tecla.igual label { color: #fff; }
+.calculadora button.tecla:hover { border-color: #5aa5ff; }
+.calculadora button.tecla:disabled { opacity: .35; }
+.calculadora button.base { background: transparent; border: 1px solid transparent; box-shadow: none; border-radius: 10px; padding: 4px 10px; }
+.calculadora button.base.atual { background: @realce; border-color: @borda; }
+.calculadora .lado button.linha { background: transparent; border: none; box-shadow: none; border-radius: 10px; padding: 5px 9px; }
+.vidrada .trilha { background: @campo; border: 1px solid @borda; border-radius: 12px; min-height: 36px; padding: 0 4px; }
+.vidrada button.migalha { background: transparent; border: none; box-shadow: none; padding: 4px 9px; min-height: 22px; border-radius: 9px; }
+.vidrada button.migalha:hover { background: @realce; }
+.vidrada button.migalha.atual label { font-weight: 600; }
+.vidrada .grupo { padding: 12px 10px 4px 10px; font-size: 12px; }
+.vidrada button.redondo { min-width: 34px; min-height: 34px; padding: 0; border-radius: 17px; background: transparent; border-color: transparent; box-shadow: none; }
+.vidrada button.redondo:hover { background: @realce; }
+.vidrada button.redondo:disabled { opacity: .35; }
+.vidrada button.mini { min-width: 26px; min-height: 26px; }
+.vidrada button.disco { padding: 16px; }
+.vidrada .pe-arquivos { padding: 9px 16px; min-height: 22px; }
+.vidrada .fita-abas { padding: 10px 14px 0 14px; }
+.vidrada .aba { background: @cartao; border: 1px solid @borda; border-radius: 12px; padding: 0 5px 0 0; }
+.vidrada .aba.atual { background: @realce; }
+.vidrada .aba.chama { border-color: #5aa5ff; }
+.terminal .topo-abas { padding: 9px 12px 7px 12px; }
+.terminal scrollbar, .terminal notebook, .terminal notebook stack, .terminal searchbar > revealer > box { background: transparent; border: none; box-shadow: none; }
+.vidrada .aba > button { background: transparent; border: none; box-shadow: none; }
+.vidrada .aba > button:first-child { padding: 5px 6px 5px 11px; min-height: 22px; border-radius: 12px; }
+.vidrada .aba.atual label { font-weight: 600; }
+.vidrada button.fechar-aba { min-width: 22px; min-height: 22px; border-radius: 11px; opacity: .7; }
+.vidrada button.fechar-aba:hover { opacity: 1; background: @realce; }
+.vidrada .selo-linux { background: alpha(#f0a020, .22); color: @txt; font-size: 11px; font-weight: 600; padding: 1px 9px; border-radius: 9px; }
+.vidrada .nivel-sim { background: alpha(#30c878, .24); font-size: 12px; font-weight: 600; padding: 2px 11px; border-radius: 10px; }
+.vidrada .nivel-talvez { background: alpha(#f0b020, .24); font-size: 12px; font-weight: 600; padding: 2px 11px; border-radius: 10px; }
+.vidrada .nivel-dificil { background: alpha(#f07828, .24); font-size: 12px; font-weight: 600; padding: 2px 11px; border-radius: 10px; }
+.vidrada .nivel-nao { background: alpha(#ec4860, .24); font-size: 12px; font-weight: 600; padding: 2px 11px; border-radius: 10px; }
+.vidrada .solte { padding: 22px; border: 2px dashed @realce; }
+
+/* Bandeja: programas em segundo plano */
+#barra button.item-bandeja, #balao button.item-bandeja { background: transparent; border: 1px solid transparent; box-shadow: none; border-radius: 10px; padding: 8px; min-width: 0; min-height: 0; }
+#barra button.item-bandeja { padding: 0 6px; margin: 9px 1px; }
+#barra button.item-bandeja:hover, #balao button.item-bandeja:hover { background: @realce; }
+#balao button.item-bandeja.atencao, #barra button.item-bandeja.atencao, #barra button.aviso.atencao { background: alpha(#f0a020, .30); }
+#balao flowboxchild { padding: 0; background: transparent; }
+#balao checkbutton label { color: @fraco; font-size: 12px; }
+#balao .antigo { background: #1b2546; }

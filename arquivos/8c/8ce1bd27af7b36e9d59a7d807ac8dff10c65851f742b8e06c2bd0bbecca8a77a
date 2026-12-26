@@ -1,0 +1,71 @@
+#!/bin/sh
+# Kairo Optimize: parte que roda como administrador. Só aceita as ações abaixo e só apaga o que o sistema sabe refazer.
+# Uso: ver | limpar pacotes registros sobras | modo economia|equilibrado|desempenho | ajustar | automatico sim|nao | semanal
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+export ASSUME_ALWAYS_YES=yes LC_ALL=C.UTF-8 LOCK_RETRIES=300
+erro() { echo "ERRO: $*"; exit 1; }
+D=${KAIRO_DB:-/var/db/kairo}; mkdir -p "$D"
+# Peças do Kairo OS que o gerenciador poderia tomar por sobra
+PROTEGIDOS='^(sudo|xorg-.*|xfce4-.*|lightdm.*|gtk3|libwnck3|python3.*|papirus-.*|noto-.*|dejavu|dbus|chromium|powershell|dotnet.*|vte3|xterm|xcape|xprop|xinit|xinput|xhost|.*-kmod.*|.*firmware.*|.*nvidia.*|xf86-.*|mesa-.*|.*microcode.*|webcamd|linux.*|wine.*|FreeBSD-.*)$'
+kb() { du -skxc "$@" 2>/dev/null | awk 'END{print $1 + 0}'; }
+# Registros antigos, já compactados ou numerados, e cópias da memória feitas quando o sistema caiu. O registro em uso fica
+registros() { find /var/log /var/crash -xdev -type f \( -name '*.bz2' -o -name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.log.[0-9]*' -o -name 'messages.[0-9]*' -o -name 'vmcore.*' \) "$@" 2>/dev/null; }
+freq() { [ "$(sysctl -n kern.vm_guest 2>/dev/null)" = none ] && [ -n "$(sysctl -n dev.cpu.0.freq_levels 2>/dev/null)$(sysctl -n dev.hwpstate_intel.0.epp 2>/dev/null)" ]; }
+limpar_registros() { registros -exec rm -f {} +; }
+case "$1" in
+ver)
+	echo "pacotes=$(kb /var/cache/pkg)"
+	echo "registros=$(registros -exec du -sk {} + | awk '{s += $1} END{print s + 0}')"
+	echo "sobras=$(pkg query -e '%a = 1 && %#r = 0' '%n %sb' 2>/dev/null | awk -v p="$PROTEGIDOS" '$1 !~ p {s += $2} END{printf "%d\n", s / 1024}')"
+	echo "modo=$(cat "$D/modo" 2>/dev/null || echo equilibrado)"; freq && echo "modos=1"
+	mount | grep ' on / ' | grep -q noatime && echo "ajustado=1"
+	[ -e "$D/limpeza-manual" ] || echo "automatico=1"
+	geom disk list 2>/dev/null | grep -qE 'rotationrate: [1-9][0-9]{3}' && echo "hd=1"
+	[ -e /dev/dri/card0 ] || [ "$(sysctl -n kern.vm_guest 2>/dev/null)" != none ] || echo "semvideo=1"
+	echo "fim=1" ;;
+limpar)
+	shift; n=$#; i=0
+	for x; do
+		p=$((5 + i * 90 / n)); i=$((i + 1))
+		case "$x" in
+		pacotes)   echo "@$p Apagando instaladores já usados"; pkg clean -a >/dev/null 2>&1 || echo "AVISO: os instaladores não foram apagados agora." ;;
+		registros) echo "@$p Apagando registros antigos"; limpar_registros ;;
+		sobras)
+			echo "@$p Tirando partes de programas já removidos"
+			pkg query -e '%a = 1 && %#r = 0' '%n' | grep -E "$PROTEGIDOS" | while read -r q; do pkg set -A 0 "$q" >/dev/null 2>&1; done
+			pkg autoremove 2>&1 || echo "AVISO: as sobras não foram tiradas agora." ;;
+		*) erro "limpeza desconhecida." ;;
+		esac
+	done; echo "@100 Pronto" ;;
+modo)
+	# powerd escolhe a velocidade do processador; os Intel mais novos escolhem sozinhos e recebem só a preferência (0 = rápido, 100 = econômico)
+	case "$2" in
+	economia)    f="-a adaptive -b minimum"; e=85 ;;
+	equilibrado) f="-a hiadaptive -b adaptive"; e=50 ;;
+	desempenho)  f="-a maximum -b hiadaptive"; e=10 ;;
+	*) erro "modo desconhecido." ;;
+	esac
+	freq || erro "este computador não deixa o sistema escolher a velocidade do processador."
+	sysrc powerd_enable=YES powerd_flags="$f" >/dev/null || erro "não foi possível gravar."
+	service powerd restart >/dev/null 2>&1
+	i=0; while sysctl "dev.hwpstate_intel.$i.epp=$e" >/dev/null 2>&1; do i=$((i + 1)); done
+	echo "$2" > "$D/modo"; chmod 644 "$D/modo" ;;
+preferencia)	# ao ligar (rc.d/kairo_drivers): os Intel mais novos esquecem a preferência
+	case "$(cat "$D/modo" 2>/dev/null)" in economia) e=85 ;; desempenho) e=10 ;; *) exit 0 ;; esac
+	i=0; while sysctl "dev.hwpstate_intel.$i.epp=$e" >/dev/null 2>&1; do i=$((i + 1)); done; true ;;
+ajustar)
+	T=${KAIRO_ETC:-/etc}
+	# Sem isto, só ler um arquivo já grava a hora da leitura no disco. Num HD, é metade do trabalho ao abrir programas
+	sed -i '' -E 's/^([^#[:space:]]+[[:space:]]+\/[[:space:]]+ufs[[:space:]]+)rw([[:space:]])/\1rw,noatime\2/' "$T/fstab"
+	[ "$T" != /etc ] || ! grep -qE '^[^#[:space:]]+[[:space:]]+/[[:space:]]+ufs[[:space:]]+rw,noatime' /etc/fstab || mount -u -o noatime / 2>/dev/null
+	# Num HD, ler mais adiante de cada vez evita idas e voltas da cabeça do disco
+	! geom disk list 2>/dev/null | grep -qE 'rotationrate: [1-9][0-9]{3}' || grep -q '^vfs.read_max=' "$T/sysctl.conf" 2>/dev/null || { echo vfs.read_max=128 >> "$T/sysctl.conf"; sysctl vfs.read_max=128 >/dev/null 2>&1; }
+	# Um clique passa na frente de um cálculo pesado
+	grep -q '^kern.sched.preempt_thresh=' "$T/sysctl.conf" 2>/dev/null || { echo kern.sched.preempt_thresh=224 >> "$T/sysctl.conf"; sysctl kern.sched.preempt_thresh=224 >/dev/null 2>&1; }
+	true ;;
+automatico) case "$2" in sim) rm -f "${D:?}/limpeza-manual" ;; nao) : > "$D/limpeza-manual" ;; *) erro "valor inválido." ;; esac ;;
+semanal)	# kairo_programas.py chama de três em três horas; aqui se decide se já passou uma semana
+	[ ! -e "$D/limpeza-manual" ] && [ -z "$(find "$D/limpeza" -mtime -7 2>/dev/null)" ] || exit 0
+	: > "$D/limpeza"; pkg clean -a >/dev/null 2>&1; limpar_registros ;;
+*) erro "ação desconhecida." ;;
+esac

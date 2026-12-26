@@ -1,0 +1,46 @@
+# PowerShell no Kairo OS: cores do sistema, a pasta na aba e os nomes que quem vem do Windows espera.
+# Ajustes pessoais vão no seu perfil ($PROFILE), que é lido antes deste arquivo.
+$script:e = [char]27
+$claro = $false
+try { $claro = (Get-Content "$HOME/.config/kairo/config.json" -Raw -ErrorAction Stop | ConvertFrom-Json).modo -eq 'claro' } catch { }
+if (-not (Test-Path Variable:global:KairoPrompt)) {
+    $global:KairoPrompt = $true
+    function global:prompt {
+        $ok = $?; $u = $LASTEXITCODE; $l = $ExecutionContext.SessionState.Path.CurrentLocation
+        # Conta a pasta ao Terminal: a aba mostra o nome dela, e a próxima abre no mesmo lugar
+        if ($l.Provider.Name -eq 'FileSystem') { [Console]::Write("$script:e]7;file://$([Uri]::EscapeDataString([Environment]::MachineName))$([Uri]::EscapeUriString($l.ProviderPath))$script:e\") }
+        $p = "$l"; if ($p -eq $HOME) { $p = '~' } elseif ($p.StartsWith("$HOME/")) { $p = '~' + $p.Substring($HOME.Length) }
+        $cor = if ($ok) { '34' } else { '31' }
+        $global:LASTEXITCODE = $u
+        "$script:e[1;36mPS$script:e[0m $script:e[1;${cor}m$p$script:e[0m$('>' * ($NestedPromptLevel + 1)) "
+    }
+}
+if (Get-Module -ListAvailable PSReadLine) {
+    Import-Module PSReadLine -ErrorAction SilentlyContinue
+    try {
+        $c = if ($claro) { @{ Command = "$e[34m"; Parameter = "$e[36m"; String = "$e[32m"; Variable = "$e[35m"; Number = "$e[33m"; Operator = "$e[90m"; Comment = "$e[90m"; Error = "$e[31m"; InlinePrediction = "$e[90m"; Default = "$e[39m"; Member = "$e[39m"; Type = "$e[36m" } }
+             else { @{ Command = "$e[93m"; Parameter = "$e[96m"; String = "$e[92m"; Variable = "$e[95m"; Number = "$e[94m"; Operator = "$e[37m"; Comment = "$e[90m"; Error = "$e[91m"; InlinePrediction = "$e[90m"; Default = "$e[39m"; Member = "$e[39m"; Type = "$e[36m" } }
+        Set-PSReadLineOption -Colors $c -PredictionSource History -ErrorAction Stop
+        Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
+        Set-PSReadLineKeyHandler -Key UpArrow -Function HistorySearchBackward
+        Set-PSReadLineKeyHandler -Key DownArrow -Function HistorySearchForward
+    } catch { }
+}
+# Programas do Windows e o que faz o papel deles aqui
+function global:explorer { $a = @($args); if ($a.Count) { $a[0] = "$(Resolve-Path $a[0])" } else { $a = @("$HOME") }; Start-Process kairo-arquivos -ArgumentList "`"$($a[0])`"" }
+function global:notepad { if ($args.Count) { Start-Process mousepad -ArgumentList "`"$($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath("$($args[0])"))`"" } else { Start-Process mousepad } }
+function global:calc { Start-Process kairo-calculadora }
+function global:taskmgr { Start-Process kairo-tarefas }
+function global:control { Start-Process kairo-painel }
+function global:ipconfig { ifconfig @args }
+function global:tasklist { ps -axo pid,user,%cpu,%mem,comm @args }
+function global:systeminfo { kfetch @args }
+# winget: os mesmos verbos, feitos pelo gerenciador de pacotes do Kairo
+function global:winget {
+    $v, $r = $args; $r = @($r | Where-Object { $_ -and "$_" -notlike '-*' })
+    switch ("$v") {
+        'install' { kpm instalar @r } 'add' { kpm instalar @r } 'uninstall' { kpm remover @r } 'remove' { kpm remover @r }
+        'search' { kpm buscar @r } 'find' { kpm buscar @r } 'show' { kpm info @r } 'list' { kpm listar @r } 'upgrade' { kpm atualizar @r } 'update' { kpm atualizar @r }
+        default { 'winget install NOME   winget search TEXTO   winget list   winget upgrade   winget uninstall NOME' }
+    }
+}

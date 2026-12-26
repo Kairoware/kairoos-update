@@ -1,0 +1,146 @@
+"""Desenha os ícones de pastas, lixeira e discos do Kairo OS, em vetor (SVG). O que não está aqui vem do Papirus.
+Obra original da Kairoware. libexec/kairo-identidade chama ao instalar e atualizar. Uso: kairo_icones.py PASTA-DE-ICONES
+Na cor da pessoa (Configurações, Aparência), uma cópia fica na pasta dela: ver tema_da_pessoa()."""
+import colorsys, hashlib, math, os, re, shutil, sys
+sys.dont_write_bytecode = True
+VERSAO = "4"          # mudar aqui refaz os ícones de quem já tem
+TEMAS = {"Kairo-Icones": "Papirus-Dark", "Kairo-Icones-Claro": "Papirus-Light"}
+BASE = "#4d95f7"; FICA = {"#ffb852", "#ff5c8c", "#7dffb8", "#fff", "#0f1730", "#0b1230"}          # estas cores não mudam
+def tingir(svg_, cor):
+    """O mesmo desenho em outra cor: gira os azuis até ela e acompanha a saturação e a claridade."""
+    if not cor: return svg_
+    hls = lambda h: colorsys.rgb_to_hls(*(int(h[i:i+2], 16)/255 for i in (1, 3, 5))); (ta, la, sa), (tb, lb, sb) = hls(cor), hls(BASE)
+    def x(m):
+        h = m[0]
+        if h in FICA: return h
+        t, l, s = hls(h); t = (ta + (t - tb)*.55) % 1; l = max(.08, min(.97, l + (la - lb)*.55*(1 - abs(2*l - 1)))); return "#%02x%02x%02x" % tuple(round(255*v) for v in colorsys.hls_to_rgb(t, l, min(1, s*sa/sb)))
+    return re.sub(r"#[0-9a-f]{6}", x, svg_)
+def lin(i, cs, y=1, x=0): return f'<linearGradient id="{i}" x1="0" y1="0" x2="{x}" y2="{y}">' + "".join(f'<stop offset="{o}" stop-color="{c}"' + (f' stop-opacity="{a}"' if a < 1 else "") + "/>" for o, c, a in cs) + "</linearGradient>"
+G = 'fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"'
+# Símbolos na frente da pasta, no meio de uma folha de 24 x 24
+S = {"": "", "casa": f'<path {G} d="M3 11.5 12 4l9 7.5M5.6 10v9.6h12.8V10"/>', "tela": f'<rect {G} x="2.6" y="4" width="18.8" height="12.6" rx="2.6"/><path {G} d="M8.4 20.6h7.2"/>', "texto": f'<path {G} d="M4 5h16M4 12h16M4 19h9"/>', "baixar": f'<path {G} d="M12 3v12M6.4 10 12 15.6 17.6 10M4 20.6h16"/>',
+     "foto": f'<rect {G} x="2.6" y="4" width="18.8" height="16" rx="3"/><path {G} d="m4 17.4 5.2-5.2 4 4 2.6-2.6 4.6 4.4"/><circle cx="15.8" cy="8.8" r="1.9" fill="#fff"/>', "musica": f'<path {G} d="M9 17.6V5l10.6-1.8v12.4"/><circle cx="6.4" cy="17.8" r="3.2" fill="#fff"/><circle cx="17" cy="15.8" r="3.2" fill="#fff"/>',
+     "video": f'<rect {G} x="2.4" y="5" width="13.4" height="14" rx="3"/><path d="M17.6 10.4 22.4 7v10l-4.8-3.4z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>', "gente": f'<circle {G} cx="12" cy="7.4" r="3.8"/><path {G} d="M4 20.6c.6-4.6 4-6.6 8-6.6s7.4 2 8 6.6"/>',
+     "estrela": '<path d="m12 2.6 2.9 6 6.5.9-4.7 4.6 1.1 6.5-5.8-3.1-5.8 3.1 1.1-6.5L2.600 9.500l6.500-.900z" fill="#fff" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/>', "modelo": f'<path {G} d="M5 3.400h9l5 5v12.200H5zM13.600 3.800v5h5"/>', "rede": f'<circle {G} cx="12" cy="12" r="9"/><path {G.replace("3.6", "2.6")} d="M3 12h18M12 3c3.400 3.200 3.400 14.800 0 18M12 3c-3.400 3.200-3.400 14.800 0 18"/>', "mais": f'<path {G} d="M12 4v16M4 12h16"/>'}
+def svg(defs, corpo): return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><defs>{defs}</defs>{corpo}</svg>\n'
+def pasta(simbolo="", aberta=False, pequena=False):
+    """Fundo mais escuro com a orelha e, na frente, uma placa de vidro nas cores do Kairo."""
+    d = lin("a", ((0, "#2f7df0", 1), (1, "#3b46c8", 1)), 1, .6) + lin("b", ((0, "#6cc6ff", 1), (.45, "#4d95f7", 1), (1, "#6a5cf5", 1)), 1, .8) + lin("c", ((0, "#fff", .75), (.35, "#fff", .12), (1, "#fff", .05))) + lin("p", ((0, "#fff", 1), (1, "#d7e4ff", 1)))
+    topo = 27 if aberta else 22; frente = f"M8 {topo + 5}a5 5 0 0 1 5-5h38a5 5 0 0 1 5 5l{'2.4' if aberta else '0'} {53 - topo - 11}a6 6 0 0 1-6 6h-{40 + (4.8 if aberta else 0)}a6 6 0 0 1-6-6z" if not aberta else "M5.200 32.400A5 5 0 0 1 10.200 27h43.600a5 5 0 0 1 5 5.400l-1.300 17.200A6 6 0 0 1 51.500 55h-39a6 6 0 0 1-6-5.400z"
+    if not aberta: frente = "M7 27a5 5 0 0 1 5-5h40a5 5 0 0 1 5 5v22a6 6 0 0 1-6 6H13a6 6 0 0 1-6-6z"
+    c = "" if pequena else '<ellipse cx="32" cy="56.600" rx="23" ry="3" fill="#0b1230" opacity=".18"/>'
+    c += '<path d="M7 17a6 6 0 0 1 6-6h11.400a6 6 0 0 1 4.300 1.800l2.500 2.600A6 6 0 0 0 35.500 17H51a6 6 0 0 1 6 6v24a6 6 0 0 1-6 6H13a6 6 0 0 1-6-6z" fill="url(#a)"/>'
+    if not pequena: c += '<rect x="12.500" y="18.400" width="39" height="20" rx="3.400" fill="url(#p)" opacity=".92"/>'
+    c += f'<path d="{frente}" fill="url(#b)"/>' + ("" if pequena else f'<path d="{frente}" fill="none" stroke="url(#c)" stroke-width="1.500"/>')
+    if S[simbolo]: k = 1.06 if pequena else .80; y = 39.200 if not aberta else 41.200; c += f'<g transform="translate({32 - 12*k:.2f} {y - 12*k:.2f}) scale({k})" opacity=".96">{S[simbolo]}</g>'
+    return svg(d, c)
+def lixeira(cheia=False, pequena=False):
+    d = lin("a", ((0, "#b9d2ff", 1), (.5, "#7fa2f2", 1), (1, "#5a62dc", 1)), 1, .7) + lin("b", ((0, "#e6efff", 1), (1, "#8fb0f8", 1)), 1, .5) + lin("c", ((0, "#fff", .8), (1, "#fff", .1)))
+    c = "" if pequena else '<ellipse cx="32" cy="58" rx="18" ry="2.800" fill="#0b1230" opacity=".20"/>'
+    if cheia: c += '<path d="m17 20 6-12.500 10.500 4.400L31 21z" fill="#ffb852"/><path d="m27 20 5-15 12 4.600-3 11z" fill="#fff"/><path d="m36 20 7.500-9.500 6.500 7-2.500 4z" fill="#ff5c8c"/>'
+    c += '<path d="M14.600 22h34.800l-2.600 29.600A6 6 0 0 1 40.800 57H23.200a6 6 0 0 1-6-5.400z" fill="url(#a)"/>'
+    if not pequena: c += '<path d="M14.600 22h34.800l-2.600 29.600A6 6 0 0 1 40.800 57H23.200a6 6 0 0 1-6-5.400z" fill="none" stroke="url(#c)" stroke-width="1.500"/>'
+    c += f'<path d="m25.200 30 1.200 18.500M32 30v18.500M38.800 30l-1.200 18.500" fill="none" stroke="#fff" stroke-opacity=".85" stroke-width="{3.600 if pequena else 2.700}" stroke-linecap="round"/>'
+    if cheia: c += '<rect x="11" y="18.500" width="42" height="6.600" rx="3.300" fill="url(#b)"/>'
+    else: c += '<rect x="11" y="14.500" width="42" height="7.600" rx="3.800" fill="url(#b)"/><path d="M25.400 14v-1.600a4 4 0 0 1 4-4h5.200a4 4 0 0 1 4 4V14" fill="none" stroke="#a9c3fb" stroke-width="3.400" stroke-linecap="round"/>'
+    return svg(d, c)
+def computador():
+    d = lin("a", ((0, "#59f2ff", 1), (.5, "#5c6bff", 1), (1, "#b866ff", 1)), 1, 1) + lin("b", ((0, "#e6ecfb", 1), (1, "#a9b8dc", 1)))
+    return svg(d, '<ellipse cx="32" cy="57.600" rx="17" ry="2.600" fill="#0b1230" opacity=".20"/><path d="M26 44h12l2 9H24z" fill="#8b9bc4"/><rect x="19.500" y="51.500" width="25" height="4.600" rx="2.300" fill="url(#b)"/><rect x="5" y="9" width="54" height="37" rx="6.500" fill="url(#b)"/><rect x="8.400" y="12.400" width="47.200" height="30.200" rx="4" fill="#0f1730"/><rect x="8.400" y="12.400" width="47.200" height="30.200" rx="4" fill="url(#a)" opacity=".88"/><path d="M8.400 16.400a4 4 0 0 1 4-4h26L22 42.600h-9.600a4 4 0 0 1-4-4z" fill="#fff" opacity=".16"/>')
+def disco(tipo="hd"):
+    d = lin("a", ((0, "#eef3ff", 1), (1, "#a5b5dc", 1))) + lin("b", ((0, "#6cc6ff", 1), (1, "#6a5cf5", 1)), 1, 1)
+    if tipo == "usb": return svg(d, '<ellipse cx="32" cy="59" rx="12" ry="2.200" fill="#0b1230" opacity=".20"/><rect x="23" y="5" width="18" height="16" rx="2.600" fill="url(#a)"/><path d="M28 10.500v5M36 10.500v5" stroke="#5a6a94" stroke-width="3" stroke-linecap="round"/><rect x="17.500" y="19" width="29" height="39" rx="8" fill="url(#b)"/><path d="M19 27a7 7 0 0 1 7-7h12a7 7 0 0 1 7 7" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="1.500"/><circle cx="32" cy="45" r="4.400" fill="#fff" opacity=".92"/>')
+    if tipo == "cd": return svg(d, '<circle cx="32" cy="32" r="26" fill="url(#a)"/><path d="M32 6a26 26 0 0 1 22.500 13L39 28a8 8 0 0 0-7-4zM32 58A26 26 0 0 1 9.500 45L25 36a8 8 0 0 0 7 4z" fill="url(#b)" opacity=".75"/><circle cx="32" cy="32" r="8" fill="#fff"/><circle cx="32" cy="32" r="3.600" fill="#55607c"/>')
+    return svg(d, '<ellipse cx="32" cy="55" rx="24" ry="2.800" fill="#0b1230" opacity=".20"/><path d="M15.500 13h33a6 6 0 0 1 5.700 4.100L60 35H4l5.800-17.900A6 6 0 0 1 15.500 13z" fill="url(#a)"/><rect x="4" y="32" width="56" height="21" rx="6.500" fill="url(#b)"/><path d="M5 38.500A6 6 0 0 1 10.500 33h43a6 6 0 0 1 5.500 5.500" fill="none" stroke="#fff" stroke-opacity=".5" stroke-width="1.500"/><circle cx="50.500" cy="43" r="3" fill="#7dffb8"/><path d="M12 43h20" stroke="#fff" stroke-opacity=".85" stroke-width="3.400" stroke-linecap="round"/>')
+P = [("folder", "", "inode-directory folder-blue gtk-directory folder-visiting stock_folder"), ("user-home", "casa", "folder-home folder_home gnome-fs-home"), ("user-desktop", "tela", "folder-desktop desktop gnome-fs-desktop"), ("folder-documents", "texto", "folder-text library-documents"), ("folder-download", "baixar", "folder-downloads"), ("folder-pictures", "foto", "folder-images folder-image folder-photo"),
+     ("folder-music", "musica", "folder-sound folder-audio library-music"), ("folder-videos", "video", "folder-video library-video"), ("folder-publicshare", "gente", "folder-public folder-image-people"), ("folder-templates", "modelo", "folder-template"), ("folder-bookmark", "estrela", "folder-favorites folder-bookmarks user-bookmarks-folder"), ("folder-remote", "rede", "folder-network network-workgroup gnome-fs-smb"), ("folder-new", "mais", "folder-add")]
+# ---------- Configurações: quadrado com degradê e símbolo branco, como os aplicativos ----------
+B = 'fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"'
+CFG = {"aparencia": ("#ff8a5c", "#d94fa0", f'<path {B} d="M32 15c10 0 17.500 6.600 17.500 15.500 0 5.500-4 8-8.500 8h-4.500c-3 0-4 2.600-2.600 4.800 1.700 2.700 0 5.700-3.400 5.700C20.500 49 14.500 41.500 14.500 32S22 15 32 15z"/><circle cx="24" cy="28" r="3.200" fill="#fff"/><circle cx="33" cy="23.500" r="3.200" fill="#fff"/><circle cx="41.500" cy="28.500" r="3.200" fill="#fff"/>'),
+       "barra": ("#5aa5ff", "#4a4fd6", f'<rect {B} x="13" y="16" width="38" height="32" rx="6"/><path {B} d="M21 40h22"/>'), "tela": ("#39c6f0", "#2467d8", f'<rect {B} x="12.500" y="15" width="39" height="26" rx="5"/><path {B} d="M24 50h16M32 42v7"/>'),
+       "som": ("#b98bff", "#6a3fd8", f'<path {B} d="M15 27v10h7l10 8.500v-27L22 27z"/><path {B} d="M40 25.500c4 3.600 4 9.400 0 13M46 19.500c7.500 7 7.500 18 0 25"/>'), "rede": ("#34d0a5", "#138a8f", f'<rect {B} x="25" y="13" width="14" height="11" rx="3"/><rect {B} x="12" y="39" width="14" height="11" rx="3"/><rect {B} x="38" y="39" width="14" height="11" rx="3"/><path {B} d="M32 25v7M19 38v-6h26v6"/>'),
+       "wifi": ("#4fc3ff", "#2f6df0", f'<path {B} d="M13 27.500c11-10 27-10 38 0M20.500 35.500c6.700-6 16.300-6 23 0"/><circle cx="32" cy="45" r="4.200" fill="#fff"/>'), "bluetooth": ("#5c8dff", "#2f47d0", f'<path {B} d="m21 23 22 18-11 9.500v-37L43 23 21 41"/>'),
+       "entrada": ("#8fa2c8", "#4a5a86", f'<rect {B} x="10.500" y="20" width="43" height="25" rx="5.500"/><path {B} d="M19.500 28.500h.1M28 28.500h.1M36.500 28.500h.1M45 28.500h.1M23 37h18"/>'), "contas": ("#ffb14a", "#ee6a3a", f'<circle {B} cx="32" cy="24" r="8.500"/><path {B} d="M15.500 49c1.500-9 8-13 16.500-13s15 4 16.500 13"/>'),
+       "hora": ("#ff7a7a", "#d23c6a", f'<circle {B} cx="32" cy="32" r="18"/><path {B} d="M32 21.500V32l7 5"/>'), "idioma": ("#41c98a", "#1a8f72", f'<circle {B} cx="32" cy="32" r="18"/><path {B} stroke-width="4" d="M14.500 32h35M32 14c8 8 8 28 0 36M32 14c-8 8-8 28 0 36"/>'.replace('stroke-width="5" stroke-linecap="round" stroke-linejoin="round" stroke-width="4"', 'stroke-width="4" stroke-linecap="round" stroke-linejoin="round"')),
+       "padrao": ("#ffcb4d", "#e58a1a", f'<path {B} d="m32 13.500 5.600 11.600 12.700 1.700-9.300 8.900 2.300 12.600L32 42.200l-11.300 6.100L23 35.700l-9.300-8.900 12.700-1.700z"/>'), "inicio": ("#59d0ff", "#4b62f0", f'<path {B} d="M32 14v17M21 20.500a17 17 0 1 0 22 0"/>'),
+       "disco": ("#9fb2da", "#5668a0", f'<path {B} d="M20 16h24l7 18v10a5 5 0 0 1-5 5H18a5 5 0 0 1-5-5V34zM13.500 34h37M42 41.500h.1"/>'), "impressoras": ("#6fd3c6", "#25808f", f'<path {B} d="M21 24V13.500h22V24M20 43h-3a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5h30a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5h-3"/><rect {B} x="21" y="36" width="22" height="14.500" rx="2.500"/>'),
+       "seguranca": ("#4bd287", "#1b9464", f'<path {B} d="M32 13l16 6v12c0 10-6.500 16.500-16 20-9.500-3.500-16-10-16-20V19z"/><path {B} d="m24.500 31.500 5.500 5.500 10-10.500"/>'), "programas": ("#ff8fb4", "#a9449e", f'<rect {B} x="13.500" y="13.500" width="14.500" height="14.500" rx="4"/><rect {B} x="36" y="13.500" width="14.500" height="14.500" rx="4"/><rect {B} x="13.500" y="36" width="14.500" height="14.500" rx="4"/><path {B} d="M43.300 36.500v14M36.300 43.500h14"/>'),
+       "recursos": ("#a78bff", "#5148d8", f'<rect {B} x="11.500" y="15" width="41" height="14" rx="7"/><circle cx="45" cy="22" r="3.600" fill="#fff"/><rect {B} x="11.500" y="36" width="41" height="14" rx="7"/><circle cx="19" cy="43" r="3.600" fill="#fff"/>'), "sistema": ("#6a8bff", "#8a45e0", f'<circle {B} cx="32" cy="32" r="18"/><path {B} d="M32 31v9.500M32 23h.1"/>'), "outro": ("#8fa2c8", "#4a5a86", f'<circle {B} cx="32" cy="32" r="16"/>')}
+# Outros nomes que os programas usam para as mesmas coisas
+MESMO = {"aparencia": "preferences-desktop-wallpaper preferences-desktop-theme", "tela": "preferences-desktop-display video-single-display", "som": "preferences-desktop-sound multimedia-volume-control audio-card", "rede": "preferences-system-network network-wired", "wifi": "network-wireless", "bluetooth": "bluetooth preferences-system-bluetooth", "entrada": "preferences-desktop-keyboard input-keyboard", "contas": "system-users preferences-system-users",
+         "hora": "preferences-system-time", "idioma": "preferences-desktop-locale", "padrao": "preferences-desktop-default-applications preferences-desktop-apps", "inicio": "preferences-system-session", "impressoras": "printer", "seguranca": "preferences-system-firewall security-high", "sistema": "applications-system", "programas": "applications-other"}
+# App Store: as páginas e as categorias (kairo-loja-*), no mesmo desenho. Os nomes comuns também apontam para eles, então o menu Iniciar combina
+LOJA = {"descobrir": ("#5aa5ff", "#5a4fe0", f'<circle {B} cx="32" cy="32" r="18"/><path d="m40.500 23.500-5 12-12 5 5-12z" fill="#fff" stroke="#fff" stroke-width="2.400" stroke-linejoin="round"/>'), "internet": ("#4fc3ff", "#2f6df0", CFG["idioma"][2]),
+        "social": ("#ff8fb4", "#e0457c", f'<path {B} d="M32 49.500C19 41 13.500 35 13.500 27.500a9.300 9.300 0 0 1 18.500-3 9.300 9.300 0 0 1 18.500 3C50.500 35 45 41 32 49.500z"/>'), "ia": ("#6f7bff", "#19b3d6", '<path d="M28 15.500c1.800 10 5.500 13.700 15.500 15.500-10 1.800-13.700 5.500-15.500 15.500-1.800-10-5.500-13.700-15.500-15.500 10-1.800 13.700-5.500 15.500-15.500zM45.500 37c.9 4.800 2.700 6.600 7.500 7.500-4.800.9-6.600 2.700-7.500 7.500-.9-4.800-2.700-6.600-7.500-7.500 4.800-.9 6.600-2.700 7.500-7.500z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>'),
+        "escritorio": ("#ffb14a", "#ee6a3a", f'<path {B} d="M19 13.500h17l9.500 9.500v27.500H19zM35.500 14v9.500H45M26 32.500h12.500M26 41h12.500"/>'), "imagem": ("#ff7fc0", "#a044d6", f'<rect {B} x="12.500" y="15.500" width="39" height="33" rx="6"/><path {B} d="m15.500 43.500 10.500-10.500 8 8 5-5 10 9"/><circle cx="40" cy="25.500" r="3.600" fill="#fff"/>'),
+        "video": ("#ff7a7a", "#d23c6a", f'<circle {B} cx="32" cy="32" r="18"/><path d="M28 24.500v15l12-7.500z" fill="#fff" stroke="#fff" stroke-width="3" stroke-linejoin="round"/>'), "jogos": ("#a78bff", "#5148d8", f'<path {B} d="M22 19.500h20c6.500 0 9.500 5.500 10.500 13.500 1 7.500-1 12.500-5 12.500-4.500 0-5.500-6.500-9.500-6.500H26c-4 0-5 6.500-9.500 6.500-4 0-6-5-5-12.500 1-8 4-13.500 10.500-13.500zM19.500 29.500h8M23.500 25.500v8"/><circle cx="39.500" cy="32" r="2.700" fill="#fff"/><circle cx="44" cy="26.500" r="2.700" fill="#fff"/>'),
+        "educacao": ("#41c98a", "#1a8f72", f'<path {B} d="M32 17 10.500 27.500 32 38l21.500-10.500zM19.500 32.500v10c3.500 3.600 7.500 5.500 12.500 5.500s9-1.900 12.500-5.500v-10M53.500 28v12"/>'), "programacao": ("#5d7396", "#27355a", f'<path {B} d="M22 22 12 32l10 10M42 22l10 10-10 10M36 17.500l-8 29"/>'),
+        "ferramentas": ("#8fa2c8", "#4a5a86", f'<path {B} d="M47.500 20.500a10.500 10.500 0 0 1-14 13.500L21.500 46a4.950 4.950 0 0 1-7-7l12-12a10.500 10.500 0 0 1 13.500-14l-6 6 1.500 6 6 1.500z"/>'), "compat": ("#34d0a5", "#1f78c8", f'<rect {B} x="12.500" y="12.500" width="27" height="27" rx="6"/><path {B} d="M47 24.500a4.500 4.500 0 0 1 4.500 4.500v18a4.500 4.500 0 0 1-4.500 4.500H29a4.500 4.500 0 0 1-4.500-4.500"/>'),
+        "instalados": ("#4bd287", "#1b9464", f'<circle {B} cx="32" cy="32" r="18"/><path {B} d="m23.500 32.500 6 6L41 26.500"/>'), "atualizacoes": ("#39c6f0", "#2467d8", f'<path {B} d="M49.500 32A17.500 17.500 0 0 1 18 42.500M14.500 32A17.500 17.500 0 0 1 46 21.500M46.500 12.500v9.500H37M17.500 51.500V42H27"/>'), "sobre": ("#6a8bff", "#8a45e0", CFG["sistema"][2]),
+        "pacote": ("#9fb2da", "#5668a0", f'<path {B} d="M32 12.500 49 22v20L32 51.500 15 42V22zM15.500 22.500 32 32l16.500-9.500M32 32v19M23.500 17.500 40.500 27"/>')}
+MESMO_LOJA = {"internet": "applications-internet", "escritorio": "applications-office", "imagem": "applications-graphics", "video": "applications-multimedia", "jogos": "applications-games", "educacao": "applications-education applications-science", "programacao": "applications-development", "ferramentas": "applications-utilities applications-accessories", "atualizacoes": "system-software-update", "pacote": "package-x-generic"}
+def ajuste(k, de=CFG):
+    a, b, s = de[k]; return svg(lin("a", ((0, a, 1), (1, b, 1)), 1, .8) + lin("c", ((0, "#fff", .55), (.5, "#fff", .10), (1, "#fff", .18))), f'<rect x="4" y="4" width="56" height="56" rx="16" fill="url(#a)"/><rect x="4.800" y="4.800" width="54.400" height="54.400" rx="15.200" fill="none" stroke="url(#c)" stroke-width="1.600"/><g transform="translate(32 32) scale(.94) translate(-32 -32)">{s}</g>')
+# ---------- estado, na barra: de uma cor só. O GTK pinta o preenchimento (nunca o traço) com a cor do tema, então os riscos viram contornos cheios ----------
+def pol(x, y, r, g): return f"{x + r*math.cos(math.radians(g)):.3f} {y + r*math.sin(math.radians(g)):.3f}"
+def arco(x, y, r, l, a, b, o=1):
+    """Pedaço de anel com as pontas redondas, de a até b graus."""
+    e, i, h = r + l/2, r - l/2, l/2; g = int(b - a > 180); return f'<path d="M{pol(x, y, e, a)}A{e} {e} 0 {g} 1 {pol(x, y, e, b)}A{h} {h} 0 0 1 {pol(x, y, i, b)}A{i} {i} 0 {g} 0 {pol(x, y, i, a)}A{h} {h} 0 0 1 {pol(x, y, e, a)}z" fill="#bebebe"' + (f' opacity="{o}"' if o < 1 else "") + "/>"
+def reta(x0, y0, x1, y1, l, o=1):
+    g = math.degrees(math.atan2(y1 - y0, x1 - x0)); h = l/2; return f'<path d="M{pol(x0, y0, h, g - 90)}L{pol(x1, y1, h, g - 90)}A{h} {h} 0 0 1 {pol(x1, y1, h, g + 90)}L{pol(x0, y0, h, g + 90)}A{h} {h} 0 0 1 {pol(x0, y0, h, g - 90)}z" fill="#bebebe"' + (f' opacity="{o}"' if o < 1 else "") + "/>"
+def risco(l, *ps, o=1): return "".join(reta(*a, *b, l, o) for a, b in zip(ps, ps[1:]))
+def bola(x, y, r, o=1): return f'<circle cx="{x}" cy="{y}" r="{r}" fill="#bebebe"' + (f' opacity="{o}"' if o < 1 else "") + "/>"
+def caixa(x, y, w, h, r, o=1): return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" fill="#bebebe"' + (f' opacity="{o}"' if o < 1 else "") + "/>"
+def moldura(x, y, w, h, r, l): return risco(l, (x + r, y), (x + w - r, y)) + risco(l, (x + r, y + h), (x + w - r, y + h)) + risco(l, (x, y + r), (x, y + h - r)) + risco(l, (x + w, y + r), (x + w, y + h - r)) + arco(x + r, y + r, r, l, 180, 270) + arco(x + w - r, y + r, r, l, 270, 360) + arco(x + w - r, y + h - r, r, l, 0, 90) + arco(x + r, y + h - r, r, l, 90, 180)
+def mono(c): return f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">{c}</svg>\n'
+FRACO = .32
+def som(n):
+    f = '<path d="M1.500 6.300A1 1 0 0 1 2.500 5.300h1.700L7 2.700a.75.75 0 0 1 1.250.56v9.480a.75.75 0 0 1-1.250.56L4.200 10.700H2.500a1 1 0 0 1-1-1z" fill="#bebebe"/>'
+    return mono(f + (risco(1.5, (10.8, 6.2), (14.4, 9.8)) + risco(1.5, (14.4, 6.2), (10.8, 9.8)) if n == 0 else arco(7.4, 8, 3.6, 1.5, -42, 42) + arco(7.4, 8, 6.6, 1.5, -46, 46, 1 if n == 3 else FRACO) if n > 1 else arco(7.4, 8, 3.6, 1.5, -42, 42) + arco(7.4, 8, 6.6, 1.5, -46, 46, .18)))
+def wifi(n, corte=False): return mono(bola(8, 12.6, 1.5, 1 if n > 0 or corte else FRACO) + "".join(arco(8, 12.6, r, 1.6, -135, -45, 1 if n > k else FRACO) for k, r in ((1, 4), (2, 7), (3, 10))) + (risco(1.5, (11.2, 10.8), (14.4, 14)) + risco(1.5, (14.4, 10.8), (11.2, 14)) if corte else ""))
+def cabo(corte=False): return mono(moldura(2.2, 2.6, 11.6, 7.8, 2, 1.5) + risco(1.5, (5.2, 13.6), (10.8, 13.6)) + reta(8, 10.6, 8, 13.4, 1.5) + (risco(1.4, (6, 4.700), (10, 8.500)) + risco(1.4, (10, 4.700), (6, 8.500)) if corte else reta(5.6, 7.6, 5.6, 6.6, 1.4) + reta(8, 7.6, 8, 5.6, 1.4) + reta(10.4, 7.6, 10.4, 6.6, 1.4)))
+def dente(ativo=False): return mono(risco(1.5, (4.4, 5), (11.2, 10.8), (8, 13.8), (8, 2.2), (11.2, 5.200), (4.4, 11)) + (bola(2.2, 8, 1) + bola(13.8, 8, 1) if ativo else ""))
+def janela(q):
+    """Botões da janela, iguais aos da moldura (gerar-arte.py), para os navegadores que desenham os deles na barra das abas."""
+    return mono({"fechar": risco(1.5, (3.5, 3.5), (12.5, 12.5)) + risco(1.5, (12.5, 3.5), (3.5, 12.5)), "esconder": risco(1.5, (3, 8), (13, 8)), "aumentar": moldura(3.25, 3.25, 9.5, 9.5, 2, 1.5), "voltar": moldura(3, 5.5, 7.5, 7.5, 1.5, 1.5) + risco(1.5, (6, 3), (13, 3), (13, 10))}[q])
+def bateria(p, liga=False):
+    c = moldura(1.2, 4.6, 11.6, 6.8, 2, 1.3) + caixa(14, 6.500, 1.300, 3, .650); w = max(.9, 8.4*p/100)
+    return mono(c + (caixa(2.8, 6.2, w, 3.6, .9, .45 if liga else 1) if p > 2 else "") + ('<path d="M8.300 2.600 4.700 8.500h2.500l-.900 4.900 4-6.300H7.700z" fill="#bebebe"/>' if liga else ""))
+ESTADO = {**{f"window-{n}-symbolic": (janela, q) for n, q in (("close", "fechar"), ("minimize", "esconder"), ("maximize", "aumentar"), ("restore", "voltar"))}, **{f"audio-volume-{n}-symbolic": (som, i) for i, n in enumerate(("muted", "low", "medium", "high"))}, **{f"network-wireless-signal-{n}-symbolic": (wifi, i) for i, n in enumerate(("none", "weak", "ok", "good", "excellent"))}, "network-wireless-symbolic": (wifi, 4), "network-wireless-offline-symbolic": (wifi, 0, True), "network-wireless-disconnected-symbolic": (wifi, 0, True), "network-wired-symbolic": (cabo,), "network-offline-symbolic": (cabo, True), "network-wired-disconnected-symbolic": (cabo, True), "bluetooth-symbolic": (dente,), "bluetooth-active-symbolic": (dente, True), "battery-symbolic": (bateria, 100),
+          **{f"battery-level-{n}{c}-symbolic": (bateria, n, bool(c)) for n in range(0, 101, 10) for c in ("", "-charging")}, **{f"battery-{n}{c}-symbolic": (bateria, p, bool(c)) for n, p in (("caution", 8), ("low", 25), ("good", 65), ("full", 100)) for c in ("", "-charging")}}
+def gerar(base, temas=TEMAS, cor=None):
+    for tema, pai in temas.items():
+        d = os.path.join(base, tema); marca = os.path.join(d, ".versao")
+        try:
+            if open(marca).read() == VERSAO: continue
+        except OSError: pass
+        n = d + ".novo"; shutil.rmtree(n, ignore_errors=True); [os.makedirs(f"{n}/{x}") for x in ("grande", "pequeno", "estado")]
+        for nome, (f, *a) in ESTADO.items():
+            with open(f"{n}/estado/{nome}.svg", "w") as g: g.write(f(*a))
+        for t, de, mesmo in (("cfg", CFG, MESMO), ("loja", LOJA, MESMO_LOJA)):
+            for k in de:
+                for x in ("grande", "pequeno"):
+                    with open(f"{n}/{x}/kairo-{t}-{k}.svg", "w") as g: g.write(ajuste(k, de))
+                    for o in mesmo.get(k, "").split(): os.symlink(f"kairo-{t}-{k}.svg", f"{n}/{x}/{o}.svg")
+        def por(nome, grande, pequeno=None, outros=""):
+            for pasta_, s in (("grande", grande), ("pequeno", pequeno or grande)):
+                with open(f"{n}/{pasta_}/{nome}.svg", "w") as f: f.write(tingir(s, cor))
+                for o in outros.split(): os.symlink(nome + ".svg", f"{n}/{pasta_}/{o}.svg")
+        for nome, s, outros in P: por(nome, pasta(s), pasta(s, pequena=True), outros)
+        por("folder-open", pasta(aberta=True), pasta(aberta=True, pequena=True), "folder-drag-accept"); por("user-trash", lixeira(), lixeira(pequena=True), "trashcan_empty gnome-fs-trash-empty emptytrash"); por("user-trash-full", lixeira(True), lixeira(True, True), "trashcan_full gnome-fs-trash-full")
+        por("computer", computador(), None, "gnome-fs-client system video-display display"); por("drive-harddisk", disco(), None, "drive-harddisk-system harddrive drive-harddisk-root gnome-dev-harddisk drive-harddisk-usb"); por("drive-removable-media", disco("usb"), None, "drive-removable-media-usb media-removable media-flash drive-removable-media-usb-pendrive gnome-dev-removable-usb"); por("drive-optical", disco("cd"), None, "media-optical media-optical-cd media-optical-dvd")
+        with open(n + "/index.theme", "w") as f: f.write(f"[Icon Theme]\nName={tema}\nComment=Pastas, lixeira e discos do Kairo OS\nInherits={pai},Papirus,hicolor\nDirectories=pequeno,grande,estado\n\n[estado]\nContext=Status\nSize=16\nMinSize=8\nMaxSize=512\nType=Scalable\n\n[pequeno]\nContext=Places\nSize=22\nMinSize=8\nMaxSize=28\nType=Scalable\n\n[grande]\nContext=Places\nSize=64\nMinSize=29\nMaxSize=512\nType=Scalable\n")
+        with open(n + "/.versao", "w") as f: f.write(VERSAO)
+        shutil.rmtree(d, ignore_errors=True); os.rename(n, d)
+def tema_da_pessoa(cor, claro, base):
+    """Nome do tema de ícones na cor escolhida, criado na primeira vez. Guarda só os três últimos."""
+    padrao = "Kairo-Icones-Claro" if claro else "Kairo-Icones"
+    if not cor: return padrao
+    nome = f"{padrao}-{hashlib.sha256((VERSAO + cor).encode()).hexdigest()[:8]}"
+    try:
+        gerar(base, {nome: TEMAS[padrao]}, cor); os.utime(os.path.join(base, nome)); velhos = sorted((os.path.join(base, n) for n in os.listdir(base) if re.fullmatch(r"Kairo-Icones(-Claro)?-[0-9a-f]{8}", n) and n != nome), key=os.path.getmtime)
+        for v in velhos[:-2]: shutil.rmtree(v, ignore_errors=True)
+        return nome
+    except OSError: return padrao
+def simbolo(nome): return next((s for n, s, outros in P if nome == n or nome in outros.split()), "")
+if __name__ == "__main__": gerar(sys.argv[1] if len(sys.argv) > 1 else "/usr/local/share/icons")

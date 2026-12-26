@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PowerShell
+Comment=O PowerShell do sistema, no Kairo Terminal
+Comment[en]=The system PowerShell, in Kairo Terminal
+Comment[es]=El PowerShell del sistema, en Kairo Terminal
+Exec=kairo-terminal --perfil=powershell
+Icon=/usr/local/share/kairo/icones/powershell.png
+Categories=System;TerminalEmulator;
+Keywords=powershell;pwsh;terminal;comando;script;prompt;

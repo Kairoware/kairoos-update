@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Calculadora
+Name[en]=Calculator
+Comment=Contas, funções científicas, programador e medidas
+Comment[en]=Math, scientific functions, programmer mode and units
+Comment[es]=Cuentas, funciones científicas, programador y medidas
+Exec=kairo-calculadora
+Icon=/usr/local/share/kairo/icones/calculadora.png
+Categories=Utility;Calculator;
+Keywords=calculadora;conta;soma;calc;converter;medidas;hexadecimal;
+StartupWMClass=kairo-calculadora

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Executar com o PowerShell
+Exec=kairo-terminal --script=%f
+Icon=/usr/local/share/kairo/icones/terminal.png
+NoDisplay=true
+MimeType=application/x-powershell;text/x-powershell;

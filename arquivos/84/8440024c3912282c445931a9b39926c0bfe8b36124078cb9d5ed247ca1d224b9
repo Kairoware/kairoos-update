@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Assistente de Compatibilidade
+Name[en]=Compatibility Assistant
+Name[es]=Asistente de Compatibilidad
+Comment=Abre jogos e programas do Windows e do Linux
+Comment[en]=Opens Windows and Linux games and programs
+Comment[es]=Abre juegos y programas de Windows y Linux
+Exec=kairo-compativel %f
+Icon=/usr/local/share/kairo/icones/compativel.png
+Categories=System;Utility;
+Keywords=windows;linux;wine;proton;jogo;exe;msi;appimage;deb;

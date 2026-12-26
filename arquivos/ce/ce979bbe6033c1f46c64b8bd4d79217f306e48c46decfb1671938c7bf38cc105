@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Papéis de parede animados. A imagem fica parada e só se redesenha o que muda: a faixa de água (uma sequência curta de quadros que se repete sem emenda) e, por cima, bolhas, pás, gotas, brilhos e pólen.
+Cada animado tem, em papeis/animados, NOME.jpg (a cena sem as partes que se movem) e NOME.json (o que se move). papeis/NOME.jpg é o instante zero, para quem deixa parado.
+Tudo é função do tempo, sem guardar estado. As medidas são frações da imagem. Uso: kairo_vivo.py quadro NOME SAIDA.png  desenha o instante zero."""
+import json, math, os, sys, threading, time
+import cairo
+PASTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "papeis", "animados")
+def sorte(*n):
+    """Número entre 0 e 1, sempre o mesmo para os mesmos argumentos."""
+    h = 2166136261
+    for x in n: h = ((h ^ (int(x) & 0xffffffff))*16777619) & 0xffffffff; h ^= h >> 13
+    h = (h*1274126177) & 0xffffffff; return ((h ^ (h >> 16)) & 0xffffff)/0x1000000
+def existe(papel):
+    """Nome do animado que corresponde a este papel de parede, ou None."""
+    d, f = os.path.split(os.path.realpath(papel or "")); n = os.path.splitext(f)[0]
+    return n if d == os.path.realpath(os.path.dirname(PASTA)) and os.path.exists(os.path.join(PASTA, n + ".json")) and os.path.exists(os.path.join(PASTA, n + ".jpg")) else None
+
+class Vivo:
+    def __init__(self, nome, w, h):
+        with open(os.path.join(PASTA, nome + ".json"), encoding="utf-8") as f: self.d = json.load(f)
+        W, H = self.d["tamanho"]; e = max(w/W, h/H); self.lw, self.lh = W*e, H*e; self.ox, self.oy = -(self.lw - w)/2, -(self.lh - h)/2; self.w, self.h = w, h; self.guarda = {}; self.antes = []; self.pix = None; self.nome = nome; self.agua = {}; self.pede = threading.Event(); self.vai = None; self.fim = False; a = self.d.get("agua"); self.q = -1
+        if a: self.fps, self.n = a["fps"], a["quadros"]; self.faixa = (math.floor(self.oy + a["de"]*self.lh), math.ceil(self.oy + self.lh)); self.prontos = {}; self.nova = None; self.jeitos = None; self.erro = ""; self.parada = False; self.guardar = self.lw*(self.faixa[1] - self.faixa[0])*4*self.n < 150e6; threading.Thread(target=self.ler, daemon=True).start()          # em telas muito grandes, os quadros são abertos na hora
+    # ---------- água ----------
+    def abrir(self, k):
+        """Um quadro da água no tamanho da tela. Três caminhos, porque nem todo sistema abre imagens do mesmo jeito fora do programa principal."""
+        from gi.repository import GdkPixbuf, Gio, GLib
+        pos = self.d["agua"]["pos"]; w, h = round(self.lw), self.faixa[1] - self.faixa[0]          # NOME.agua: os quadros em JPEG, um atrás do outro; pos diz onde cada um começa
+        with open(os.path.join(PASTA, self.nome + ".agua"), "rb") as f: f.seek(pos[k]); d = f.read(pos[k + 1] - pos[k])
+        def fluxo(): return GdkPixbuf.Pixbuf.new_from_stream_at_scale(Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(d)), w, h, False, None)
+        def carga():
+            c = GdkPixbuf.PixbufLoader(); c.write(d); c.close(); return c.get_pixbuf().scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
+        def arquivo():
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".jpg") as t: t.write(d); t.flush(); return GdkPixbuf.Pixbuf.new_from_file_at_scale(t.name, w, h, False)
+        erro = None
+        for jeito in self.jeitos or (fluxo, carga, arquivo):
+            f = {"fluxo": fluxo, "carga": carga, "arquivo": arquivo}[jeito] if isinstance(jeito, str) else jeito
+            try:
+                p = f()
+                if p is not None: self.jeitos = (f.__name__,); return p
+            except Exception as e: erro = e
+        raise RuntimeError(f"nenhum jeito abriu o quadro {k}: {erro}")
+    def ler(self):
+        """Abre os quadros fora do programa principal, sempre alguns à frente. Só uns poucos ficam na memória."""
+        while not self.fim:
+            self.pede.wait(1); self.pede.clear(); q = max(0, self.q); quer = [(q + i) % self.n for i in range(5)]
+            for k in [k for k in list(self.agua) if k not in quer]: self.agua.pop(k, None)
+            for k in quer:
+                if k in self.agua or k in self.prontos or self.fim: continue
+                try: self.agua[k] = self.abrir(k)
+                except Exception as e: self.erro = f"{type(e).__name__}: {e}"; self.parada = True; return          # o programa principal tenta por conta própria
+    def quadro_da_agua(self, t):
+        """O quadro deste instante, ou o último pronto. Devolve se mudou."""
+        if not self.d.get("agua"): return False
+        k = int(t*self.fps) % self.n
+        if k == self.q and self.vai is not None: return False
+        self.q = k; s = self.prontos.get(k)
+        if len(self.prontos) < self.n: self.pede.set()
+        if s is None:
+            p = self.agua.get(k)
+            if p is None and self.parada: p = self.abrir(k)
+            if p is None: return False
+            from gi.repository import Gdk; w, h = p.get_width(), p.get_height(); s = self.nova(w, h) if self.nova else cairo.ImageSurface(cairo.FORMAT_RGB24, w, h); c = cairo.Context(s); Gdk.cairo_set_source_pixbuf(c, p, 0, 0); c.paint()          # fica no servidor gráfico: repetir não custa quase nada
+            if self.guardar: self.prontos[k] = s; self.agua.pop(k, None)
+        self.vai = s; return True
+    # ---------- peças soltas ----------
+    def lugar(self, x, y): return self.ox + x*self.lw, self.oy + y*self.lh
+    def figura(self, nome, lado):
+        """Figura já no tamanho certo: aumentar e reduzir a cada quadro custaria caro."""
+        lado = max(4, round(lado/4)*4); k = (nome, lado)
+        if k not in self.guarda:
+            o = cairo.ImageSurface.create_from_png(os.path.join(PASTA, nome + ".png")); n = o.get_width()
+            while n >= lado*2: o = self.reduz(o, n//2); n //= 2
+            self.guarda[k] = self.reduz(o, lado)
+        return self.guarda[k], lado
+    @staticmethod
+    def reduz(o, n):
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, n, n); c = cairo.Context(s); c.scale(n/o.get_width(), n/o.get_width()); c.set_source_surface(o, 0, 0); c.get_source().set_filter(cairo.FILTER_BILINEAR); c.paint(); return s
+    def pecas(self, t):
+        """[(área, desenhar)] do instante t, em segundos."""
+        r = []
+        for i, (x, y, l, fase, vel) in enumerate(self.d.get("pas", ())):
+            px, py = self.lugar(x, y); R = l*self.lw*1.03; r.append(((px - R, py - R, 2*R, 2*R), self.pa(px, py, R, fase + t*vel)))
+        for i, (x, y0, y1, q, dur, fase, bal) in enumerate(self.d.get("bolhas", ())):
+            a = t/dur + fase; n = math.floor(a); k = a - n; x = x + (sorte(i, n, 1) - .5)*.10*(n != 0); y = y0 + (y1 - y0)*k; x += bal*math.sin(t*.45 + i*2.1) + bal*.4*math.sin(t*1.1 + i); nasce = min(1, k/.10); some = min(1, (1 - k)/.05)
+            px, py = self.lugar(x, y); R = q*self.lw*(.35 + .65*nasce)*(1.16 - .16*some)*1.03; R2 = R*(1 + .02); r.append(((px - R2, py - R2, 2*R2, 2*R2), self.bolha(px, py, R, q*self.lw*1.03, min(1, nasce*1.6)*some, .012*math.sin(t*2.3 + i*1.7))))
+        b = self.d.get("brilhos")
+        for i in range(b["n"] if b else 0):
+            dur = 1.8 + 2.6*sorte(i, 7); a = t/dur + sorte(i, 8); n = math.floor(a); k = (a - n)/.45
+            if k >= 1: continue
+            x, v = sorte(i, n, 2), sorte(i, n, 3); y = b["de"] + (b["ate"] - b["de"])*v**1.4
+            if any(((x - ex)/rx)**2 + ((y - ey)/ry)**2 < 1 for ex, ey, rx, ry in b.get("fora", ())): continue
+            px, py = self.lugar(x, y); R = self.lw*(.0022 + .0060*v)*(.7 + .6*sorte(i, n, 4)); r.append(((px - R, py - R, 2*R, 2*R), self.brilho(px, py, R, math.sin(math.pi*k)**2)))
+        for i, (cam, q, dur, fase) in enumerate(self.d.get("gotas", ())):
+            a = t/dur + fase; n = math.floor(a); k = a - n; k2 = k/.86          # escorre aos trancos, como gota de verdade, e some na beira
+            if k2 >= 1: continue
+            s_ = k2 + .035*math.sin(k2*31 + i*2) + .02*math.sin(k2*67 + n); s_ = max(0, min(1, s_)); m = len(cam) - 1; j = min(m - 1, int(s_*m)); u = s_*m - j; x = cam[j][0] + (cam[j + 1][0] - cam[j][0])*u; y = cam[j][1] + (cam[j + 1][1] - cam[j][1])*u; z = q*(.8 + .45*k2)*min(1, k2/.06)*min(1, (1 - k2)/.05); px, py = self.lugar(x, y); R = z*self.lw
+            if R < 1.5: continue
+            est = 1 + .14*abs(math.cos(k2*31 + i*2)); r.append(((px - 1.7*R, py - 1.5*R, 3.4*R, 3.3*R), self.gota(px, py, R, est)))
+        g = self.d.get("polen")
+        for i in range(g["n"] if g else 0):
+            prof = sorte(i, 11)**2; vx, vy = (.006 + .016*sorte(i, 12))*(.5 + prof), (-.004 - .010*sorte(i, 13))*(.5 + prof); x = (sorte(i, 14)*1.1 + vx*t*g.get("vel", 1)) % 1.1 - .05; y = (sorte(i, 15)*1.1 + vy*t*g.get("vel", 1)) % 1.1 - .05; x += .008*math.sin(t*.6 + i); y += .006*math.sin(t*.9 + i*1.3); f = min(1, (x + .05)*12, (1.05 - x)*12, (y + .05)*12, (1.05 - y)*12)
+            if y > g.get("ate", 2): continue
+            px, py = self.lugar(x, y); R = self.lw*(.0011 + .0075*prof**2)*g.get("tam", 1); r.append(((px - R, py - R, 2*R, 2*R), self.grao(px, py, R, max(0, f)*(.85 - .55*prof)*(.75 + .25*math.sin(t*1.4 + i)), g.get("cor", (1, 1, .88)))))
+        return r
+    def pa(self, x, y, R, ang):
+        def f(c): s, n = self.figura("rotor", 2*R); c.save(); c.translate(x, y); c.rotate(ang % (2*math.pi/3)); c.scale(2*R/n, 2*R/n); c.set_source_surface(s, -n/2, -n/2); c.get_source().set_filter(cairo.FILTER_BILINEAR); c.paint(); c.restore()          # as três pás são iguais: a cada terço de volta, recomeça
+        return f
+    def bolha(self, x, y, R, cheia, alfa, treme):
+        def f(c): s, n = self.figura("bolha", 2*cheia); c.save(); c.translate(x, y); c.scale(2*R/n*(1 + treme), 2*R/n*(1 - treme)); c.set_source_surface(s, -n/2, -n/2); c.get_source().set_filter(cairo.FILTER_BILINEAR); c.paint_with_alpha(max(0, alfa)); c.restore()
+        return f
+    def gota(self, x, y, R, est):
+        """Gota d'água: por dentro aparece o que está em volta, menor e de cabeça para baixo."""
+        def f(c):
+            c.save(); c.translate(x, y); c.scale(1/est**.5, .74*est**.5); g = cairo.RadialGradient(R*.10, R*.42, R*.5, R*.10, R*.42, R*1.18); g.add_color_stop_rgba(0, .01, .08, .01, .50); g.add_color_stop_rgba(1, .01, .08, .01, 0); c.set_source(g); c.arc(R*.10, R*.42, R*1.18, 0, 7); c.fill()
+            c.arc(0, 0, R, 0, 7); c.clip()
+            if self.pix: c.save(); c.scale(-.42, -.42/.74); c.translate(-x, -y); c.set_source_surface(self.pix, 0, 0); c.get_source().set_extend(cairo.EXTEND_PAD); c.paint(); c.restore()
+            g = cairo.LinearGradient(0, -R, 0, R); [g.add_color_stop_rgba(o, *k) for o, k in ((0, (.02, .10, .02, .55)), (.45, (.05, .2, .03, .12)), (.8, (.85, 1, .55, .40)), (1, (1, 1, .85, .62)))]; c.set_source(g); c.paint()
+            g = cairo.RadialGradient(0, 0, R*.80, 0, 0, R); g.add_color_stop_rgba(0, 0, .1, 0, 0); g.add_color_stop_rgba(1, 0, .1, 0, .42); c.set_source(g); c.paint()
+            c.translate(R*.26, -R*.46); c.rotate(.12); c.scale(1, .52); g = cairo.RadialGradient(0, 0, R*.05, 0, 0, R*.34); g.add_color_stop_rgba(0, 1, 1, 1, .98); g.add_color_stop_rgba(.6, 1, 1, 1, .9); g.add_color_stop_rgba(1, 1, 1, 1, 0); c.set_source(g); c.arc(0, 0, R*.34, 0, 7); c.fill(); c.restore()
+        return f
+    def brilho(self, x, y, R, f_):
+        def f(c):
+            g = cairo.RadialGradient(x, y, 0, x, y, R*.55); g.add_color_stop_rgba(0, 1, 1, 1, .95*f_); g.add_color_stop_rgba(.35, 1, 1, 1, .45*f_); g.add_color_stop_rgba(1, 1, 1, 1, 0); c.set_source(g); c.arc(x, y, R*.55, 0, 7); c.fill(); c.set_source_rgba(1, 1, 1, .75*f_); e = R*.055
+            for a, b in ((R, e), (e, R)): c.move_to(x - a, y); c.line_to(x, y - b); c.line_to(x + a, y); c.line_to(x, y + b); c.close_path(); c.fill()
+        return f
+    def grao(self, x, y, R, f_, cor):
+        def f(c): g = cairo.RadialGradient(x, y, 0, x, y, R); g.add_color_stop_rgba(0, *cor, f_); g.add_color_stop_rgba(.62, *cor, f_*.62); g.add_color_stop_rgba(1, *cor, 0); c.set_source(g); c.arc(x, y, R, 0, 7); c.fill()
+        return f
+    def pintar(self, c, t):
+        x0, y0, x1, y1 = c.clip_extents()
+        if self.vai is not None and y1 > self.faixa[0]: c.set_source_surface(self.vai, round(self.ox), self.faixa[0]); c.paint()
+        for (x, y, w, h), f in self.pecas(t):
+            if x < x1 and y < y1 and x + w > x0 and y + h > y0: f(c)
+    def sujas(self, t):
+        """Áreas da tela que mudam entre o quadro anterior e este."""
+        n = [(math.floor(x) - 1, math.floor(y) - 1, math.ceil(w) + 3, math.ceil(h) + 3) for (x, y, w, h), _ in self.pecas(t) if x < self.w and y < self.h and x + w > 0 and y + h > 0]; r = self.antes + n; self.antes = n
+        if self.quadro_da_agua(t): r.append((0, self.faixa[0], math.ceil(self.w), math.ceil(min(self.h, self.faixa[1]) - self.faixa[0])))
+        return r
+
+ESTADO = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "kairo", "papel-animado.txt")
+class Motor:
+    """Move o papel de parede da área de trabalho. Na bateria anda mais devagar; para quando uma janela cobre a tela ou a bateria está no fim. O estado fica anotado em ESTADO."""
+    QPS = 16
+    def __init__(self, mesa, GLib, coberta, bateria):
+        """bateria() = None na tomada, ou a carga em %."""
+        self.mesa, self.GLib, self.coberta, self.bateria = mesa, GLib, coberta, bateria; self.v = None; self.nome = None; self.t = 0.0; self.fonte = 0; self.qps = self.teto = self.QPS; self.gasto = 0; self.ultimo = 0; self.dito = None; self.erros = 0; self.passos = 0; self.trocas = 0; GLib.timeout_add_seconds(2, self.conferir); GLib.timeout_add_seconds(30, lambda: self.dizer(self.dito[0] if self.dito else "", True) or True)
+    def dizer(self, x, de_novo=False):
+        """Anota o que está acontecendo, para o relatório e para as Configurações."""
+        e = getattr(self.v, "erro", "")
+        if self.dito == (x, e) and not de_novo: return
+        self.dito = (x, e)
+        try:
+            os.makedirs(os.path.dirname(ESTADO), exist_ok=True)
+            with open(ESTADO, "w", encoding="utf-8") as f: f.write(f"{x}\npapel: {self.nome}\nquadros por segundo: {self.qps}\npassos: {self.passos}\ntrocas da água: {self.trocas}\nna memória: {len(getattr(self.v, 'prontos', ()))}\nerro: {e or 'nenhum'}\n")
+        except OSError: pass
+    def trocar(self, nome, w, h):
+        if self.v: self.v.fim = True; self.v.pede.set()
+        self.nome = nome; self.v = None
+        try: self.v = Vivo(nome, w, h) if nome else None
+        except Exception as e: self.dizer(f"parado: o papel não abriu ({type(e).__name__}: {e})"); return
+        if self.v: self.v.pix = self.mesa.sup; self.v.nova = lambda w, h: self.mesa.get_window().create_similar_surface(cairo.CONTENT_COLOR, w, h) if self.mesa.get_window() else cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
+        self.teto = self.QPS; self.gasto = 0; self.erros = 0; self.conferir()
+    def conferir(self):
+        b = self.bateria(); motivo = "parado: este papel não é animado" if not self.v else "parado: uma janela cobre a tela" if self.coberta() else "parado: bateria no fim" if b is not None and b <= 15 else ""; quer = min(self.teto, 10) if b is not None else self.teto
+        if not motivo:
+            if self.fonte and quer != self.qps: self.GLib.source_remove(self.fonte); self.fonte = 0
+            if not self.fonte: self.qps = quer; self.ultimo = time.monotonic(); self.fonte = self.GLib.timeout_add(round(1000/self.qps), self.passo)
+        elif self.fonte: self.GLib.source_remove(self.fonte); self.fonte = 0
+        self.dizer(motivo or ("andando, na bateria" if b is not None else "andando")); return True
+    def passo(self):
+        a = time.monotonic(); self.t += min(.2, a - self.ultimo); atraso = a - self.ultimo - 1/self.qps; self.ultimo = a; self.passos += 1
+        try:
+            q = getattr(self.v, "vai", None)
+            for x, y, w, h in self.v.sujas(self.t): self.mesa.queue_draw_area(x, y, w, h)
+            self.trocas += getattr(self.v, "vai", None) is not q
+        except Exception as e:          # um quadro com defeito não pode parar o resto
+            self.v.erro = f"{type(e).__name__}: {e}"; self.erros += 1; self.dizer("andando, com erros")
+            if self.erros > 20: self.v.d.pop("agua", None)
+        self.gasto = self.gasto*.97 + .03*max(0, atraso)          # quadros chegando atrasados: computador ocupado ou lento
+        if self.gasto > .040 and self.teto > 8: self.teto = max(8, self.teto*3//4); self.gasto = 0
+        return True
+    def pintar(self, c):
+        if self.v: self.v.pintar(c, self.t)
+
+def quadro(nome, saida, t=0.0):
+    import gi; gi.require_version("Gdk", "3.0"); from gi.repository import Gdk, GdkPixbuf
+    p = GdkPixbuf.Pixbuf.new_from_file(os.path.join(PASTA, nome + ".jpg")); w, h = p.get_width(), p.get_height(); s = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h); c = cairo.Context(s); Gdk.cairo_set_source_pixbuf(c, p, 0, 0); c.paint(); Vivo(nome, w, h).pintar(c, t); s.write_to_png(saida)
+if __name__ == "__main__" and sys.argv[1:2] == ["quadro"]: quadro(sys.argv[2], sys.argv[3], float(sys.argv[4]) if len(sys.argv) > 4 else 0.0)

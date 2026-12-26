@@ -1,0 +1,12 @@
+#!/bin/sh
+# Tela de entrada do Kairo OS, aberta pelo lightdm. Se ela falhar, abre a tela padrão do lightdm: ninguém pode ficar sem entrar.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+case "$LANG" in ''|C|C.*) export LANG=pt_BR.UTF-8 ;; esac
+export XCURSOR_THEME=Kairo XCURSOR_SIZE=24 XCURSOR_PATH=/usr/local/share/icons
+# O lightdm encerra este script no login; a janela precisa sair junto, senão ficaria por cima da área de trabalho
+command -v orca >/dev/null || export NO_AT_BRIDGE=1 GTK_A11Y=none
+trap 'kill $p 2>/dev/null; exit 0' TERM INT HUP
+kairo-python /usr/local/share/kairo/kairo_login.py & p=$!
+wait $p && exit 0
+trap - TERM INT HUP
+exec lightdm-gtk-greeter

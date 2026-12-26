@@ -1,0 +1,29 @@
+"""Sons do Kairo OS (pasta sons, compostos por ferramentas/gerar-sons.py). tocar() nunca atrasa nem derruba quem chama.
+Uso no terminal: kairo-python kairo_som.py NOME"""
+import array, os, struct, sys, threading, time, wave
+def ler_config(): import kairo_comum; return kairo_comum.ler_config()          # só na hora: kairo_comum também usa este arquivo
+PASTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sons"); DSP = os.environ.get("KAIRO_DSP", "/dev/dsp")
+# grupo que a pessoa liga e desliga em Configurações, Som: nome na tela e os sons dele
+GRUPOS = {"sessao": ("Entrar e sair", ("entrar", "sair")), "avisos": ("Avisos dos programas", ("aviso",)), "alertas": ("Alertas e erros", ("alerta", "bateria")), "energia": ("Ligar e tirar da tomada", ("conectar", "desconectar")), "pronto": ("Instalação concluída", ("pronto",)), "volume": ("Mudar o volume", ("volume",)), "lixeira": ("Esvaziar a lixeira", ("lixeira",))}
+ultimo = {}
+def liga(nome):
+    c = ler_config(); g = next((k for k, (_, s) in GRUPOS.items() if nome in s), ""); return bool(c["sons"]) and g not in c["sons_fora"]
+def tocar(nome, sempre=False, esperar=False):
+    """Toca em segundo plano. sempre: mesmo desligado (botão Ouvir). O mesmo som não se atropela."""
+    if not sempre and not liga(nome): return
+    t = time.monotonic()
+    if t - ultimo.get(nome, -9) < (.12 if nome == "volume" else .6): return
+    if nome == "aviso" and any(t - x < 1.5 for x in ultimo.values()): return          # o aviso que acompanha outro som
+    ultimo[nome] = t; f = threading.Thread(target=enviar, args=(nome,), daemon=True); f.start(); esperar and f.join(3)
+def enviar(nome):
+    try:
+        with wave.open(os.path.join(PASTA, nome + ".wav")) as w: taxa = w.getframerate(); a = array.array("h", w.readframes(w.getnframes()))
+        v = max(0, min(100, int(ler_config()["sons_volume"])))/100; b = array.array("h", bytes(4*len(a))); b[0::2] = b[1::2] = array.array("h", [int(x*v) for x in a])
+        with open(DSP, "wb", buffering=0) as d:
+            if DSP == "/dev/dsp":
+                import fcntl
+                for cod, val in ((0xc0045005, 0x10), (0xc0045006, 2), (0xc0045002, taxa)): fcntl.ioctl(d, cod, struct.pack("i", val))      # formato, canais, frequência
+            d.write(b.tobytes())
+            if DSP == "/dev/dsp": time.sleep(len(a)/taxa + .1)          # fechar antes cortaria o fim
+    except (OSError, EOFError, wave.Error, ValueError): pass          # sem placa de som, ou ocupada: silêncio
+if __name__ == "__main__" and len(sys.argv) == 2: tocar(sys.argv[1], sempre=True, esperar=True)

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Aplicativos Android como janelas do Kairo. Uso: kairo-android ARQUIVO.apk | --abrir PACOTE | --google PACOTE | --conta PACOTE | --play [PACOTE] | --fdroid PACOTE | --remover PACOTE | --lista
+exec kairo-python /usr/local/share/kairo/kairo_android.py "$@"

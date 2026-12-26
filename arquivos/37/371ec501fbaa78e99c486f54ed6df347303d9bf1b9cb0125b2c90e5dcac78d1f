@@ -1,0 +1,132 @@
+"""Windows+Tab: as janelas abertas em cascata, inclinadas em profundidade. Tab anda, soltar a tecla Windows escolhe.
+O atalho chama kairo-janelas, que manda um sinal à área de trabalho (kairo_shell.py)."""
+import time
+from kairo_comum import *
+gi.require_version("Wnck", "3.0"); gi.require_version("PangoCairo", "1.0"); gi.require_version("GdkX11", "3.0")
+from gi.repository import GdkX11, Pango, PangoCairo, Wnck
+def tela(): return Gdk.Display.get_default().get_primary_monitor().get_geometry() if Gdk.Display.get_default().get_primary_monitor() else Gdk.Display.get_default().get_monitor(0).get_geometry()
+FUNDO, ANDA, ENTRA, CABEM = .34, .20, .18, 8          # inclinação; segundos de cada passo e da entrada; cartões à vista
+SUPER = Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.MOD4_MASK
+def mesa(xid): return xid == 0          # o último cartão é a área de trabalho
+class Flip(Gtk.Window):
+    def __init__(self, shell):
+        super().__init__(type=Gtk.WindowType.POPUP); self.shell = shell; self.set_app_paintable(True); self.cartoes = []; self.pos = self.de = self.alvo = 0; self.t0 = self.t1 = 0; self.tic = self.vigia = self.espera = 0; self.preso = False; self.livre = False          # livre = aberto por gesto: fica até a pessoa escolher
+        v = self.get_screen().get_rgba_visual()
+        if v: self.set_visual(v)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.KEY_RELEASE_MASK)
+        self.connect("draw", self.pintar); self.connect("key-press-event", self.tecla); self.connect("key-release-event", lambda _, e: e.keyval in (Gdk.KEY_Super_L, Gdk.KEY_Super_R) and not self.livre and self.escolher() or True)
+        self.connect("button-press-event", self.clique); self.connect("scroll-event", lambda _, e: self.andar(-1 if e.direction == Gdk.ScrollDirection.UP else 1) or True)
+    def segura(self): return bool(Gdk.Keymap.get_for_display(self.get_display()).get_modifier_state() & SUPER)
+    # --- abrir ---
+    def chamar(self):
+        """Cada Windows+Tab chega aqui. Um toque rápido só troca para a janela anterior, sem mostrar nada."""
+        if self.get_visible(): self.andar(1); return True
+        if self.espera: self.toques += 1; return True
+        self.toques = 1; self.janelas = self.listar()
+        if self.janelas: self.espera = GLib.timeout_add(90, self.abrir)
+        return True
+    def solto(self):
+        """Aberto por gesto, sem tecla nenhuma."""
+        if self.get_visible() or self.espera: return
+        self.toques = 1; self.janelas = self.listar(); a = self.shell.barra.wn.get_active_window(); self.antes_ativa = a and a.get_xid()
+        if self.janelas: self.livre = True; self.abrir()
+    def listar(self):
+        w = self.shell.barra.wn; w.force_update(); esp = w.get_active_workspace(); js = [j for j in reversed(w.get_windows_stacked()) if not j.is_skip_tasklist() and j.get_window_type() in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG) and (not esp or j.is_on_workspace(esp))]
+        return [j for j in js if not j.is_minimized()] + [j for j in js if j.is_minimized()]
+    def abrir(self):
+        self.espera = 0; ativa = self.shell.barra.wn.get_active_window(); comeco = 0 if self.janelas and (not ativa or ativa.get_xid() != self.janelas[0].get_xid()) else 1          # na área de trabalho, a primeira já é a da frente
+        n = len(self.janelas); i = comeco + self.toques - 1
+        if not self.livre and not self.segura(): self.ativar(self.janelas[i % n].get_xid()); return False
+        g = tela(); b = self.shell.barra; g.height -= b.get_allocated_height() - 10 + b.vao; self.g = g; self.l, self.a = round(g.width*.52), round(g.height*.60);          # a barra continua à vista
+        self.cartoes = [(j.get_xid(), self.cartao(j)) for j in self.janelas[:24]] + [(0, self.cartao(None))]
+        self.fundo = cairo.ImageSurface(cairo.FORMAT_RGB24, g.width, g.height); c = cairo.Context(self.fundo)
+        if self.shell.mesa.pix: Gdk.cairo_set_source_pixbuf(c, self.shell.mesa.pix, 0, 0); c.paint()
+        s = cairo.LinearGradient(0, 0, 0, g.height); s.add_color_stop_rgba(0, .01, .02, .06, .30); s.add_color_stop_rgba(.7, .01, .02, .06, .36); s.add_color_stop_rgba(1, .01, .02, .06, .72); c.set_source(s); c.paint()
+        self.alvo = i; self.pos = self.de = i - 1; self.t0 = self.t1 = time.monotonic(); self.preso = False; self.set_size_request(g.width, g.height); self.resize(g.width, g.height); self.move(g.x, g.y); self.show()
+        self.tic = self.tic or self.add_tick_callback(self.passo); self.vigia = GLib.timeout_add(30, self.vigiar); return False
+    def vigiar(self):
+        """A tecla ainda está com quem reconheceu o atalho; assim que ela é solta, o teclado vem para cá. E, se o aviso de soltar a tecla Windows se perder, isto percebe."""
+        if not self.get_visible(): self.vigia = 0; return False
+        if not self.preso: self.preso = self.get_display().get_default_seat().grab(self.get_window(), Gdk.SeatCapabilities.KEYBOARD if self.livre else Gdk.SeatCapabilities.ALL, True, None, None, None) == Gdk.GrabStatus.SUCCESS
+        if self.livre:          # segurar o ponteiro impediria os gestos de chegar; se a pessoa abrir algo pela barra, a cascata sai da frente
+            a = self.shell.barra.wn.get_active_window(); a = a and a.get_xid()
+            if a != self.antes_ativa: self.vigia = 0; self.fechar(); return False
+        elif not self.segura(): self.vigia = 0; self.escolher(); return False
+        return True
+    # --- cartões ---
+    def foto(self, j, l, a):
+        """Imagem da janela, menor. Minimizada não tem imagem: serve a última miniatura da barra."""
+        if not j.is_minimized():
+            try:
+                w = GdkX11.X11Window.foreign_new_for_display(self.get_display(), j.get_xid()); Gdk.error_trap_push(); p = Gdk.pixbuf_get_from_window(w, 0, 0, w.get_width(), w.get_height()); Gdk.error_trap_pop()
+                if p: k = min(l/p.get_width(), a/p.get_height(), 1); return p.scale_simple(max(1, round(p.get_width()*k)), max(1, round(p.get_height()*k)), GdkPixbuf.InterpType.BILINEAR)
+            except (TypeError, AttributeError, GLib.Error): pass
+        return self.shell.barra.previa.fotos.get(j.get_xid())
+    def cartao(self, j):
+        """A janela pronta, já inclinada. É feita uma vez só: depois ela apenas muda de lugar e de tamanho."""
+        b = px(30); f = self.foto(j, self.l, self.a - b) if j else carregar_papel(self.l, self.a - b)
+        l, a = (max(f.get_width(), px(260)), max(f.get_height(), px(150))) if f else (px(420), px(260)); s = cairo.ImageSurface(cairo.FORMAT_ARGB32, l, a + b); c = cairo.Context(s); r = px(12); arredondado(c, 0, 0, l, a + b, r); c.clip(); c.set_source_rgb(.075, .10, .20); c.paint()
+        if f: Gdk.cairo_set_source_pixbuf(c, f, (l - f.get_width())//2, b + (a - f.get_height())//2); c.paint()
+        elif j: i = j.get_icon(); i and (Gdk.cairo_set_source_pixbuf(c, i, (l - i.get_width())//2, b + (a - i.get_height())//2), c.paint())
+        g = cairo.LinearGradient(0, 0, 0, b); g.add_color_stop_rgb(0, .17, .22, .40); g.add_color_stop_rgb(1, .09, .12, .25); c.set_source(g); c.rectangle(0, 0, l, b); c.fill()
+        i = j and j.get_mini_icon(); x = px(10)
+        if i: c.save(); k = px(16)/i.get_width(); c.translate(x, (b - px(16))/2); c.scale(k, k); Gdk.cairo_set_source_pixbuf(c, i, 0, 0); c.paint(); c.restore(); x += px(24)
+        self.texto(c, self.nome(j), x, b/2, l - x - px(10), 13)
+        arredondado(c, .5, .5, l - 1, a + b - 1, r); c.set_source_rgba(1, 1, 1, .38); c.set_line_width(1.2); c.stroke(); s.flush(); return self.inclinar(s, l, a + b)
+    def nome(self, j): return (j.get_name() or "") if j else T("Área de trabalho")
+    def texto(self, c, t, x, y, larg, tam, meio=False, cor=(1, 1, 1, 1)):
+        p = PangoCairo.create_layout(c); p.set_font_description(Pango.FontDescription(f"Noto Sans {px(tam)}px")); p.set_text(Cru(t), -1); p.set_ellipsize(Pango.EllipsizeMode.END); p.set_width(int(larg*Pango.SCALE)); meio and p.set_alignment(Pango.Alignment.CENTER)
+        c.set_source_rgba(*cor); c.move_to(x, y - p.get_pixel_size()[1]/2); PangoCairo.show_layout(c, p)
+    def inclinar(self, s, l, a):
+        """Perspectiva de verdade: a borda direita fica mais longe. A imagem é passada em tiras finas, cada uma com a sua altura."""
+        c0 = .86; fim = l*c0/(1 + FUNDO); W = max(2, round(fim)); d = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, a); c = cairo.Context(d); p = cairo.SurfacePattern(s); p.set_filter(cairo.FILTER_BILINEAR); T_ = 2
+        u = lambda x: x/(c0*l - x*FUNDO)          # coluna da tela -> lugar na janela, de 0 a 1
+        for x in range(0, W, T_):
+            u0, u1 = u(x), min(1, u(min(W, x + T_))); h = 1/(1 + FUNDO*(u0 + u1)/2); k = T_/max(.01, (u1 - u0)*l); c.save(); c.rectangle(x, 0, T_, a); c.clip(); c.translate(x, a*(1 - h)/2); c.scale(k, h); c.translate(-u0*l, 0); c.set_source(p); c.paint(); c.restore()
+        g = cairo.LinearGradient(0, 0, W, 0); g.add_color_stop_rgba(0, 0, 0, 0, 0); g.add_color_stop_rgba(1, 0, 0, 0, .34); c.set_operator(cairo.OPERATOR_ATOP); c.set_source(g); c.paint(); d.flush(); return d
+    # --- desenhar ---
+    def passo(self, *_):
+        t = time.monotonic(); k = min(1, (t - self.t1)/ANDA); self.pos = self.de + (self.alvo - self.de)*(1 - (1 - k)**3); self.queue_draw()
+        if k >= 1 and t - self.t0 > ENTRA: self.tic = 0; return False          # parado, não gasta nada
+        return True
+    def lugar(self, d):
+        """Meio e tamanho do cartão na profundidade d (0 = na frente)."""
+        k = 1/(1 + .15*d) if d >= 0 else 1 - .45*d; z = 1 - 1/(1 + .24*max(d, 0)); w, h = self.g.width, self.g.height; return w*(.60 - .66*z) + (d < 0)*(-d*w*.12), h*(.53 - .46*z) + (d < 0)*(-d*h*.18), k
+    def pintar(self, _, c):
+        if not self.cartoes: return False
+        e = min(1, (time.monotonic() - self.t0)/ENTRA); e = 1 - (1 - e)**3; n = len(self.cartoes); w, h = self.g.width, self.g.height
+        c.set_operator(cairo.OPERATOR_SOURCE); c.set_source_rgba(0, 0, 0, 0); c.paint(); c.set_operator(cairo.OPERATOR_OVER); c.set_source_surface(self.fundo, 0, 0); c.paint_with_alpha(e if self.get_screen().is_composited() else 1); fila = []
+        for i, (x, s) in enumerate(self.cartoes):
+            d = (i - self.pos) % n
+            if n > 1 and d > n - 1: v = d - (n - 1); fila += [(n - 1, s, 1 - v), (d - n, s, v)]          # sai pela frente e volta no fim da fila
+            else: fila.append((d, s, 1))
+        for d, s, f in sorted(fila, key=lambda x: -x[0]):
+            f *= max(0, min(1, CABEM - d))*e
+            if f <= .01: continue
+            x, y, k = self.lugar(d); k *= .92 + .08*e; l, a = s.get_width(), s.get_height(); c.save(); c.translate(x - l*k/2, y - a*k/2); c.scale(k, k); c.set_source_surface(s, 0, 0); c.get_source().set_filter(cairo.FILTER_BILINEAR); c.paint_with_alpha(f); c.restore()
+        x = self.cartoes[self.alvo % n][0]; j = Wnck.Window.get(x) if x else None; self.texto(c, self.nome(j) if j or mesa(x) else "", w*.15, h - px(64), w*.70, 20, True, (1, 1, 1, e)); self.texto(c, T("Clique ou deslize para escolher   ·   Enter: abrir   ·   Esc: sair" if self.livre else "Tab: próxima   ·   Shift+Tab: anterior   ·   solte a tecla Windows para abrir"), w*.1, h - px(32), w*.8, 12, True, (1, 1, 1, .62*e)); return False
+    # --- usar ---
+    def andar(self, n):
+        self.de = self.pos; self.alvo += n; self.t1 = time.monotonic(); self.tic = self.tic or self.add_tick_callback(self.passo)
+    def tecla(self, _, e):
+        k = e.keyval
+        if k == Gdk.KEY_ISO_Left_Tab or k == Gdk.KEY_Tab and e.state & Gdk.ModifierType.SHIFT_MASK or k in (Gdk.KEY_Left, Gdk.KEY_Up): self.andar(-1)
+        elif k in (Gdk.KEY_Tab, Gdk.KEY_Right, Gdk.KEY_Down): self.andar(1)
+        elif k == Gdk.KEY_Escape: self.fechar()
+        elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space): self.escolher()
+        return True
+    def clique(self, _, e):
+        """Clicar num cartão abre a janela dele; fora de todos, desiste."""
+        n = len(self.cartoes)
+        for d in range(min(n, CABEM)):
+            x, s = self.cartoes[(self.alvo + d) % n]; cx, cy, k = self.lugar(d)
+            if abs(e.x - cx) < s.get_width()*k/2 and abs(e.y - cy) < s.get_height()*k/2: self.alvo += d; self.escolher(); return True
+        self.fechar(); return True
+    def fechar(self):
+        self.get_display().get_default_seat().ungrab(); self.hide(); self.livre = False; self.cartoes = []; self.fundo = None
+    def escolher(self):
+        if not self.get_visible() or not self.cartoes: return
+        x = self.cartoes[self.alvo % len(self.cartoes)][0]; self.fechar(); self.shell.barra.wn.toggle_showing_desktop(True) if mesa(x) else self.ativar(x)
+    def ativar(self, x):
+        j = Wnck.Window.get(x)
+        if j: t = GdkX11.x11_get_server_time(self.shell.barra.get_window()); j.unminimize(t) if j.is_minimized() else None; j.activate(t)

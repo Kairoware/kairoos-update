@@ -1,0 +1,16 @@
+#!/bin/sh
+# O Prism Launcher sabe baixar o Java sozinho, mas só para outros sistemas: aqui ele usaria sempre o mais novo e as versões antigas do Minecraft não abririam.
+# Este ajuste faz ele escolher, para cada versão, um dos Java que a App Store instala em /usr/local/openjdk*
+d=${XDG_DATA_HOME:-$HOME/.local/share}/PrismLauncher; c=$d/prismlauncher.cfg
+if [ ! -s "$c" ]; then
+	case "${LC_ALL:-${LANG:-}}" in pt*) l=pt_BR ;; es*) l=es ;; *) l=en_US ;; esac
+	mkdir -p "$d" && printf '[General]\nConfigVersion=1.3\nAutomaticJavaDownload=false\nAutomaticJavaSwitch=true\nIgnoreJavaWizard=true\nJavaPath=java\nLanguage=%s\nPreLaunchCommand=/usr/local/libexec/kairo-minecraft\n' $l > "$c"
+elif grep -qi '^AutomaticJavaDownload=true' "$c" && ! pgrep -qxU "$(id -u)" prismlauncher; then
+	sed -e 's/^AutomaticJavaDownload=.*/AutomaticJavaDownload=false/' -e 's/^AutomaticJavaSwitch=.*/AutomaticJavaSwitch=true/' "$c" > "$c.kairo" && mv "$c.kairo" "$c"
+fi
+# Quem já tinha o Prism também recebe o ajuste, se não escolheu outro comando
+if [ -s "$c" ] && ! grep -q "^PreLaunchCommand=." "$c" && ! pgrep -qxU "$(id -u)" prismlauncher; then
+	sed '/^PreLaunchCommand=/d' "$c" > "$c.kairo" && { grep -q "^\[General\]" "$c.kairo" || { echo "[General]" | cat - "$c.kairo" > "$c.kairo2" && mv "$c.kairo2" "$c.kairo"; }; } && awk '{print} /^\[General\]/ && !f {print "PreLaunchCommand=/usr/local/libexec/kairo-minecraft"; f = 1}' "$c.kairo" > "$c.kairo2" && mv "$c.kairo2" "$c"; rm -f "$c.kairo"
+fi
+[ -x /usr/local/bin/prismlauncher ] || exec kairo-loja "Prism Launcher"
+exec /usr/local/bin/prismlauncher "$@"

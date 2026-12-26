@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kairo Optimize
+Comment=Libera espaço e deixa o computador mais rápido
+Comment[en]=Frees space and makes the computer faster
+Comment[es]=Libera espacio y hace el ordenador más rápido
+Exec=kairo-optimize
+Icon=/usr/local/share/kairo/icones/optimize.png
+Categories=System;Settings;
+Keywords=otimizar;limpar;desempenho;velocidade;economia;bateria;memoria;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Instalar programa Linux
+Name[en]=Install Linux program
+Name[es]=Instalar programa de Linux
+Exec=kairo-compativel %f
+Icon=/usr/local/share/kairo/icones/compativel.png
+NoDisplay=true
+MimeType=application/vnd.debian.binary-package;application/x-deb;application/vnd.flatpak.ref;application/vnd.snap;

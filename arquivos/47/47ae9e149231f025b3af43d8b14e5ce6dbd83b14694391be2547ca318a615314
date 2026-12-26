@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Em computadores com HD, abrir um programa é ler centenas de pedaços espalhados pelo disco. Depois de entrar, com tudo parado, este programa lê de uma vez os
+arquivos grandes dos programas fixados na barra: na hora do clique, eles já estão na memória. Não faz nada em SSD nem com pouca memória."""
+import glob, json, os, re, subprocess, sys, time
+LIMITE = 500 << 20
+def saida(*c):
+    try: return subprocess.run(c, capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError): return ""
+def cabe():
+    """HD e pelo menos 4 GB, com metade ainda livre."""
+    if not re.search(r"rotationrate: [1-9]\d{3}", saida("geom", "disk", "list")): return False
+    try: t, l, i = (int(x) for x in saida("sysctl", "-n", "vm.stats.vm.v_page_count", "vm.stats.vm.v_free_count", "vm.stats.vm.v_inactive_count").split()); return t*4096 > 3.5e9 and (l + i) > t/2
+    except ValueError: return False
+def arquivos(app):
+    """O executável de um programa e as peças grandes ao lado dele."""
+    nome = {"kairo-internet": "chromium", "kairo-steam": "", "xfce4-terminal": "", "kairo-terminal": ""}.get(app, app); r = []
+    for d in filter(os.path.isdir, (f"/usr/local/share/{nome}", f"/usr/local/lib/{nome}", f"/usr/local/{nome}")) if nome else ():
+        r += [f for f in glob.glob(d + "/*") if os.path.isfile(f) and os.path.getsize(f) > 1 << 20]
+    return r
+def ler(fs, limite=LIMITE):
+    """Lê do começo ao fim, com pausas, e devolve quanto leu."""
+    foi = 0
+    for f in fs:
+        try:
+            with open(f, "rb", buffering=0) as a:
+                while (b := a.read(4 << 20)):
+                    foi += len(b); time.sleep(.02)
+                    if foi > limite: return foi
+        except OSError: pass
+    return foi
+if __name__ == "__main__":
+    if not cabe(): sys.exit(0)
+    try:
+        with open(os.path.expanduser("~/.config/kairo/config.json"), encoding="utf-8") as f: fix = json.load(f).get("fixados")
+    except (OSError, ValueError): fix = None
+    ler(list(dict.fromkeys(x for a in (fix or ["kairo-internet"]) if isinstance(a, str) and re.fullmatch(r"[\w.+-]+", a) for x in arquivos(a))))

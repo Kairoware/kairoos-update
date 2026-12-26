@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""Aplicativos Android como janelas do Kairo, sem um Android por trás.
+O Droiduin (Apache-2.0, github.com/allenguarnes/droiduin) traduz o aplicativo para Java comum e refaz as partes do Android que ele usa. Ele só desenha em Wayland:
+o cage (MIT) faz uma tela dessas dentro de uma janela comum. A ponte (ponte-android.so, fonte em terceiros/android-ponte) cobre o que falta na camada Linux.
+Isolamento: o do Droiduin usa recursos do núcleo Linux que não existem aqui, então o "Full access" dele fica ligado e quem isola é o Kairo. Cada aplicativo roda numa jail só dele,
+com a conta da pessoa e sem privilégios. Lá dentro só existem a pasta do aplicativo, a janela dele, as bibliotecas (só leitura), os aparelhos básicos e a rede: não há a pasta
+pessoal, o /tmp, o microfone, o D-Bus, a tela X11, os outros programas nem os outros aplicativos Android.
+Serviços do Google: o microG (Apache-2.0, microg.org), versão livre do Google Play Services, entra na pasta de cada aplicativo que os procura. Nada do Google vem com o Kairo.
+Som: a biblioteca som-android.so (fonte em terceiros/android-ponte/som.c) entrega o som por um soquete e a classe Som o toca. O aparelho de som não entra na jail.
+Conta Google: a pessoa entra numa janela do Kairo Internet, com a proteção dele, e o microG recebe só o código de entrada que o Google dá no fim. A senha não passa pelo Kairo.
+Google Play: o programa dele só pode ser distribuído com licença do Google. O catálogo vem pela Aurora Store (GPL 3, auroraoss.com), baixada do F-Droid quando a pessoa pede.
+Memória: o aplicativo que cai com a memória estragada é aberto de novo, sozinho, com a folga-android.so, que dá um espaço a mais a cada bloco e anota quem passou da medida.
+Aplicativos só de celular (ARM): a parte de tradução do próprio Droiduin, também dentro da pasta do aplicativo que precisa dela.
+Como a pessoa:    kairo_android.py ARQUIVO.apk | --abrir PACOTE | --google PACOTE | --conta PACOTE | --play [PACOTE] | --fdroid PACOTE | --remover PACOTE | --lista
+Como administrador: kairo_android.py --preparar (App Store) | --na-jail AÇÃO PASTA JANELA (kairo-android-abrir)"""
+import hashlib, json, os, re, shutil, signal, subprocess, sys, time
+AQUI = "/usr/local/share/kairo" if sys.flags.isolated else os.path.dirname(os.path.abspath(__file__))
+VERSAO = "0.4.3"; URL = f"https://github.com/allenguarnes/droiduin/releases/download/v{VERSAO}/droiduin-{VERSAO}-x86_64-linux.tar.zst"; SOMA = "eb90f63d820f6d9f132ddf02cac7583ff3d8b070fa99565ca9317eaeae2be828"
+BASE = "/usr/local/kairo-android"; PROG, PONTE, EXTRAS = BASE + "/droiduin", BASE + "/ponte", BASE + "/extras"
+MICROG = "https://github.com/microg/GmsCore/releases/download/v0.3.18.252432/"; GMS = ("com.google.android.gms", "com.android.vending")
+PECAS = {"gms.apk": (MICROG + "com.google.android.gms-252432036.apk", "1094fa60ace2367ac52bd08d1bd4f33fa8144ba930e355121b28234b8ebbf382"), "loja.apk": (MICROG + "com.android.vending-84022636.apk", "3f1bde2f72bca746fbb53b61a32c2a85fcb026f886ee96d6fe9a05de9a6c6d5b"),
+         "arm.tar.zst": (URL.rsplit("/", 1)[0] + "/droiduin-arm64-bridge-0.4.9_digitalis.8d41ecf7-x86_64.tar.zst", "6cd0e09dc3fec674f26a376b30b65ef939bbfd1bcf2ffcd83702980d21b4db9c")}
+PACOTES = ("apk", "apks", "xapk", "apkm")
+PACOTE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+"); PASTA = re.compile(r"(\.novo-[A-Za-z0-9_]{4,20}|[A-Za-z][A-Za-z0-9_.]{2,150})"); DO_MICROG = ["install", "--installer", "droiduin-component"]
+ACOES = {"ver": [["inspect", "ARQUIVO"]], "instalar": [["install", "ARQUIVO"]], "arm": [["component", "install", "arm64-bridge", "/extras/arm.tar.zst"]], "google": [[*DO_MICROG, "/extras/gms.apk"], [*DO_MICROG, "/extras/loja.apk"]],
+         "abrir": [["run", "--verbose", "PACOTE"]], "abrir-google": [["run", "--verbose", GMS[0]]], "contas": [["accounts", "list"]],
+         "conta": [["microg", "push", "on"], ["run", "--verbose", GMS[0], "--component", "org.microg.gms.auth.login.LoginActivity", "--extra", "CODIGO"]],
+         "ver-loja": [["run", "--verbose", "com.aurora.store", "--view", "CODIGO"]]}; COM_JANELA = ("abrir", "abrir-google", "conta", "ver-loja")
+PLAY = "com.aurora.store"; MERCADO = "Android Market"          # o nome dela no Kairo; por dentro continua a Aurora Store, sem mudanças
+LOJA_MINIMA = 78          # 4.8.6: as anteriores não abrem mais a página dos aplicativos, porque o Google Play mudou
+ENTRAR = "https://accounts.google.com/EmbeddedSetup?source=android&xoauth_display_name=Android%20Device&tmpl=new_account"
+def apps(casa=None): return os.path.join(casa or os.path.expanduser("~"), ".local/share/kairo-android/apps")
+def pronto():
+    try:
+        with open(PROG + "/.versao") as f: return bool(f.read()) and shutil.which("cage") is not None and all(os.path.isfile(EXTRAS + "/" + n) for n in PECAS) and os.path.isfile(PONTE + "/libpipewire-0.3.so.0") and os.path.isfile(EXTRAS + "/arm/.versao")
+    except OSError: return False
+
+def falta():
+    """Se o suporte está instalado e uma versão nova do Kairo mudou as peças dele (kairo_programas.py completa sozinho)."""
+    igual = lambda a, b: os.path.isfile(b) and open(a, "rb").read() == open(b, "rb").read()
+    return os.path.isdir(PROG) and not (pronto() and igual(AQUI + "/ponte-android.so", PONTE + "/ponte.so") and igual(AQUI + "/som-android.so", PONTE + "/libpipewire-0.3.so.0") and igual(AQUI + "/folga-android.so", PONTE + "/folga.so"))
+
+# ---------- como administrador ----------
+def preparar():
+    """Baixa o que falta. Chamado pela App Store, com senha."""
+    import urllib.request
+    def passo(n, t): print(f"@{n} {t}", flush=True)
+    passo(5, "Baixando a janela dos aplicativos")
+    if not shutil.which("cage") and subprocess.run(["/usr/local/libexec/kairo-instalar", "cage"]).returncode: sys.exit("ERRO: não foi possível baixar o programa das janelas. Verifique a internet.")
+    passo(15, "Baixando as bibliotecas")
+    if subprocess.run(["/usr/local/libexec/kairo-pacotes-motor", "instalar", "jogos", "ambiente"], stdout=subprocess.DEVNULL).returncode: sys.exit("ERRO: as bibliotecas não foram baixadas. Verifique a internet.")
+    def baixar(url, soma, para, de, ate, texto):
+        h = hashlib.sha256(); n = 0
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "KairoOS"}), timeout=60) as r, open(para, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0) or 1
+                while b := r.read(1 << 20): f.write(b); h.update(b); n += len(b); passo(de + min(ate - de, (ate - de)*n//total), texto)
+        except OSError: sys.exit("ERRO: o suporte a Android não foi baixado inteiro. Verifique a internet.")
+        if h.hexdigest() != soma: os.unlink(para); sys.exit("ERRO: o arquivo baixado veio diferente do publicado e foi recusado. Tente de novo.")
+    os.makedirs(PONTE, 0o755, exist_ok=True); [(shutil.copyfile(AQUI + "/" + a, PONTE + "/novo.so"), os.chmod(PONTE + "/novo.so", 0o755), os.replace(PONTE + "/novo.so", PONTE + "/" + b)) for a, b in (("ponte-android.so", "ponte.so"), ("som-android.so", "libpipewire-0.3.so.0"), ("folga-android.so", "folga.so"))]
+    try:
+        with open(PROG + "/.versao") as f: tem = f.read() == VERSAO
+    except OSError: tem = False
+    if not tem:
+        novo, arq = BASE + "/novo", BASE + "/baixando"; shutil.rmtree(novo, ignore_errors=True); os.makedirs(novo, 0o755); baixar(URL, SOMA, arq, 40, 65, "Baixando o tradutor de Android")
+        passo(66, "Instalando"); subprocess.run(["tar", "-xof", arq, "-C", novo, "--strip-components", "2"], check=True); os.unlink(arq)
+        with open(novo + "/.versao", "w") as f: f.write(VERSAO)
+        shutil.rmtree(PROG, ignore_errors=True); os.rename(novo, PROG)          # aplicativo aberto continua com os arquivos que já leu
+    os.makedirs(EXTRAS, 0o755, exist_ok=True); os.chmod(EXTRAS, 0o755)
+    for i, (n, (url, soma)) in enumerate(PECAS.items()):
+        f = os.path.join(EXTRAS, n)
+        if os.path.isfile(f):
+            with open(f, "rb") as h:
+                if hashlib.file_digest(h, "sha256").hexdigest() == soma: continue
+        baixar(url, soma, f + ".novo", *((68, 94), (94, 96), (96, 98))[i], "Baixando os serviços do Google (microG)" if i < 2 else "Baixando o tradutor de aplicativos de celular"); os.chmod(f + ".novo", 0o644); os.replace(f + ".novo", f)
+    arm = EXTRAS + "/arm"; marca = PECAS["arm.tar.zst"][1]          # o sistema ARM que a tradução procura em /system: uma cópia só, do administrador
+    try:
+        with open(arm + "/.versao") as f: tem = f.read() == marca
+    except OSError: tem = False
+    if not tem:
+        shutil.rmtree(arm + ".novo", ignore_errors=True); os.makedirs(arm + ".novo", 0o755); subprocess.run(["tar", "-xof", EXTRAS + "/arm.tar.zst", "-C", arm + ".novo", "--strip-components", "1"], check=True)
+        with open(arm + ".novo/.versao", "w") as f: f.write(marca)
+        shutil.rmtree(arm, ignore_errors=True); os.rename(arm + ".novo", arm)
+    passo(100, "Pronto")
+SEM_MEMORIA = "o computador estava ficando sem memória, e este aplicativo foi fechado para o Kairo não travar."
+def medir():
+    """(parte da memória livre, páginas mandadas para o disco até agora, memória total em bytes)"""
+    import ctypes
+    c = ctypes.CDLL(None)
+    def num(n): v, t = ctypes.c_uint64(0), ctypes.c_size_t(8); return v.value if not c.sysctlbyname(n.encode(), ctypes.byref(v), ctypes.byref(t), None, ctypes.c_size_t(0)) else 0
+    tot = num("vm.stats.vm.v_page_count") or 1; return (num("vm.stats.vm.v_free_count") + num("vm.stats.vm.v_inactive_count"))/tot, num("vm.stats.vm.v_swappgsout"), tot*4096
+def peso(nome):
+    """Memória, em bytes, dos programas desta jail."""
+    try: return sum(int(x) for x in subprocess.run(["ps", "-J", nome, "-o", "rss="], capture_output=True, text=True, timeout=10).stdout.split())*1024
+    except (OSError, ValueError, subprocess.SubprocessError): return 0
+def nucleos(n):
+    """Os processadores que um aplicativo Android pode usar: sobra sempre pelo menos um para a área de trabalho."""
+    return "" if n < 3 else f"0-{n - (2 if n < 8 else 3)}"
+def cuidar(filho, nome, passo=1.0):
+    """Espera o aplicativo terminar e não deixa ele levar o computador junto. Anota as medidas no registro dele, para dar para saber o que houve depois de um travamento."""
+    def nota(x):
+        try: print("I/kairo: máquina: " + x, flush=True); os.fsync(1)
+        except (OSError, ValueError): pass
+    _, ant, _ = medir(); hora = ult = time.monotonic(); mal = n = 0
+    while True:
+        try: return filho.wait(passo)
+        except subprocess.TimeoutExpired: pass
+        agora = time.monotonic(); dt = agora - hora; hora = agora; livre, saiu, tot = medir(); ritmo = (saiu - ant)/max(dt, .1); ant = saiu; carga = os.getloadavg()[0]; n += 1
+        if dt > passo + 3: nota(f"ficou {dt:.0f} s sem responder")
+        aperto = livre < .06 and (ritmo > 2000 or livre < .03 and ritmo > 200); mal = mal + 1 if aperto else 0
+        if n in (5, 15) or agora - ult > (10 if livre < .1 or carga > 1.5*(os.cpu_count() or 1) else 60):
+            ult = agora; nota(f"memória livre {livre:.0%}, para o disco {ritmo*4/1024:.0f} MB/s, carga {carga:.1f}, aplicativo {peso(nome) >> 20} MB")
+        if mal >= 3 and (p := peso(nome)) > .15*tot:
+            nota(f"memória livre {livre:.0%}, aplicativo {p >> 20} MB: fechando"); subprocess.run(["jail", "-r", nome], capture_output=True)
+            try: filho.wait(10)
+            except subprocess.TimeoutExpired: filho.kill()
+            sys.exit("ERRO: " + SEM_MEMORIA)
+        try:
+            if os.fstat(1).st_size > 40 << 20: os.ftruncate(1, 0)          # há aplicativos que escrevem sem parar
+        except (OSError, ValueError): pass
+def na_jail(acao, pasta, janela):
+    """Só as ações de ACOES. Tudo o que vem de quem chamou é conferido: este caminho não pede senha."""
+    import ctypes, pwd
+    sys.path.insert(0, AQUI); import kairo_pacotes as kp
+    uid = int(os.environ.get("SUDO_UID", "0")); fim = lambda t: sys.exit("ERRO: " + t)
+    if not uid: fim("abra com a sua conta, não como administrador.")
+    if acao not in ACOES or not PASTA.fullmatch(pasta) or ".." in pasta: fim("pedido inválido.")
+    if acao in COM_JANELA and not (PACOTE.fullmatch(pasta) and re.fullmatch(r"/tmp/kairo-android-[A-Za-z0-9_]{4,20}", janela)): fim("pedido inválido.")
+    u = pwd.getpwuid(uid); lar = os.path.realpath(u.pw_dir); casa = os.path.join(apps(lar), pasta)
+    if not re.fullmatch(r"/[\w.@/+-]+", lar) or lar.count("/") < 2 or os.path.realpath(casa) != casa or not os.path.isdir(casa) or os.lstat(casa).st_uid != uid: fim("a pasta deste aplicativo não foi encontrada.")
+    if acao in COM_JANELA:
+        s = os.lstat(janela)
+        if os.path.realpath(janela) != os.path.realpath("/tmp") + janela[4:] or not os.path.isdir(janela) or os.path.islink(janela) or s.st_uid != uid: fim("a janela não foi encontrada.")
+    arq = next((x for e in PACOTES if os.path.isfile(os.path.join(casa, x := "app." + e))), "app.apk")
+    codigo = ""
+    if acao in ("conta", "ver-loja"):          # o código, ou o aplicativo a mostrar na loja, vem num arquivo, para não aparecer no pedido, e serve uma vez só
+        try:
+            d = os.open(os.path.join(casa, ".entrada"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(d, "rb") as f:
+                if os.fstat(d).st_uid == uid: codigo = f.read(4096).decode("ascii", "replace").strip()
+            os.unlink(os.path.join(casa, ".entrada"))
+        except OSError: pass
+        if not (PACOTE if acao == "ver-loja" else re.compile(r"[A-Za-z0-9_./~%+=-]{10,2000}")).fullmatch(codigo): fim("o código de entrada não chegou.")
+        codigo = ("market://details?id=" if acao == "ver-loja" else "masterToken=") + codigo
+    amb = kp.ler_json(kp.AMBIENTE)
+    if not amb or not pronto(): fim("instale o suporte a Android pela App Store.")
+    rt = kp.FP("runtime", *amb["runtime"]); chave = hashlib.sha256(f"{uid}/{pasta}".encode()).hexdigest()[:16]; nome = "kairo_android_" + chave; raiz = BASE + "/jails/" + chave
+    roda = lambda *c: subprocess.run(c, capture_output=True, text=True)
+    if roda("jls", "-j", nome, "jid").returncode == 0:
+        if roda("pgrep", "-j", nome).returncode == 0: fim("este aplicativo já está aberto.")
+        roda("jail", "-r", nome)
+    def limpar():
+        roda("jail", "-r", nome)
+        for _ in range(20):
+            try: kp.desmontar(raiz); return
+            except kp.Falha: time.sleep(.25)
+    limpar(); filho = None
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143)); signal.signal(signal.SIGINT, lambda *_: sys.exit(130)); signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+    try:
+        os.makedirs(raiz, 0o755, exist_ok=True); os.chmod(BASE + "/jails", 0o755); kp.raiz_flatpak(raiz, rt + "/files")
+        ms = [("nullfs", rt + "/files", "usr", "ro", "nosuid"), ("nullfs", PROG, "app", "ro", "nosuid"), ("nullfs", PONTE, "ponte", "ro", "nosuid"), ("nullfs", EXTRAS, "extras", "ro", "nosuid"), ("devfs", "devfs", "dev", "ruleset=4"), ("fdescfs", "fdescfs", "dev/fd", "linrdlnk"), ("tmpfs", "tmpfs", "dev/shm", "mode=1777"),
+              ("linprocfs", "linprocfs", "proc"), ("linsysfs", "linsysfs", "sys"), ("tmpfs", "tmpfs", "tmp", "mode=1777"), ("nullfs", casa, "casa", "nosuid")]
+        # As pastas de um Android, que alguns aplicativos e a tradução ARM procuram pelo nome
+        ms += [("nullfs", EXTRAS + "/arm/system/" + d, "system/" + d, "ro", "nosuid") for d in ("bin/arm64", "lib64/arm64")] + [("nullfs", PROG + "/lib/droiduin/system/framework/fonts", "system/fonts", "ro", "nosuid")]
+        if acao in COM_JANELA: ms.append(("nullfs", janela, "janela", "nosuid"))
+        if os.path.isdir("/usr/local/share/fonts"): ms.append(("nullfs", "/usr/local/share/fonts", "run/host/fonts", "ro", "nosuid"))
+        for t, o, d, *op in ms:
+            if not d.startswith("dev/"): kp.pasta(raiz, d) if "/" not in d else [kp.pasta(raiz, "/".join(d.split("/")[:n])) for n in range(1, d.count("/") + 2)]
+            try: kp.montar(t, o, os.path.join(raiz, d), *op)
+            except subprocess.CalledProcessError as e:
+                if d not in ("sys", "dev/fd", "dev/shm", "run/host/fonts", "system/fonts"): fim(f"não foi possível preparar o aplicativo ({d}: {(e.stderr or b'').decode(errors='replace').strip()[:200]}).")
+            if d == "dev": [roda("devfs", "-m", raiz + "/dev", "rule", "apply", "path", r, "unhide") for r in ("shm", "shm/*", "full")]          # as regras de jail escondem também estes
+        kp.escrever(raiz, "etc/passwd", f"root:x:0:0:root:/:/bin/sh\nkairo:x:{uid}:{u.pw_gid}:Kairo:/casa:/bin/sh\n"); kp.escrever(raiz, "etc/group", f"kairo:x:{u.pw_gid}:\n"); kp.escrever(raiz, "etc/hosts", "127.0.0.1 localhost\n")
+        [kp.pasta(raiz, d) for d in ("system/etc", "storage", "storage/emulated")]
+        for a, b in (("/casa/.droiduin/data", "data"), ("/data/media/0", "sdcard"), ("/data/media/0", "storage/emulated/0"), ("/usr/bin/sh", "system/bin/sh")): os.path.lexists(os.path.join(raiz, b)) or os.symlink(a, os.path.join(raiz, b))
+        for a, b in (("/etc/resolv.conf", "etc/resolv.conf"), (EXTRAS + "/arm/system/etc/ld.config.arm64.txt", "system/etc/ld.config.arm64.txt"), (PROG + "/lib/droiduin/system/framework/fonts/fonts.xml", "system/etc/fonts.xml")):
+            if os.path.isfile(a):
+                with open(a, encoding="utf-8", errors="replace") as f: kp.escrever(raiz, b, f.read())
+        j = roda("jail", "-i", "-c", "name=" + nome, "path=" + raiz, "host.hostname=kairo", "ip4=inherit", "ip6=inherit", "enforce_statfs=1", "children.max=0", "persist")
+        if j.returncode: fim("a área isolada não foi criada: " + j.stderr.strip()[:200])
+        jid = int(j.stdout.split()[0]); libc = ctypes.CDLL(None, use_errno=True)
+        if (ns := nucleos(os.cpu_count() or 1)) and (c := roda("cpuset", "-l", ns, "-j", str(jid))).returncode: print("W/kairo: sem limite de processador: " + c.stderr.strip()[:150], flush=True)
+        try: os.setpriority(os.PRIO_PROCESS, 0, -10); libc.mlockall(3)          # quem vigia precisa funcionar justamente quando falta tudo
+        except OSError: pass
+        env = {"HOME": "/casa", "USER": "kairo", "LANG": "pt_BR.UTF-8", "PATH": "/app/bin:/usr/bin", "LD_LIBRARY_PATH": "/ponte:" + kp.cmd_jogo(rt, {}, "/nada/aqui")[1]["LD_LIBRARY_PATH"], "DROIDUIN_ROOT": "/casa/.droiduin", "XDG_DATA_HOME": "/casa/dados", "XDG_RUNTIME_DIR": "/tmp/sessao", "DROIDUIN_HOST": "none", "DROIDUIN_AUDIO": "null",
+               "DROIDUIN_KEYRING": "file", "DROIDUIN_RENDERER": "raster", "DROIDUIN_CAPTION": "off", "LD_PRELOAD": "/ponte/ponte.so", "DROIDUIN_KAIRO_JAIL": "1"}
+        if os.path.isfile(PONTE + "/folga.so") and os.path.isfile(os.path.join(casa, ".folga")): env["LD_PRELOAD"] += " /ponte/folga.so"
+        if acao in COM_JANELA: env |= {"XDG_RUNTIME_DIR": "/janela", "WAYLAND_DISPLAY": "wayland-0", "XDG_SESSION_TYPE": "wayland"}; del env["DROIDUIN_AUDIO"]
+        def entrar():
+            os.setsid(); os.setpriority(os.PRIO_PROCESS, 0, 10)          # a área de trabalho passa na frente
+            if libc.jail_attach(jid): os._exit(126)
+            os.chdir("/casa"); os.setgroups([]); os.setgid(u.pw_gid); os.setuid(uid)
+            if os.getuid() != uid or os.geteuid() != uid: os._exit(126)
+            os.umask(0o077); os.makedirs("/tmp/sessao", 0o700, exist_ok=True)
+        for c in ACOES[acao]:
+            filho = subprocess.Popen(["/app/bin/droiduin", *({"ARQUIVO": "/casa/" + arq, "PACOTE": pasta, "CODIGO": codigo}.get(x, x) for x in c)], preexec_fn=entrar, env=env, stdin=subprocess.DEVNULL, close_fds=True)
+            r = cuidar(filho, nome)
+            if c[0] == "microg":          # registro do aparelho no Google: a entrada pede um. Espera ele chegar, mas tenta mesmo sem
+                for _ in range(40):
+                    try:
+                        with open(os.path.join(casa, ".droiduin/data/data", GMS[0], "shared_prefs/checkin.xml"), encoding="utf-8", errors="replace") as f:
+                            if re.search(r'name="androidId" value="-?[1-9]', f.read()): break
+                    except OSError: pass
+                    time.sleep(.5)
+            elif r: sys.exit(r & 255 or 1)
+    finally: limpar()
+
+# ---------- como a pessoa ----------
+def jail(acao, pasta, janela="-"): return ["sudo", "-n", "/usr/local/libexec/kairo-android-abrir", acao, pasta, janela]
+def ler_inspecao(t):
+    """As linhas "chave valor" do droiduin inspect."""
+    r = {"permission": []}
+    for l in t.splitlines():
+        k, _, v = l.partition(" ")
+        if k == "permission": r[k].append(v.strip())
+        elif re.fullmatch(r"[a-z][a-z-]+", k): r.setdefault(k, v.strip())
+    return r
+AVISA = {"INTERNET": "usar a internet", "CAMERA": "usar a câmera", "RECORD_AUDIO": "gravar som", "ACCESS_FINE_LOCATION": "saber onde você está", "ACCESS_COARSE_LOCATION": "saber onde você está", "READ_CONTACTS": "ler contatos", "REQUEST_INSTALL_PACKAGES": "instalar outros aplicativos Android"}
+INSTALA = "android.permission.REQUEST_INSTALL_PACKAGES"
+def ficha(pacote):
+    """O que o Kairo anotou ao instalar: nome, versao, google."""
+    try:
+        with open(os.path.join(apps(), pacote, "kairo.json"), encoding="utf-8") as f: return json.load(f)
+    except (OSError, ValueError): return {}
+def quer_google(arq):
+    """Se o aplicativo foi feito para usar o Google Play Services: as bibliotecas do Google deixam essa marca no manifesto dele."""
+    import io, zipfile
+    marcas = [x for n in ("com.google.android.gms", "com.google.firebase", "com.google.android.c2dm") for x in (n.encode(), n.encode("utf-16-le"))]
+    def olhar(z): return any(m in z.read("AndroidManifest.xml") for m in marcas) if "AndroidManifest.xml" in z.namelist() else any(olhar(zipfile.ZipFile(io.BytesIO(z.read(i)))) for i in z.infolist() if i.filename.lower().endswith(".apk") and i.file_size < 1 << 30 and "config." not in i.filename)
+    try:
+        with zipfile.ZipFile(arq) as z: return olhar(z)
+    except (OSError, ValueError, KeyError, RuntimeError, NotImplementedError, RecursionError, zipfile.BadZipFile): return False
+ESTRAGADA = re.compile(r"^(?:munmap_chunk|free|realloc|malloc|malloc_consolidate|mremap_chunk|tcache_thread_shutdown)\(\): |^(?:double free or corruption|corrupted (?:size|double-linked)|malloc_printerr)", re.M)
+def e_loja(pacote):
+    """Se o aplicativo pede para instalar outros, como a Aptoide e o Android Market. A pessoa viu esse pedido ao instalá-lo."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(os.path.join(apps(), pacote, ".droiduin/data/app", pacote, "base.apk")) as z: m = z.read("AndroidManifest.xml")
+        return INSTALA.encode() in m or INSTALA.encode("utf-16-le") in m
+    except (OSError, ValueError, KeyError, RuntimeError, NotImplementedError, zipfile.BadZipFile): return pacote == PLAY
+def ligar_arm(pasta):
+    f = os.path.join(apps(), pasta, ".droiduin/data/system/settings.toml"); os.makedirs(os.path.dirname(f), 0o700, exist_ok=True)
+    try:
+        with open(f, encoding="utf-8") as h: t = h.read()
+    except OSError: t = ""
+    if "arm_translation" not in t:
+        with open(f, "w", encoding="utf-8") as h: h.write(t.replace("[droiduin]\n", '[droiduin]\narm_translation = "on"\n', 1) if "[droiduin]\n" in t else t + '\n[droiduin]\narm_translation = "on"\n')
+def acertar(pacote):
+    """Liga o que o Kairo precisa e passa o idioma e o modo claro ou escuro. Só com o aplicativo fechado."""
+    from kairo_comum import ler_config
+    from kairo_idioma import LINGUA
+    f = os.path.join(apps(), pacote, ".droiduin/data/system/permissions.toml"); quer = {"full_access": "true", "night_mode": "light" if ler_config()["modo"] == "claro" else "dark", "locales": {"pt": "pt-BR", "en": "en-US", "es": "es-ES"}.get(LINGUA[:2], "pt-BR")}
+    try:
+        with open(f, encoding="utf-8") as h: t = h.read()
+    except OSError: t = ""
+    loja = e_loja(pacote)
+    for p in (pacote, *(GMS if ficha(pacote).get("google") else ())):          # os serviços do Google rodam como outro programa, na mesma jail
+        cab = f'[app."{p}"]\n'; novo = "\n".join(f'{k} = "{v}"' for k, v in quer.items()) + "\n" + ('install_packages = "true"\n' if p == pacote and loja else "")
+        if cab in t:
+            a, _, b = t.partition(cab); m = re.search(r"^\[", b, re.M); meio, resto = (b[:m.start()], b[m.start():]) if m else (b, "")
+            meio = "".join(l for l in meio.splitlines(True) if l.split(" ", 1)[0] not in quer and not (p == pacote and loja and l.startswith("install_packages"))); t = a + cab + novo + meio + resto
+        else: t += ("" if t.endswith("\n") or not t else "\n") + "\n" + cab + novo
+    os.makedirs(os.path.dirname(f), 0o700, exist_ok=True)
+    with open(f + ".kairo", "w", encoding="utf-8") as h: h.write(t)
+    os.chmod(f + ".kairo", 0o600); os.replace(f + ".kairo", f)
+def icone_do(pacote):
+    l = [os.path.join(d, x) for d, _, fs in os.walk(os.path.join(apps(), pacote, "dados/icons")) for x in fs if x == f"droiduin-{pacote}.png"]; tam = lambda p: int(m[1]) if (m := re.search(r"/(\d+)x\d+/", p)) else 0
+    return max(l, key=tam) if l else ""
+def atalho(pacote): from gi.repository import GLib; return os.path.join(GLib.get_user_data_dir(), "applications", f"kairo-android-{pacote}.desktop")
+def criar_atalho(pacote, nome):
+    f = atalho(pacote); os.makedirs(os.path.dirname(f), exist_ok=True)
+    with open(f, "w", encoding="utf-8") as h: h.write(f"[Desktop Entry]\nType=Application\nName={nome}\nComment=Aplicativo Android\nExec=kairo-android --abrir {pacote}\nIcon={icone_do(pacote) or AQUI + '/icones/android.png'}\nStartupWMClass=kairo-android-{pacote}\nCategories=Utility;\nX-Kairo-Android=true\n")
+def instalados():
+    """[(pacote, nome)] desta pessoa."""
+    r = []
+    for p in sorted(os.listdir(apps())) if os.path.isdir(apps()) else []:
+        if PACOTE.fullmatch(p):
+            try:
+                with open(os.path.join(apps(), p, "kairo.json"), encoding="utf-8") as f: r.append((p, json.load(f)["nome"]))
+            except (OSError, ValueError, KeyError): pass
+    return sorted(r, key=lambda x: x[1].casefold())
+def remover(pacote):
+    if PACOTE.fullmatch(pacote):
+        quem = lambda: subprocess.run(["pgrep", "-f", r"^cage -- .*kairo-android-abrir [a-z-]+ " + re.escape(pacote) + " "], capture_output=True, text=True).stdout.split()
+        for p in quem():          # aberto: fecha antes, senão ele cairia no meio, sem a própria pasta
+            try: os.kill(int(p), signal.SIGTERM)
+            except (OSError, ValueError): pass
+        for _ in range(50):
+            if not quem(): break
+            time.sleep(.1)
+        shutil.rmtree(os.path.join(apps(), pacote), ignore_errors=True)
+        try: os.unlink(atalho(pacote))
+        except OSError: pass
+def dizer(texto, det=""):
+    """Um aviso que espera o OK: este programa termina logo depois."""
+    from kairo_comum import Caixa, classe
+    d = Caixa(texto, det, ("dialog-warning", "dialog-information")); classe(d.add_button("OK", 1), "suggested-action"); d.set_default_response(1); d.run(); d.destroy(); return 1
+def esperar(texto, cmd):
+    """Mostra uma caixa com barra enquanto o comando roda. Devolve (deu certo, o que ele disse)."""
+    import threading
+    from kairo_comum import Caixa, Gtk, GLib
+    d = Caixa(texto, "", ("folder-download", "system-software-install")); b = Gtk.ProgressBar(); d.corpo.add(b); b.show(); d.corpo.set_margin_bottom(24); r = [False, ""]; t = GLib.timeout_add(90, lambda: b.pulse() or True); d.connect("delete-event", lambda *_: True)
+    def fio():
+        try: p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=1200); r[:] = [p.returncode == 0, p.stdout + p.stderr]
+        except (OSError, subprocess.SubprocessError) as e: r[1] = str(e)
+        GLib.idle_add(d.response, 1)
+    threading.Thread(target=fio, daemon=True).start(); d.run(); GLib.source_remove(t); d.destroy(); return r
+def instalar(arq, direto=False):
+    """direto: a pessoa já confirmou, na Aurora Store."""
+    import tempfile
+    from kairo_comum import Caixa, confirmar, abrir
+    from kairo_idioma import Cru, T
+    ruim = dizer
+    if not pronto():
+        if confirmar(None, "Falta o suporte a aplicativos Android.", "Ele se instala pela App Store, na seção Android.", "Abrir a App Store"): abrir("kairo-loja", "--pagina", "android")
+        return 1
+    os.makedirs(apps(), 0o700, exist_ok=True); [shutil.rmtree(os.path.join(apps(), x), ignore_errors=True) for x in os.listdir(apps()) if x.startswith(".novo-") and time.time() - os.path.getmtime(os.path.join(apps(), x)) > 3600]
+    novo = tempfile.mkdtemp(prefix=".novo-", dir=apps())
+    try:
+        nome_arq = "app." + arq.rsplit(".", 1)[-1].lower(); shutil.copyfile(arq, novo + "/" + nome_arq); ok, t = esperar("Olhando o aplicativo", jail("ver", os.path.basename(novo))); i = ler_inspecao(t); arm = i.get("native-code") == "needs-arm-translation" or "package" not in i          # em partes e só com a de celular, o tradutor desligado nem consegue ler o arquivo
+        if arm:          # só tem código de celular: liga a tradução na pasta dele e olha de novo
+            ligar_arm(os.path.basename(novo)); esperar("Preparando a tradução para este computador", jail("arm", os.path.basename(novo))); ok, t = esperar("Olhando o aplicativo", jail("ver", os.path.basename(novo))); i = ler_inspecao(t)
+        google = quer_google(arq); pacote, nome = i.get("package", ""), re.sub(r"[\r\n;]", " ", i.get("label", ""))[:80].strip()
+        if not PACOTE.fullmatch(pacote):
+            motivo = next((l.split(": ", 1)[1] for l in reversed(t.splitlines()) if l.startswith(("ERRO: ", "droiduin: "))), "")
+            if "armeabi" in motivo or "native code for" in motivo: return ruim("O Kairo ainda não abre este aplicativo.", "Ele foi feito só para celulares de 32 bits, que o Kairo ainda não traduz.")
+            return ruim("Este arquivo não pôde ser aberto.", Cru(motivo[:300]) if motivo else "Ele pode estar incompleto ou não ser um aplicativo Android.")
+        nome = nome or pacote
+        if "refused" in i: return ruim(Cru(T("O Kairo ainda não abre {}.").replace("{}", nome)), "Ele foi feito só para celulares de 32 bits, que o Kairo ainda não traduz." if "native" in i["refused"] and "arm64" not in i["refused"] else "Ele foi feito só para o processador de celulares, que é diferente do deste computador." if "native" in i["refused"] or i.get("native-code") == "needs-arm-translation" else Cru(i["refused"][:300]))
+        if i.get("launchable") == "no": return ruim("Este arquivo é um complemento.", "Ele não abre sozinho: serve para outro aplicativo.")
+        antes = os.path.join(apps(), pacote); tem = os.path.isdir(antes); pede = list(dict.fromkeys(T(v) for p in i["permission"] if (v := AVISA.get(p.rsplit(".", 1)[-1]))))
+        det = T("Ele roda isolado: não enxerga seus arquivos nem os outros programas.") + ((" " + T("Pede para:") + " " + ", ".join(pede) + ".") if pede else "") + (" " + T("Ele usa os serviços do Google: o Kairo põe junto o microG, uma versão livre deles. A instalação demora alguns minutos.") if google else "") + (" " + T("Ele foi feito para celular e será traduzido: pode ficar lento ou não abrir.") if arm else "") + (" " + T("O arquivo não é assinado: não dá para saber quem o fez.") if i.get("signature", "").startswith(("unsigned", "broken")) else "")
+        if not direto and not confirmar(None, Cru(T("Atualizar {}?" if tem else "Instalar {}?").replace("{}", nome)), Cru(det), "Atualizar" if tem else "Instalar", icone=("system-software-install",)): return 0
+        if tem:
+            if i.get("signers-differ") == "yes": return ruim("Este arquivo é de outro autor.", "Já existe um aplicativo com este nome, feito por outra pessoa. Remova o antigo antes.")
+            [os.unlink(os.path.join(antes, "app." + e)) for e in PACOTES if os.path.exists(os.path.join(antes, "app." + e))]; shutil.copyfile(novo + "/" + nome_arq, antes + "/" + nome_arq)
+            if arm: ligar_arm(pacote); esperar("Preparando a tradução para este computador", jail("arm", pacote))
+        alvo = pacote if tem else os.path.basename(novo); ok, t = esperar(Cru(T("Instalando {}").replace("{}", nome)), jail("instalar", alvo))
+        if not ok: return ruim("O aplicativo não foi instalado.", Cru("\n".join(t.strip().splitlines()[-3:])[:400]))
+        os.path.exists(os.path.join(apps(), alvo, nome_arq)) and os.unlink(os.path.join(apps(), alvo, nome_arq)); tinha = ficha(alvo).get("google", False); sem_google = ""
+        if google and not tinha:
+            tinha, sem_google = esperar("Instalando os serviços do Google (microG)", jail("google", alvo)); sem_google = "" if tinha else "\n".join(sem_google.strip().splitlines()[-3:])[:400]
+        with open(os.path.join(apps(), alvo, "kairo.json"), "w", encoding="utf-8") as f: json.dump({"nome": nome, "versao": i.get("version-name", ""), "google": bool(tinha), "arm": arm}, f, ensure_ascii=False)
+        if not tem: os.rename(novo, antes)
+        acertar(pacote); criar_atalho(pacote, nome)
+        if sem_google: ruim(Cru(T("{} foi instalado sem os serviços do Google.").replace("{}", nome)), Cru(sem_google))
+        import kairo_som; kairo_som.tocar("pronto")
+        d = Caixa(Cru(T("{} foi instalado.").replace("{}", nome)), "Ele está no menu Iniciar. Para voltar uma tela, use a tecla Esc.", ("emblem-ok", "emblem-default")).botoes("Agora não", "Abrir agora"); r = d.run(); d.destroy()
+        if r == 1 and direto: abrir("kairo-android", "--abrir", pacote); return 0          # a Aurora espera por este programa
+        return rodar(pacote) if r == 1 else 0
+    finally: shutil.rmtree(novo, ignore_errors=True)
+def abrindo(nome, classe, x, y, w, h):
+    """O símbolo do Kairo enquanto o aplicativo inicia. Fica por cima da janela, que até lá está vazia e com um nome técnico."""
+    import cairo, math
+    from kairo_comum import Gtk, ler_config
+    from kairo_marca import marca, paleta
+    j = Gtk.Window(title=nome); j.set_wmclass(classe, classe); j.set_decorated(False); j.set_keep_above(True); j.set_accept_focus(False); j.set_app_paintable(True); v = j.get_screen().get_rgba_visual(); v and j.set_visual(v); j.set_default_size(w, h); j.move(x, y)
+    cf = ler_config(); claro = cf["modo"] == "claro"; ic = icone_do(classe.removeprefix("kairo-android-").removeprefix("google-")) or AQUI + "/icones/android.png"; os.path.isfile(ic) and j.set_icon_from_file(ic); j.t0 = time.monotonic(); j.some = None; cores = paleta(claro=claro)
+    def pintar(_, c):
+        d = time.monotonic() - j.t0; W, H = j.get_allocated_width(), j.get_allocated_height(); a = 1 - min(1, (time.monotonic() - j.some)/.25) if j.some else 1; X, Y = W/2, H/2 - 14
+        c.set_operator(cairo.OPERATOR_SOURCE); c.set_source_rgba(0, 0, 0, 0); c.paint(); c.set_operator(cairo.OPERATOR_OVER); c.push_group(); r = 14; c.new_sub_path(); [c.arc(px, py, r, k*math.pi/2, (k + 1)*math.pi/2) for k, (px, py) in enumerate(((W - r, H - r), (r, H - r), (r, r), (W - r, r)))]; c.close_path(); c.clip()
+        c.set_source_rgb(*((.965, .973, .99) if claro else (.075, .09, .15))); c.paint(); b = cairo.RadialGradient(X, Y, 0, X, Y, max(W, H)*.5); b.add_color_stop_rgba(0, .36, .42, 1, .16 if claro else .28); b.add_color_stop_rgba(1, .36, .42, 1, 0); c.set_source(b); c.paint()
+        marca(c, X, Y, 118*(1 + .025*math.sin(d*3.2)), min(1, d/.8), cores)
+        for n in range(3): c.arc(X + (n - 1)*17, Y + 104, 3.4, 0, 2*math.pi); c.set_source_rgba(*((.1, .13, .23) if claro else (1, 1, 1)), .22 + .7*max(0, math.sin(d*4.4 - n*.9))); c.fill()
+        c.pop_group_to_source(); c.paint_with_alpha(a); return True
+    def passo(*_):
+        if j.some and time.monotonic() - j.some > .25: j.destroy(); return False
+        j.queue_draw(); return True
+    def sair(): j.some = j.some or time.monotonic(); return False
+    def cobrir(r): j.some or (j.set_skip_taskbar_hint(True), j.set_skip_pager_hint(True), j.move(r.x, r.y), j.resize(r.width, r.height)); return False
+    j.sair, j.cobrir = sair, cobrir; j.connect("draw", pintar); j.show(); j.add_tick_callback(passo); return j
+class Som:
+    """Toca o que os aplicativos mandam pelo soquete da pasta da janela: "KSOM", a frequência e amostras de 16 bits, 2 canais (som.c)."""
+    def __init__(self, pasta):
+        import socket, threading
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.s.bind(pasta + "/som"); os.chmod(pasta + "/som", 0o600); self.s.listen(16); self.t = threading.Thread
+        self.t(target=self.atender, daemon=True).start()
+    def atender(self):
+        while True:
+            try: c, _ = self.s.accept()
+            except OSError: return
+            self.t(target=self.tocar, args=(c,), daemon=True).start()
+    def tocar(self, c):
+        import fcntl, socket, struct
+        try:
+            with c:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192); h = c.recv(8, socket.MSG_WAITALL); taxa = struct.unpack("=I", h[4:])[0] if len(h) == 8 and h[:4] == b"KSOM" else 0
+                if not 4000 <= taxa <= 768000: return
+                dsp = os.environ.get("KAIRO_DSP", "/dev/dsp"); resto = b""
+                with open(dsp, "wb", buffering=0) as d:
+                    if dsp == "/dev/dsp":          # fila curta (o som acompanha a imagem), formato, canais, frequência
+                        for cod, val in ((0xc004500a, 8 << 16 | 11), (0xc0045005, 0x10), (0xc0045006, 2), (0xc0045002, taxa)): fcntl.ioctl(d, cod, struct.pack("i", val))
+                    while b := c.recv(4096):
+                        b = resto + b; n = len(b) & ~3; resto = b[n:]; m = memoryview(b)[:n]
+                        while m: m = m[d.write(m) or len(m):]
+        except (OSError, ValueError): pass          # sem placa de som, ou ocupada: o aplicativo segue mudo
+    def fechar(self): self.s.close()
+def codigo_google(url=ENTRAR, site="accounts.google.com"):
+    """Abre a entrada do Google num navegador limpo, só para isso, e espera o código que ele dá no fim. Devolve o código, ou "" se a janela foi fechada. Nada mais é lido da página."""
+    import select, tempfile
+    from kairo_comum import GLib, Gdk
+    pasta = tempfile.mkdtemp(prefix="kairo-conta-"); os.makedirs(pasta + "/Default")
+    with open(pasta + "/Default/Preferences", "w") as f: json.dump({"browser": {"custom_chrome_frame": False, "check_default_browser": False}, "extensions": {"theme": {"system_theme": 1}}, "credentials_enable_service": False, "profile": {"password_manager_enabled": False}}, f)
+    dele_le, eu_mando = os.pipe(); eu_leio, dele_manda = os.pipe(); g = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0); g = g.get_geometry(); w, h = min(480, g.width - 40), min(720, g.height - 130)
+    pulo = "import os,sys,fcntl\na,b=(fcntl.fcntl(int(x),fcntl.F_DUPFD,10) for x in sys.argv[1:3]); os.dup2(a,3); os.dup2(b,4); os.execvp(sys.argv[3],sys.argv[3:])"          # o navegador conversa pelos canais 3 e 4
+    p = subprocess.Popen([sys.executable, "-S", "-E", "-c", pulo, str(dele_le), str(dele_manda), "kairo-internet", "--user-data-dir=" + pasta, "--remote-debugging-pipe", f"--window-size={w},{h}", f"--window-position={g.x + (g.width - w)//2},{g.y + 30}", "--app=" + url], pass_fds=(dele_le, dele_manda), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    os.close(dele_le); os.close(dele_manda); r = [""]; laco = GLib.MainLoop()
+    def pedir(n, m): os.write(eu_mando, json.dumps({"id": n, "method": m}).encode() + b"\0")
+    def fio():
+        n, b = 0, b""
+        try:
+            while p.poll() is None and not r[0]:
+                n += 1; pedir(n, "Storage.getCookies"); ate = time.monotonic() + 1
+                while (q := ate - time.monotonic()) > 0:
+                    if not select.select([eu_leio], [], [], q)[0]: break
+                    if not (x := os.read(eu_leio, 1 << 16)): return
+                    b += x
+                    while b"\0" in b:
+                        m, _, b = b.partition(b"\0")
+                        for c in json.loads(m).get("result", {}).get("cookies", []):
+                            if c.get("name") == "oauth_token" and c.get("domain", "").lstrip(".") == site: r[0] = c.get("value", "")
+            if r[0]: pedir(n + 1, "Browser.close"); p.wait(10)
+        except (OSError, ValueError, subprocess.SubprocessError): pass
+        finally: GLib.idle_add(laco.quit)
+    import threading; threading.Thread(target=fio, daemon=True).start(); laco.run(); os.close(eu_mando); os.close(eu_leio)
+    try: p.wait(5)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, signal.SIGTERM)
+        except OSError: pass
+    for _ in range(10):
+        shutil.rmtree(pasta, ignore_errors=True)
+        if not os.path.exists(pasta): break
+        time.sleep(.3)
+    return r[0]
+def contas(pacote):
+    t = subprocess.run(jail("contas", pacote), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace").stdout; return [l.split("\t", 1)[1].strip() for l in t.splitlines() if l.startswith("com.google\t")]
+def conta(pacote):
+    """Põe uma conta Google nos serviços que estão com este aplicativo."""
+    from kairo_comum import confirmar, Caixa, classe
+    from kairo_idioma import Cru, T
+    f = ficha(pacote); nome = f.get("nome", pacote)
+    if not f.get("google"): return dizer("Este aplicativo não usa os serviços do Google.")
+    if not confirmar(None, Cru(T("Entrar com a conta Google em {}?").replace("{}", nome)), "A senha vai só para o Google. Mas o aplicativo fica junto dos serviços do Google e pode conseguir usar a sua conta: entre só nos que você confia, ou use uma conta separada. O computador também é registrado no Google como um aparelho.", "Continuar"): return 0
+    c = codigo_google()
+    if not c: return dizer("A entrada não foi concluída.", "A janela do Google foi fechada antes do fim.")
+    arq = os.path.join(apps(), pacote, ".entrada"); os.path.lexists(arq) and os.unlink(arq)
+    with os.fdopen(os.open(arq, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h: h.write(c)
+    try: rodar(pacote, "conta")
+    finally: os.path.lexists(arq) and os.unlink(arq)
+    l = contas(pacote)
+    if not l: return dizer("A conta não foi aceita.", "O Google recusou a entrada ou a internet falhou. Tente de novo daqui a alguns minutos.")
+    d = Caixa("Conta Google conectada.", Cru(", ".join(l)), ("emblem-ok", "emblem-default")); classe(d.add_button("OK", 1), "suggested-action"); d.run(); d.destroy(); return 0
+def do_fdroid(pacote, para, texto, nova=False):
+    """Baixa do F-Droid a versão sugerida, ou a mais nova de todas. Quando há uma por processador, fica com a deste computador."""
+    baixa = """import io, json, sys, urllib.request as u, zipfile
+q = lambda x: u.urlopen(u.Request(x, headers={'User-Agent': 'KairoOS'}), timeout=60)
+j = json.load(q('https://f-droid.org/api/v1/packages/' + sys.argv[1])); l = j['packages']; s = max(x['versionCode'] for x in l) if sys.argv[3:] else j['suggestedVersionCode']; v = next((x['versionName'] for x in l if x['versionCode'] == s), None)
+serve = None
+for n in ([s] + sorted({x['versionCode'] for x in l if x['versionName'] == v and x['versionCode'] != s}, reverse=True))[:5]:
+    d = q('https://f-droid.org/repo/%s_%d.apk' % (sys.argv[1], n)).read(); a = {x.split('/')[1] for x in zipfile.ZipFile(io.BytesIO(d)).namelist() if x.startswith('lib/') and x.count('/') > 1}; bom = not a or 'x86_64' in a
+    if bom or serve is None or 'arm64-v8a' in a and not serve[1]: serve = d, 'arm64-v8a' in a
+    if bom: break
+open(sys.argv[2], 'wb').write(serve[0])"""
+    return esperar(texto, [sys.executable, "-c", baixa, pacote, para, *(["nova"] if nova else [])])[0]
+def pegar(pacote):
+    """Instala um aplicativo do F-Droid, a pedido da App Store."""
+    import tempfile
+    if not PACOTE.fullmatch(pacote): return 1
+    if not pronto(): return instalar("")
+    with tempfile.TemporaryDirectory(prefix="kairo-fdroid-") as d:
+        if not do_fdroid(pacote, d + "/app.apk", "Baixando o aplicativo"): return dizer("O aplicativo não foi baixado.", "Verifique a internet e tente de novo.")
+        return instalar(d + "/app.apk")
+def loja_em_dia():
+    """Troca uma Aurora Store antiga pela nova, sem perder a entrada da pessoa. Sem internet, segue com a que está."""
+    import tempfile
+    f = ficha(PLAY)
+    if f and f.get("nome") != MERCADO:
+        f["nome"] = MERCADO; criar_atalho(PLAY, MERCADO)
+        with open(os.path.join(apps(), PLAY, "kairo.json"), "w", encoding="utf-8") as h: json.dump(f, h, ensure_ascii=False)
+    if not f or f.get("codigo", 0) >= LOJA_MINIMA or not pronto(): return
+    casa = os.path.join(apps(), PLAY)
+    with tempfile.TemporaryDirectory(prefix="kairo-fdroid-") as d:
+        if not do_fdroid(PLAY, d + "/app.apk", "Atualizando o Android Market", True): return
+        shutil.copyfile(d + "/app.apk", casa + "/app.apk")
+    ok, _ = esperar("Atualizando o Android Market", jail("instalar", PLAY)); os.path.exists(casa + "/app.apk") and os.unlink(casa + "/app.apk")
+    if ok:
+        with open(casa + "/kairo.json", "w", encoding="utf-8") as h: json.dump({**f, "codigo": LOJA_MINIMA}, h, ensure_ascii=False)
+def play(alvo=""):
+    """Abre o catálogo do Google Play pela Aurora Store, instalando-a na primeira vez. alvo: já na página deste aplicativo."""
+    import tempfile
+    from kairo_comum import confirmar, abrir
+    if not pronto():
+        if confirmar(None, "Falta o suporte a aplicativos Android.", "Ele se instala pela App Store, na seção Android.", "Abrir a App Store"): abrir("kairo-loja", "--pagina", "android")
+        return 1
+    if ficha(PLAY):
+        loja_em_dia()
+        if not PACOTE.fullmatch(alvo): return rodar(PLAY)
+        arq = os.path.join(apps(), PLAY, ".entrada"); os.path.lexists(arq) and os.unlink(arq)
+        with os.fdopen(os.open(arq, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as h: h.write(alvo)
+        try: return rodar(PLAY, "ver-loja")
+        finally: os.path.lexists(arq) and os.unlink(arq)
+    if not confirmar(None, "Instalar o Android Market?", "Ele mostra o catálogo do Google Play. Por dentro é a Aurora Store, um programa livre que não é do Google. Escolha a entrada anônima: não precisa de conta. O Google pode bloquear esse acesso às vezes.", "Instalar", icone=("system-software-install",)): return 0
+    os.makedirs(apps(), 0o700, exist_ok=True); novo = tempfile.mkdtemp(prefix=".novo-", dir=apps()); base = os.path.basename(novo)
+    try:
+        ok = do_fdroid(PLAY, novo + "/app.apk", "Baixando o Android Market", True)
+        if not ok: return dizer("O Android Market não foi baixado.", "Verifique a internet e tente de novo.")
+        ligar_arm(base); esperar("Preparando a tradução para este computador", jail("arm", base)); ok, t = esperar("Instalando o Android Market", jail("instalar", base))
+        from kairo_idioma import Cru
+        if not ok: return dizer("O aplicativo não foi instalado.", Cru("\n".join(t.strip().splitlines()[-3:])[:400]))
+        os.unlink(novo + "/app.apk")
+        with open(novo + "/kairo.json", "w", encoding="utf-8") as f: json.dump({"nome": MERCADO, "codigo": LOJA_MINIMA}, f)
+        os.rename(novo, os.path.join(apps(), PLAY)); criar_atalho(PLAY, MERCADO)
+    finally: shutil.rmtree(novo, ignore_errors=True)
+    return rodar(PLAY)
+def trazer(loja):
+    """O que uma loja instalou fica na pasta dela. Aqui cada aplicativo novo, ou atualizado, ganha a própria pasta isolada, como os que vêm de um arquivo."""
+    import zipfile
+    raiz = os.path.join(apps(), loja); da = os.path.join(raiz, ".droiduin/data/app"); marca = os.path.join(raiz, "trazidos.json")
+    try:
+        with open(marca) as f: ja = json.load(f)
+    except (OSError, ValueError): ja = {}
+    with open(AQUI + "/versao") as f: kairo = f.read().strip()
+    try:
+        with open(os.path.join(raiz, ".droiduin/data/system/packages.list"), encoding="utf-8") as f: lista = {l.split("\t", 1)[0] for l in f}
+    except OSError: return
+    for p in sorted(lista):
+        b = os.path.join(da, p, "base.apk")
+        if p == loja or p in GMS or not PACOTE.fullmatch(p) or not os.path.isfile(b): continue
+        m = os.stat(b).st_mtime_ns
+        v = ja.get(p); veio = os.path.isdir(os.path.join(apps(), p))          # [quando, "ok" ou a versão do Kairo em que não deu]. Só o número: anotado antes da 0.58
+        if time.time_ns() - m < 4e9 or (v == m and veio) or isinstance(v, list) and v[0] == m and v[1] in ("ok", kairo): continue
+        arq = os.path.join(raiz, p + ".apks")
+        with zipfile.ZipFile(arq, "w", zipfile.ZIP_STORED) as z:
+            [z.write(os.path.join(da, p, x), x) for x in sorted(os.listdir(os.path.join(da, p))) if x == "base.apk" or x.startswith("split_") and x.endswith(".apk")]
+            obb = os.path.join(raiz, ".droiduin/data/media/0/Android/obb", p); [z.write(os.path.join(obb, x), f"Android/obb/{p}/{x}") for x in (sorted(os.listdir(obb)) if os.path.isdir(obb) else []) if x.endswith(".obb") and os.path.isfile(os.path.join(obb, x))]          # os dados grandes de alguns jogos
+        r = subprocess.run(["kairo-android", "--da-loja", arq] if loja == PLAY else ["kairo-android", arq])          # nas outras lojas o Kairo confirma, com o que o aplicativo pede
+        os.path.exists(arq) and os.unlink(arq); ja[p] = [m, "ok" if not r.returncode else kairo]          # falhou: tenta de novo quando o Kairo mudar
+        with open(marca, "w") as f: json.dump(ja, f)
+def rodar(pacote, modo="abrir"):
+    """Abre a janela e o aplicativo dentro dela. modo "abrir-google": os ajustes dos serviços do Google que estão com ele; "conta": a entrega do código de entrada. Se já estiver aberto, traz a janela para a frente."""
+    import tempfile, threading
+    from kairo_comum import saida, gi, Gdk, GLib, ler_config
+    import kairo_teclado
+    gi.require_version("GdkX11", "3.0"); from gi.repository import GdkX11
+    from kairo_web import dar_classe
+    if not PACOTE.fullmatch(pacote) or not os.path.isdir(os.path.join(apps(), pacote)): return dizer("Este aplicativo não está mais instalado.")
+    minha = "kairo-android-" + ("google-" if modo in ("abrir-google", "conta") else "") + pacote; raiz = Gdk.get_default_root_window(); lista = lambda: re.findall(r"0x[0-9a-f]+", saida("xprop", "-root", "_NET_CLIENT_LIST")); dela = lambda x: GdkX11.X11Window.foreign_new_for_display(raiz.get_display(), int(x, 16))
+    for x in lista():
+        if f'"{minha}"' in saida("xprop", "-id", x, "WM_CLASS"): raiz.set_events(raiz.get_events() | Gdk.EventMask.PROPERTY_CHANGE_MASK); j = dela(x); j and j.focus(GdkX11.x11_get_server_time(raiz)); raiz.get_display().sync(); return 0
+    loja = modo in ("abrir", "ver-loja") and e_loja(pacote)
+    if loja and not os.path.isdir(os.path.join(apps(), pacote, ".droiduin/components/arm64-bridge")): ligar_arm(pacote); esperar("Preparando a tradução para este computador", jail("arm", pacote))          # senão ela recusaria os que são só de celular
+    acertar(pacote); jan = tempfile.mkdtemp(prefix="kairo-android-", dir="/tmp"); reg = os.path.join(GLib.get_user_cache_dir(), "kairo", "android"); os.makedirs(reg, exist_ok=True); reg = os.path.join(reg, pacote + ("" if modo in ("abrir", "ver-loja") else "-google" if modo == "abrir-google" else "-conta") + ".txt"); antes = set(lista()); lug = os.path.join(apps(), pacote, "lugar")
+    som = Som(jan); lay, var = kairo_teclado.xkb(kairo_teclado.escolhidos(ler_config()))
+    env = {**os.environ, "XDG_RUNTIME_DIR": jan, "WLR_BACKENDS": "x11", "WLR_RENDERER": "pixman", "XKB_DEFAULT_LAYOUT": lay, "XKB_DEFAULT_VARIANT": var, "XKB_DEFAULT_OPTIONS": "grp:" + kairo_teclado.troca(ler_config()) if "," in lay else ""}; env.pop("WAYLAND_DISPLAY", None)
+    open(reg, "wb").close()
+    with open(reg, "ab") as f: p = subprocess.Popen(["cage", "--", *jail(modo, pacote, jan)], env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+    m = raiz.get_display(); g = (m.get_primary_monitor() or m.get_monitor(0)).get_geometry(); w, h = min(412, g.width - 40), min(760, g.height - 130)
+    try:
+        with open(lug) as f: a, b = (int(n) for n in f.read().split()); w, h = (a, b) if 200 <= a <= g.width and 200 <= b <= g.height else (w, h)
+    except (OSError, ValueError): pass
+    x0, y0 = g.x + (g.width - w)//2, g.y + max(10, (g.height - 70 - h)//2); capa = abrindo(ficha(pacote).get("nome", pacote), minha, x0, y0, w, h + 36); propria = capa.get_window().get_xid()
+    def revelar():
+        """Tira o símbolo quando o aplicativo desenha a primeira imagem, ou quando ele faz uma pergunta, que ficaria escondida."""
+        ate = time.monotonic() + 60; pos = 0
+        while time.monotonic() < ate and p.poll() is None:
+            time.sleep(.2)
+            try:
+                with open(reg, "rb") as f: f.seek(max(0, pos - 200)); t = f.read().decode("utf-8", "replace"); pos = f.tell()          # só o que chegou de novo
+            except OSError: continue
+            if re.search(r"First frame on screen|I/SystemDialog|asking to |Asking for ", t): time.sleep(.2); break
+        GLib.idle_add(capa.sair)
+    def arrumar():
+        """A janela nasce sem nome e grande: ganha o nome do aplicativo, para a barra mostrar o ícone certo, e o tamanho da última vez."""
+        ate = time.monotonic() + 20; x = None
+        while time.monotonic() < ate and p.poll() is None and not x: time.sleep(.06); x = next((x for x in lista() if x not in antes and int(x, 16) != propria and "not found" in saida("xprop", "-id", x, "WM_CLASS")), None)
+        if not x: return
+        subprocess.run(["xprop", "-id", x, "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", ficha(pacote).get("nome", pacote)], capture_output=True); dar_classe(int(x, 16), minha)
+        def por(): j = dela(x); j and j.move_resize(x0, y0, w, h); raiz.get_display().sync(); return False
+        def encaixar(): j = dela(x); return capa.cobrir(j.get_frame_extents()) if j else False
+        GLib.idle_add(por); time.sleep(.25); GLib.idle_add(encaixar); time.sleep(.75); GLib.idle_add(encaixar); ult = None
+        while p.poll() is None:
+            time.sleep(2); m = re.findall(r"(?:Width|Height): (\d+)", saida("xwininfo", "-id", x)); s = saida("xprop", "-id", x, "_NET_WM_STATE")
+            if len(m) == 2 and "MAXIMIZED" not in s and m != ult:
+                ult = m
+                try:
+                    with open(lug, "w") as f: f.write(" ".join(m))
+                except OSError: pass
+    ditos = set()
+    def falhas():
+        """O motivo de uma instalação que a loja não conseguiu fazer: ela mesma quase não explica."""
+        from kairo_idioma import Cru
+        with open(reg, encoding="utf-8", errors="replace") as f: t = f.read()
+        for n, m in re.findall(r"^W/PackageInstaller: Session (\d+)(?::| failed) *(.*)$", t, re.M):
+            if n in ditos: continue
+            ditos.add(n)
+            if "cancelled" not in m: GLib.idle_add(lambda m=m: dizer("O aplicativo não foi instalado.", "Ele foi feito só para o processador de celulares, que é diferente do deste computador." if "native code" in m or "x86_64" in m else Cru(m[:300])) and False)
+    def olhar():
+        while p.poll() is None:
+            time.sleep(3); trazer(pacote)
+            try: falhas()
+            except OSError: pass
+        time.sleep(4); trazer(pacote)
+    busca = threading.Thread(target=olhar, daemon=True); loja and busca.start()
+    threading.Thread(target=revelar, daemon=True).start(); threading.Thread(target=arrumar, daemon=True).start(); laco = GLib.MainLoop(); GLib.timeout_add(200, lambda: p.poll() is None or laco.quit()); laco.run(); capa.destroy(); som.fechar(); loja and busca.join(1800); shutil.rmtree(jan, ignore_errors=True)
+    if modo == "conta": return 0
+    if not os.path.isdir(os.path.join(apps(), pacote)): return 0          # foi removido enquanto estava aberto: não é um erro
+    with open(reg, encoding="utf-8", errors="replace") as f: t = f.read()
+    if "ERRO: " + SEM_MEMORIA in t: return dizer("O aplicativo Android foi fechado.", SEM_MEMORIA[0].upper() + SEM_MEMORIA[1:])
+    folga = os.path.join(apps(), pacote, ".folga")
+    if ESTRAGADA.search(t) and not os.path.exists(folga):          # da próxima vez, e já agora, com a memória protegida
+        shutil.copyfile(reg, reg[:-4] + "-antes.txt")
+        with open(folga, "w"): pass
+        for _ in range(60):          # a janela que acabou de fechar ainda aparece na lista por um instante
+            while GLib.MainContext.default().iteration(False): pass
+            if not any(f'"{minha}"' in saida("xprop", "-id", x, "WM_CLASS") for x in lista()): break
+            time.sleep(.05)
+        return rodar(pacote, modo)
+    if "First frame on screen" not in t:
+        from kairo_idioma import Cru
+        m = [l for l in t.splitlines() if l.startswith(("ERRO: ", "droiduin: ", "E/"))]; return dizer("O aplicativo Android não abriu.", Cru(m[-1].split(": ", 1)[-1][:300]) if m else "Nem todos os aplicativos Android funcionam no Kairo ainda.")
+    if "FATAL EXCEPTION" in t:          # abriu e caiu: sem isto a janela só sumiria
+        from kairo_idioma import Cru
+        m = [l.split(": ", 1)[-1].strip() for l in t.splitlines() if l.startswith("E/AndroidRuntime: ") and ("Caused by: " in l or re.match(r"E/AndroidRuntime: [a-z][\w.]+(Exception|Error)", l))]
+        return dizer("O aplicativo Android fechou com um erro.", Cru(m[-1][:300]) if m else "")
+    return 0
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["--na-jail"] and len(a) == 4 and os.getuid() == 0: na_jail(*a[1:])
+    elif a == ["--falta"]: sys.exit(9 if falta() else 0)
+    elif a == ["--preparar"] and os.getuid() == 0: sys.path.insert(0, AQUI); preparar()
+    elif os.getuid() == 0: sys.exit("ERRO: abra com a sua conta, não como administrador.")
+    elif a == ["--lista"]: print("\n".join(f"{p}  {n}" for p, n in instalados()) or "Nenhum aplicativo Android instalado.")
+    elif len(a) == 1 and a[0].lower().endswith(tuple("." + e for e in PACOTES)) and os.path.isfile(a[0]) or a == ["--play"] or len(a) == 2 and a[0] in ("--play", "--fdroid", "--abrir", "--google", "--conta", "--da-loja", "--remover"):
+        from kairo_comum import GLib, estilo, confirmar
+        GLib.set_prgname("kairo-android"); estilo()
+        if a[0] == "--abrir": a[1] == PLAY and loja_em_dia(); sys.exit(rodar(a[1]))
+        if a[0] == "--google": sys.exit(rodar(a[1], "abrir-google"))
+        if a[0] == "--conta": sys.exit(conta(a[1]))
+        if a[0] == "--play": sys.exit(play(*a[1:]))
+        if a[0] == "--fdroid": sys.exit(pegar(a[1]))
+        if a[0] == "--da-loja": sys.exit(instalar(os.path.abspath(a[1]), True))
+        if a[0] == "--remover":
+            n = dict(instalados()).get(a[1])
+            if n and confirmar(None, f"Remover {n}?", "Os dados guardados nele também são apagados.", "Remover", "destructive-action"): remover(a[1])
+            sys.exit()
+        sys.exit(instalar(os.path.abspath(a[0])))
+    else: sys.exit(__doc__.split("Como a pessoa:")[1].split("\n")[0].strip())

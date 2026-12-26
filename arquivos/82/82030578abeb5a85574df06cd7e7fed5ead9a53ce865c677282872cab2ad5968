@@ -1,0 +1,15 @@
+#!/bin/sh
+# Kairo Internet: o navegador do sistema, feito sobre o Chromium. Também move os apps da web (kairo-web)
+if ! command -v chrome >/dev/null; then		# Kairo antigo que ainda não o baixou
+	# Às vezes o servidor passa uns dias sem ele: aí o Firefox atende
+	if command -v firefox >/dev/null; then [ $# -eq 0 ] && [ -n "$(pkg rquery -U %n chromium 2>/dev/null)" ] || exec firefox "$@"; fi
+	exec kairo-loja chromium
+fi
+# Sem chaves do Google, ele mostraria um aviso em toda janela
+export GOOGLE_API_KEY=no GOOGLE_DEFAULT_CLIENT_ID=no GOOGLE_DEFAULT_CLIENT_SECRET=no
+# Zoom de Configurações, Tela: abaixo de 100% o navegador encolhe junto
+z=$(sed -n 's/.*"escala": *\([0-9]*\).*/\1/p' "${XDG_CONFIG_HOME:-$HOME/.config}/kairo/config.json" 2>/dev/null | head -1)
+case "$z" in [6-9][0-9]) set -- "--force-device-scale-factor=0.$z" "$@" ;; esac
+# Perfil novo: já abre com a janela e as cores do Kairo. Os que existem são acertados ao entrar (kairo_molduras.py)
+p=${XDG_CONFIG_HOME:-$HOME/.config}/chromium/Default/Preferences; case " $*" in *" --user-data-dir"*) ;; *) [ -e "$p" ] || kairo-python -S -E /usr/local/share/kairo/kairo_molduras.py --navegador "$p" ;; esac
+exec chrome --class=kairo-internet --no-first-run --no-default-browser-check --password-store=basic "$@"

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Modo de vídeo de cada jogo de Windows da Steam. Quem chama é o lançador (.kairo-jogos.rb) e, nos jogos de fora da Steam, o tradutor (kairo_tradutor.py).
+   ambiente JOGO           escreve as variáveis do modo guardado para o jogo
+   vigiar PROCESSO JOGO    olha a janela do jogo: se ficar toda preta, fecha, troca o modo e abre de novo. O que funciona fica guardado."""
+import json, os, signal, subprocess, sys, time
+ARQ = os.path.join(os.path.expanduser("~"), ".config", "kairo", "jogos.json"); CADA = float(os.environ.get("KAIRO_CADA", 5)); PRETO = 15; AVISO = 7          # contagens de CADA segundos
+GL = {"PROTON_USE_WINED3D": "1"}; VK = os.environ.get("KAIRO_VULKAN", "/usr/local/lib/kairo-vulkan")          # driver Vulkan das Intel antigas (libexec/kairo-vulkan)
+MODOS = {"vulkan": {}, "vulkan-antigo": {"PROTON_USE_WINED3D": "0", "VK_DRIVER_FILES": VK + "/icd.json", "KAIRO_DXVK": VK + "/dxvk"}, "opengl": GL, "opengl-egl": {**GL, "WINE_USE_EGL": "1"}, "opengl-simples": {**GL, "WINE_D3D_CONFIG": "csmt=0x0", "mesa_glthread": "false"}, "processador": {**GL, "LIBGL_ALWAYS_SOFTWARE": "1"}}
+def ordem():
+    """Sem Vulkan na placa, o Proton cairia num Vulkan feito pelo processador: tela preta por minutos."""
+    return (["vulkan-antigo"] if os.path.exists(VK + "/pronto") else []) + ["opengl", "opengl-egl", "opengl-simples", "processador"] if os.environ.get("KAIRO_VIDEO_ANTIGO") == "1" else ["vulkan", "opengl", "opengl-egl"]
+def ler():
+    try:
+        with open(ARQ, encoding="utf-8") as f: d = json.load(f); return d if isinstance(d, dict) else {}
+    except (OSError, ValueError): return {}
+def gravar(jogo, **k):
+    d = ler(); d[jogo] = {**d.get(jogo, {}), **k}
+    try:
+        os.makedirs(os.path.dirname(ARQ), exist_ok=True)
+        with open(ARQ + ".novo", "w", encoding="utf-8") as f: json.dump(d, f, indent=1)
+        os.replace(ARQ + ".novo", ARQ)
+    except OSError: pass
+def modo(jogo): m = ler().get(jogo, {}).get("video"); return m if m in ordem() else ordem()[0]
+def seguinte(jogo):
+    """Passa ao próximo modo. False quando todos já foram tentados: volta ao primeiro."""
+    o = ordem(); i = o.index(modo(jogo)) + 1; gravar(jogo, video=o[i % len(o)], certo=False); return i < len(o)
+def vivo(p):
+    try: os.kill(p, 0); return True
+    except OSError: return False
+
+def imagem_do_jogo(jogo, serve=None):
+    """Pontos da maior janela do jogo, numa miniatura. None se ele não tem janela à vista. serve(janela, classe) diz quais são dele; sem isso, as que a Steam marca."""
+    serve = serve or (lambda x, c: f'"steam_app_{jogo}"' in c)
+    import re, gi; gi.require_version("Gdk", "3.0"); gi.require_version("GdkX11", "3.0"); from gi.repository import Gdk, GdkPixbuf, GdkX11
+    if not Gdk.init_check([])[0]: return None
+    s = lambda *a: subprocess.run(a, capture_output=True, text=True, errors="replace").stdout; melhor = None
+    for x in re.findall(r"0x[0-9a-f]+", s("xprop", "-root", "_NET_CLIENT_LIST")):
+        if not serve(x, s("xprop", "-id", x, "WM_CLASS")) or "Iconic" in s("xprop", "-id", x, "WM_STATE"): continue
+        try: w = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), int(x, 16)); g = (w.get_width(), w.get_height())
+        except TypeError: continue
+        if g[0] >= 300 and g[1] >= 200 and (not melhor or g[0]*g[1] > melhor[1][0]*melhor[1][1]): melhor = (w, g)
+    if not melhor: return None
+    p = Gdk.pixbuf_get_from_window(melhor[0], 0, 0, *melhor[1]); p = p and p.scale_simple(96, 54, GdkPixbuf.InterpType.NEAREST)
+    if not p: return None
+    b, r, n = p.get_pixels(), p.get_rowstride(), p.get_n_channels(); return [max(b[y*r + x*n:y*r + x*n + 3]) for y in range(54) for x in range(96)]
+def preta(pontos): return sum(v > 12 for v in pontos) < len(pontos)*.006          # o ponteiro do mouse não conta como imagem
+def avisar(titulo, texto):
+    try: sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from kairo_idioma import T, carregar, CURTA; carregar(CURTA); titulo, texto = T(titulo), T(texto)
+    except ImportError: pass
+    subprocess.run(["notify-send", "-a", "Kairo OS", "-i", "steam", titulo, texto], capture_output=True)
+def olhar(jogo, aberto, serve=None):
+    """Acompanha a imagem do jogo. Devolve por quantas contagens ele está preto, ou -1 quando a imagem apareceu."""
+    ruins = boas = 0; ate = time.monotonic() + 120*CADA
+    while aberto() and time.monotonic() < ate:
+        time.sleep(CADA); p = imagem_do_jogo(jogo, serve)
+        if p is None: continue
+        if not preta(p):
+            boas += 1; ruins = 0
+            if boas >= 3: return -1
+            continue
+        ruins += 1; boas = 0
+        if ruins == AVISO: avisar("O jogo está com a tela preta", "Se continuar assim, o Kairo OS fecha o jogo e abre de novo com outro modo de vídeo.")
+        if ruins >= PRETO: break
+    return ruins
+def vigiar(pid, jogo):
+    ruins = olhar(jogo, lambda: vivo(pid))
+    if ruins < 0: gravar(jogo, video=modo(jogo), certo=True); return
+    if ler().get(jogo, {}).get("certo") or ruins < 3: return          # já funcionou assim, ou foi fechado sem dar tempo de ver
+    fechado = not vivo(pid); outro = seguinte(jogo)
+    if not fechado:
+        for s in (signal.SIGTERM, signal.SIGKILL):
+            try: os.killpg(pid, s)
+            except OSError: break
+            time.sleep(min(4, CADA))
+    if not outro: avisar("Este jogo não mostrou imagem", "Todos os modos de vídeo foram tentados. A placa de vídeo deste computador pode não ser suficiente para ele."); return
+    if fechado: avisar("Tela preta no jogo", "Abra o jogo de novo: o Kairo OS vai usar outro modo de vídeo."); return
+    avisar("Trocando o modo de vídeo", "O jogo vai abrir de novo sozinho."); time.sleep(min(6, 2*CADA)); subprocess.Popen(["kairo-steam", "steam://rungameid/" + jogo], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if len(a) == 2 and a[0] == "ambiente" and a[1].isdigit(): m = modo(a[1]); print("KAIRO_MODO=" + m); [print(f"{k}={v}") for k, v in MODOS[m].items()]
+    elif len(a) == 3 and a[0] == "vigiar" and a[1].isdigit() and a[2].isdigit(): vigiar(int(a[1]), a[2])
+    else: sys.exit(__doc__)

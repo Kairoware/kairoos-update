@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Tradutor do Kairo: abre jogos feitos para Linux. Faz pelo Linux o que o Proton faz pelo Windows, escolhendo o melhor caminho para cada jogo:
+   nativo    o motor do jogo existe para o Kairo (Godot, LÖVE, Java, DOS, ScummVM, RPG Maker): os dados do jogo rodam nele, sem nada de Linux
+   camada    o núcleo do Kairo executa o próprio programa, com as bibliotecas da camada Linux
+   moderno   igual, mas com um conjunto novo e completo de bibliotecas, separado do resto (kairo_pacotes.py, tipo "jogo"), para jogos recentes
+Se um não mostra imagem ou fecha logo, tenta o seguinte e guarda o que deu certo.
+Uso: kairo_tradutor.py jogar JOGO. O andamento fica em ~/.cache/kairo-jogos/JOGO.json. Quem chama é a Kairo Game Library (kairo_biblioteca.py)."""
+import json, os, re, shutil, signal, struct, subprocess, sys, threading, time, zipfile
+import kairo_analise as an, kairo_jogo as kj
+X = lambda v, p: os.environ.get(v) or os.path.expanduser(p)
+LISTA = os.path.join(X("XDG_CONFIG_HOME", "~/.config"), "kairo", "biblioteca.json"); CACHE = os.path.join(X("XDG_CACHE_HOME", "~/.cache"), "kairo-jogos"); JOGOS = os.environ.get("KAIRO_PASTA_JOGOS", os.path.expanduser("~/Jogos"))
+CAMADA = os.environ.get("KAIRO_CAMADA", "/compat/linux/var/db/kairo"); MODERNO = os.environ.get("KAIRO_MODERNO", "/compat/kairo/jogos.json"); GLIBC = (2, 34)          # a da camada
+# motor: (nome, programa, pacote)
+MOTORES = {"godot": ("Godot", "godot", "godot"), "love": ("LÖVE", "love", "love"), "love10": ("LÖVE 0.10", "love10", "love10"), "love08": ("LÖVE 0.8", "love08", "love08"), "java": ("Java", "java", "openjdk25"), "dos": ("DOS", "dosbox-staging", "dosbox-staging"), "scummvm": ("ScummVM", "scummvm", "scummvm"), "rpg": ("RPG Maker 2000/2003", "easyrpg-player", "easyrpg-player")}
+CAMINHOS = {"nativo": "Direto no Kairo", "camada": "Tradutor do Kairo", "moderno": "Ambiente moderno", "camada+opengl": "Tradutor, com OpenGL", "moderno+opengl": "Ambiente moderno, com OpenGL", "camada+processador": "Vídeo pelo processador, lento"}
+
+# ---------- lista ----------
+def ler(arq=None):
+    try:
+        with open(arq or LISTA, encoding="utf-8") as f: d = json.load(f); return d if isinstance(d, dict) else {}
+    except (OSError, ValueError): return {}
+def escrever(d, arq=None):
+    arq = arq or LISTA; os.makedirs(os.path.dirname(arq), exist_ok=True); t = f"{arq}.{os.getpid()}"
+    with open(t, "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(t, arq)
+def anotar(jogo, **k):
+    d = ler()
+    if jogo in d: d[jogo].update(k); escrever(d)
+def novo(a, **k):
+    """Põe na lista o jogo analisado. Se já estava, só atualiza."""
+    d = ler(); i = next((i for i, j in d.items() if j.get("exe") == a["exe"]), "")
+    if not i:
+        b = i = "kairo-" + (an.simples(a["nome"]).replace(" ", "-")[:40] or "jogo"); n = 2
+        while i in d: i = f"{b}-{n}"; n += 1
+    d[i] = {"tempo": 0, "ultimo": 0, **d.get(i, {}), **{x: a[x] for x in ("nome", "exe", "pasta", "motor", "alvo", "glibc", "tipo", "bits")}, **k}; escrever(d); atalho(i, d[i]["nome"]); return i
+def menu(i): return os.path.join(X("XDG_DATA_HOME", "~/.local/share"), "applications", f"kairo-jogo-{i[6:]}.desktop")
+def capa(j):
+    """Imagem que veio com o jogo. "" se não há."""
+    s = re.sub(r"\.(x86_64|x86|sh)$", "", j.get("exe", "")); d = j.get("pasta", "")
+    return next((x for x in (s + "_Data/Resources/UnityPlayer.png", d + "/support/icon.png", d + "/icon.png", d + "/game/icon.png", d + "/.DirIcon", s + ".png", d + "/gameicon.png", d + "/www/icon/icon.png") if os.path.isfile(x)), "")
+def atalho(i, nome):
+    """No menu Iniciar e na busca, como qualquer programa."""
+    f = menu(i); os.makedirs(os.path.dirname(f), exist_ok=True); n = re.sub(r"[\r\n]", " ", nome)
+    with open(f, "w", encoding="utf-8") as h: h.write(f"[Desktop Entry]\nType=Application\nName={n}\nExec=kairo-jogos --jogar {i}\nIcon={capa(ler().get(i, {})) or '/usr/local/share/kairo/icones/jogos.png'}\nCategories=Game;\n")
+def tirar(jogo):
+    d = ler(); d.pop(jogo, None); escrever(d)
+    if os.path.exists(menu(jogo)): os.unlink(menu(jogo))
+    for f in (jogo + ".json", jogo + ".log"):
+        try: os.unlink(os.path.join(CACHE, f))
+        except OSError: pass
+def estado(jogo, **k): escrever({**k, "pid": os.getpid()}, os.path.join(CACHE, jogo + ".json"))
+def ver(jogo):
+    """O andamento de um jogo. {} se nunca foi aberto."""
+    e = ler(os.path.join(CACHE, jogo + ".json"))
+    return {"fim": True, "motivo": ""} if e and not e.get("fim") and not kj.vivo(e.get("pid") or 0) else e
+
+# ---------- que jogo é este ----------
+def elf(c):
+    """(bits, versão da glibc que pede), ou None se não for um programa do Linux."""
+    try:
+        with open(c, "rb") as f:
+            b = f.read(64)
+            if b[:4] != b"\x7fELF" or len(b) < 20 or b[7] == 9 or struct.unpack_from("<H", b, 18)[0] not in (62, 3): return None
+            f.seek(0); t = f.read(64 << 20)
+    except OSError: return None
+    return 64 if struct.unpack_from("<H", b, 18)[0] == 62 else 32, max((tuple(map(int, x.split(b"."))) for x in set(re.findall(rb"GLIBC_(\d+\.\d+)", t))), default=(2, 0))
+def pck(c):
+    """Versão do Godot que fez o pacote, avulso ou no fim do programa. None se não for um."""
+    try:
+        with open(c, "rb") as f:
+            t = f.read(16)
+            if t[:4] != b"GDPC":
+                f.seek(-12, 2); n, m = struct.unpack("<Q4s", f.read(12))
+                if m != b"GDPC": return None
+                f.seek(-12 - n, 2); t = f.read(16)
+                if t[:4] != b"GDPC": return None
+            return struct.unpack_from("<II", t, 8)
+    except (OSError, struct.error, ValueError): return None
+def love(c):
+    """Motor LÖVE certo para um .love, ou para um programa com o jogo grudado no fim."""
+    try:
+        with zipfile.ZipFile(c) as z:
+            n = set(z.namelist())
+            if "main.lua" not in n: return ""
+            m = re.search(rb"version\s*=\s*[\"'](\d+)\.(\d+)", z.read("conf.lua")) if "conf.lua" in n else None
+    except (OSError, zipfile.BadZipFile, KeyError, RuntimeError): return ""
+    v = (int(m[1]), int(m[2])) if m else (11, 0); return "love" if v[0] >= 11 else "love10" if v >= (0, 9) else "love08"
+FORA = r"crash|unins|setup|install|updat|helper|server|report|chrome-sandbox|zenity|xdg-|gamecontroller|7z|ffmpeg|python|\.debug$"
+def analisar(c):
+    """{nome, exe, pasta, motor, alvo, glibc, tipo, motivo}. alvo = o que o motor nativo abre; motivo = por que não dá, em português."""
+    c = os.path.realpath(c); d = c if os.path.isdir(c) else os.path.dirname(c); base = os.path.basename(c); limpo = re.sub(r"[ _.-]*(linux|x86_64|x64|amd64|64bit|win|v?\d+(\.\d+)+|build ?\d+).*$", "", re.sub(r"\.(x86_64|x86|sh|love|jar|pck|appimage)$", "", base, flags=re.I), flags=re.I).replace("_", " ").strip(" -.")
+    limpo = limpo.title() if limpo.islower() else limpo; r = {"nome": limpo or base, "exe": c, "pasta": d, "motor": "", "alvo": "", "glibc": [2, 0], "bits": 64, "tipo": "", "motivo": ""}
+    def e_nativo(m, alvo): return {**r, "motor": m, "alvo": alvo, "tipo": MOTORES[m][0]}
+    if os.path.isfile(c):
+        l = base.lower()
+        if l.endswith(".love"): return e_nativo(love(c) or "love", c)
+        if l.endswith(".jar"): return e_nativo("java", c)
+        if l.endswith(".pck") and pck(c): cs = [c]
+        elif elf(c) or open(c, "rb").read(2) == b"#!": cs = [c]
+        elif open(c, "rb").read(2) == b"MZ": return {**r, "motivo": "Este é um jogo do Windows. Abra pela Steam ou pelo Assistente de Compatibilidade."}
+        else: return {**r, "motivo": "Este arquivo não é um jogo de Linux."}
+    else:
+        cs = []; exe = []; q = set(an.simples(base).split())
+        for p, ds, fs in os.walk(d):
+            n = p[len(d):].count("/"); ds[:] = [x for x in ds if n < 4 and x not in ("lib", "lib64", "lib32", "jre", "jdk", "runtime", "node_modules", "swiftshader") and not x.endswith("_Data")]
+            for f in fs:
+                a = os.path.join(p, f); l = f.lower()
+                if os.path.islink(a) and not os.path.exists(a) or re.search(r"\.so(\.|$)", l): continue
+                if l == "rpg_rt.ldb": return {**e_nativo("rpg", p), "exe": a}
+                if l.endswith(".exe"): exe.append(a); continue
+                try:
+                    with open(a, "rb") as h: b = h.read(4)
+                    if not (b == b"\x7fELF" or b[:2] == b"#!" and (l.endswith(".sh") or "." not in l) or l.endswith((".love", ".jar")) or l.endswith(".pck") and b == b"GDPC"): continue
+                    s = set(an.simples(re.sub(r"\.\w+$", "", f)).split())
+                    cs.append((bool(re.search(FORA, l)), n, not (l in ("start.sh", "run.sh") or l.endswith(".x86_64") or os.path.isdir(re.sub(r"\.x86(_64)?$", "", a) + "_Data")), not q & s, l.endswith((".jar", ".pck", ".love", ".x86")), -os.path.getsize(a), a))
+                except OSError: pass
+        cs = [x[-1] for x in sorted(cs)]
+        if any(os.path.basename(x) == "scummvm" for x in cs) or os.path.isdir(d + "/scummvm"): return {**e_nativo("scummvm", d), "exe": next((x for x in cs if x.endswith("start.sh")), d)}
+        if not cs:
+            dos = [x for x in exe if not re.search(FORA, os.path.basename(x), re.I) and not (an.pe(x) or {"maq": "16 bits"})["maq"] != "16 bits"]
+            if dos: dos.sort(key=lambda x: (x.count("/"), -os.path.getsize(x))); return {**e_nativo("dos", dos[0]), "exe": dos[0]}
+            return {**r, "motivo": "Este é um jogo do Windows. Abra pela Steam ou pelo Assistente de Compatibilidade." if exe else "Nenhum jogo de Linux foi encontrado aqui."}
+    x = cs[0]; r.update(exe=x, pasta=d if os.path.isdir(c) else os.path.dirname(x)); perto = os.path.dirname(x); s = re.sub(r"\.(x86_64|x86|sh)$", "", x); prog = next((y for y in cs if elf(y)), "")
+    for y in (x, s + ".pck", *[z for z in cs if z.endswith(".pck")], prog):          # Godot: o pacote do jogo, ao lado do programa ou dentro dele
+        v = y and os.path.isfile(y) and pck(y)
+        if v:
+            r["tipo"] = f"Godot {v[0]}.{v[1]}"
+            if v[0] == 4 and not [z for z in os.listdir(os.path.dirname(y)) if z.endswith(".so")]: r.update(motor="godot", alvo=y)          # partes em .so são de Linux
+            break
+    if not r["tipo"]:
+        for y in [z for z in cs if z.endswith(".love")] + ([prog] if prog else []):
+            if m := love(y): r.update(motor=m, alvo=y, tipo=MOTORES[m][0]); break
+    if not prog and x.endswith(".jar"): r.update(motor="java", alvo=x, tipo="Java")
+    if not r["tipo"]: r["tipo"] = "Unity" if os.path.isdir(s + "_Data") or os.path.exists(perto + "/UnityPlayer.so") else "Unreal Engine" if os.path.isdir(d + "/Engine") else "RPG Maker" if os.path.exists(perto + "/nw.pak") or os.path.isdir(d + "/www") else ""
+    alto = (2, 0); b64 = False; vistos = 0
+    for p, ds, fs in os.walk(r["pasta"]):          # o que o jogo pede das bibliotecas do Linux
+        for f in fs:
+            y = os.path.join(p, f)
+            if vistos < 60 and (y in cs or ".so" in f) and "x86/" not in y and "lib32" not in y and (e := elf(y)): vistos += 1; b64 |= e[0] == 64; alto = max(alto, e[1]) if e[0] == 64 else alto
+    r["glibc"] = list(alto)
+    if vistos and not b64: r["bits"] = 32
+    return r
+def nome_da_pasta(arq): return re.sub(r"[/\0]", " ", analisar_nome(os.path.basename(arq)))
+def analisar_nome(n):
+    n = re.sub(r"(\.tar)?\.(zip|gz|xz|bz2|zst|tgz|7z|rar|sh|tar)$", "", n, flags=re.I); return re.sub(r"[ _.-]*(linux|x86_64|x64|amd64|64bit|v?\d+([._]\d+)+|\(?\d{4,}\)?).*$", "", n, flags=re.I).replace("_", " ").strip(" -.").title() or n
+def extrair(arq):
+    """Abre o pacote do jogo em ~/Jogos. O instalador .sh da GOG é um .zip por dentro: não é preciso rodá-lo. Devolve a pasta."""
+    d = os.path.join(JOGOS, nome_da_pasta(arq)); n = 2; b = d
+    while os.path.exists(d): d = f"{b} {n}"; n += 1
+    t = d + ".novo"; shutil.rmtree(t, ignore_errors=True); os.makedirs(t)
+    try:
+        if zipfile.is_zipfile(arq):
+            with zipfile.ZipFile(arq) as z:
+                l = z.infolist(); pre = "data/noarch/" if any(i.filename.startswith("data/noarch/") for i in l) else ""
+                for i in l:
+                    f = i.filename[len(pre):]
+                    if not i.filename.startswith(pre) or not f or f.startswith("/") or ".." in f.split("/"): continue
+                    p = os.path.join(t, f); m = i.external_attr >> 16
+                    if i.is_dir(): os.makedirs(p, exist_ok=True); continue
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    if m & 0o170000 == 0o120000:          # atalho: só se apontar para dentro
+                        a = z.read(i).decode("utf-8", "replace")
+                        if not a.startswith("/") and os.path.normpath(os.path.join(os.path.dirname(f), a)).split("/")[0] != "..": os.symlink(a, p)
+                        continue
+                    if not os.path.realpath(os.path.dirname(p)).startswith(os.path.realpath(t)): continue
+                    with z.open(i) as de, open(p, "wb") as para: shutil.copyfileobj(de, para, 1 << 20)
+                    os.chmod(p, 0o755 if m & 0o100 else 0o644)
+        elif subprocess.run([shutil.which("bsdtar") or "tar", "-xf", arq, "-C", t], stdin=subprocess.DEVNULL, capture_output=True).returncode: raise ValueError("Não foi possível extrair. O arquivo pode estar incompleto ou ter senha.")
+        l = os.listdir(t)
+        if not l: raise ValueError("O arquivo está vazio.")
+        if len(l) == 1 and os.path.isdir(os.path.join(t, l[0])) and not os.path.islink(os.path.join(t, l[0])): os.rename(os.path.join(t, l[0]), d); os.rmdir(t)          # uma pasta só dentro do pacote: ela é o jogo
+        else: os.rename(t, d)
+    except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as e: raise ValueError("Não foi possível extrair. " + ("Falta espaço em disco." if getattr(e, "errno", 0) == 28 else "O arquivo pode estar incompleto ou ter senha.")) from e
+    finally: shutil.rmtree(t, ignore_errors=True)
+    for p, _, fs in os.walk(d):          # muitos pacotes perdem a permissão de abrir
+        for f in fs:
+            a = os.path.join(p, f)
+            try:
+                with open(a, "rb") as h: b = h.read(4)
+                if b == b"\x7fELF" or b[:2] == b"#!": os.chmod(a, os.stat(a).st_mode | 0o755)
+            except OSError: pass
+    return d
+
+# ---------- caminhos ----------
+def ordem(j):
+    """Os caminhos deste jogo, do melhor ao último recurso."""
+    linux = ["camada"] if j.get("bits") == 32 else ["camada", "moderno"] if tuple(j.get("glibc") or (2, 0)) <= GLIBC else ["moderno"]; gl = j.get("tipo") in ("Unity", "Unreal Engine") or str(j.get("tipo", "")).startswith("Godot 4"); so_dados = not (j.get("exe") and elf_ou_script(j["exe"])); r = ["nativo"] if j.get("motor") else []
+    if so_dados: return r
+    if gl: v = an.video_antigo(); linux = [y for x in linux for y in ((x + "+opengl", x) if v else (x, x + "+opengl"))]
+    return r + linux + (["camada+processador"] if "camada" in linux else [])
+def elf_ou_script(c):
+    try:
+        with open(c, "rb") as f: b = f.read(4)
+        return b == b"\x7fELF" or b[:2] == b"#!"
+    except OSError: return False
+def falta(j, caminho):
+    """O que instalar antes deste caminho, como ação do motor da App Store. [] se está tudo pronto."""
+    if caminho == "nativo": p = MOTORES[j["motor"]]; return [] if shutil.which(p[1]) else ["instalar", p[2]]
+    if caminho.startswith("moderno"): return [] if os.path.exists(MODERNO) else ["jogos"]
+    return [] if os.path.isdir(CAMADA) else ["linux"]
+def primeiro(j): o = ordem(j); return j["caminho"] if j.get("caminho") in CAMINHOS else o[0] if o else ""
+def comando(j, caminho):
+    """(comando, ambiente, pasta) para abrir."""
+    e = {**os.environ, "KAIRO_REGISTRO": "1"}; base, _, ex = caminho.partition("+"); exe = j["exe"]; onde = os.path.dirname(exe); args = list(j.get("args") or [])
+    if base == "nativo":
+        m, a = j["motor"], j["alvo"]; p = MOTORES[m][1]
+        if m == "godot": args = [*(["--rendering-method", "gl_compatibility", "--rendering-driver", "opengl3"] if an.video_antigo() else []), "--main-pack", a, *args]; onde = os.path.dirname(a)
+        elif m == "java": args = ["-jar", a, *args]; onde = os.path.dirname(a)
+        elif m == "scummvm": args = ["-p", a, "--auto-detect"]; onde = a
+        elif m == "rpg": args = ["--project-path", a]; onde = a
+        else: args = [a, *args]; onde = os.path.dirname(a)
+        return [shutil.which(p) or p, *args], e, onde
+    if ex == "opengl": args += {"Unity": ["-force-glcore"], "Unreal Engine": ["-opengl4"]}.get(j.get("tipo"), ["--rendering-driver", "opengl3"])
+    if ex == "processador": e["LIBGL_ALWAYS_SOFTWARE"] = "1"
+    e["SDL_VIDEODRIVER"] = "x11"
+    if base == "camada": return ["kairo-linux", exe, *args], e, onde
+    import kairo_pacotes as fora; return fora.comando_abrir("jogo", "ambiente", args, exe, onde), e, onde
+
+# ---------- abrir e acompanhar ----------
+class Partida:
+    def __init__(self, jogo): self.jogo, self.j = jogo, ler()[jogo]; self.proc = None; self.parar = False; signal.signal(signal.SIGTERM, self.sair); signal.signal(signal.SIGINT, self.sair)
+    def sair(self, *_): self.parar = True; threading.Thread(target=self.fechar, daemon=True).start()
+    def fechar(self):
+        for s in (signal.SIGTERM, signal.SIGKILL):
+            if not self.vivos(): return
+            for p in self.familia():          # um por um: no ambiente moderno, o primeiro é do administrador e não recebe o aviso
+                try: os.kill(p, s)
+                except OSError: pass
+            for _ in range(8):
+                if not self.vivos(): return
+                time.sleep(min(.5, kj.CADA))
+    def familia(self):
+        l = [tuple(map(int, x.split())) for x in subprocess.run(["ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout.splitlines() if len(x.split()) == 3]; r = {p for p, _, g in l if g == self.proc.pid}
+        while novos := {p for p, pai, _ in l if pai in r} - r: r |= novos
+        return r
+    def vivos(self):
+        """Algum programa do jogo ainda aberto? Muitos começam por um que chama o jogo e sai."""
+        if not self.proc: return False
+        self.proc.poll()
+        return any(l.split()[0] == str(self.proc.pid) and not l.split()[1].startswith("Z") for l in subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True, text=True).stdout.splitlines() if len(l.split()) == 2)
+    def janelas(self): return set(re.findall(r"0x[0-9a-f]+", subprocess.run(["xprop", "-root", "_NET_CLIENT_LIST"], capture_output=True, text=True, errors="replace").stdout))
+    def rodar(self, caminho, certo):
+        """(código, segundos, mostrou janela, registro, contagens de tela preta)."""
+        cmd, amb, onde = comando(self.j, caminho); os.makedirs(CACHE, exist_ok=True); reg = os.path.join(CACHE, self.jogo + ".log"); antes = self.janelas(); meu = lambda x, c: x not in antes and "kairo-" not in c and "Kairo-" not in c
+        with open(reg, "wb") as f:
+            try: self.proc = subprocess.Popen(cmd, env=amb, cwd=onde if os.path.isdir(onde) else None, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+            except OSError as x: return 1, 0, False, str(x), 0
+        t0 = time.monotonic(); viu = False; preto = [0]; fim = threading.Event(); olho = None
+        while self.vivos():
+            if not viu and any(meu(x, subprocess.run(["xprop", "-id", x, "WM_CLASS"], capture_output=True, text=True, errors="replace").stdout) for x in self.janelas() - antes):
+                viu = True; estado(self.jogo, passo="Jogando", detalhe=CAMINHOS[caminho], aberto=True)
+                if not certo: olho = threading.Thread(target=lambda: preto.__setitem__(0, kj.olhar(self.jogo, lambda: not fim.is_set(), meu)), daemon=True); olho.start()
+            if preto[0] >= kj.PRETO: self.fechar(); break
+            time.sleep(.5 if time.monotonic() - t0 < 60 else 2)
+        fim.set()
+        if olho: olho.join(kj.CADA*3)
+        try:
+            with open(reg, "rb") as f: f.seek(max(0, os.path.getsize(reg) - 400000)); log = f.read().decode("utf-8", "replace")
+        except OSError: log = ""
+        return self.proc.poll(), time.monotonic() - t0, viu, log, preto[0]
+    def jogar(self):
+        """(motivo da falha ou "", ação que falta instalar)."""
+        j = self.j; escolha = j.get("caminho") in CAMINHOS and j["caminho"]; motivo = ""; pede = []; o = [escolha] if escolha else ordem(j)
+        if not os.path.exists(j["exe"]): return "O jogo não está mais no lugar. Adicione de novo.", []
+        if not o: return "O tradutor não achou um jeito de abrir este jogo.", []
+        if not escolha and j.get("deu") in o: o.remove(j["deu"]); o.insert(0, j["deu"])
+        for i, c in enumerate(o):
+            f = falta(j, c)
+            if f:
+                pede = pede or f
+                if not i: return "", f          # o melhor caminho: kairo_biblioteca.py instala e chama de novo
+                continue
+            certo = j.get("deu") == c; estado(self.jogo, passo="Abrindo" if not i else "Abrindo de outro jeito", detalhe=CAMINHOS[c])
+            try: cod, s, viu, log, preto = self.rodar(c, certo)
+            except Exception as x: motivo = "Não foi possível abrir: " + str(x)[:200]; continue          # um caminho com problema não impede os outros
+            if viu: j["tempo"] = j.get("tempo", 0) + int(s); anotar(self.jogo, tempo=j["tempo"], ultimo=int(time.time()))
+            if self.parar: return "", []
+            if preto >= 3 and not certo: motivo = "O jogo abriu, mas a tela ficou preta."; continue
+            ok, m = an.diagnostico_linux(log, cod, s, viu)
+            if ok or certo and viu: anotar(self.jogo, deu=c); return "", []
+            motivo = m if c != "nativo" or len(o) == 1 else motivo
+        return motivo or "O jogo fechou logo ao abrir, sem dizer o motivo.", pede
+def principal(a):
+    if len(a) != 2 or a[0] != "jogar" or a[1] not in ler(): sys.exit(__doc__)
+    if (e := ver(a[1])) and not e.get("fim"): sys.exit("O jogo já está aberto.")
+    estado(a[1], passo="Abrindo"); p = Partida(a[1])
+    try: m, f = p.jogar()
+    except (OSError, subprocess.SubprocessError, ValueError) as x: m, f = "Não foi possível abrir: " + str(x)[:200], []
+    estado(a[1], fim=True, motivo=m, pede=f); m and kj.avisar(p.j["nome"], m); return bool(m or f)
+if __name__ == "__main__": sys.exit(principal(sys.argv[1:]))

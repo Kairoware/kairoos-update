@@ -1,0 +1,56 @@
+#!/bin/sh
+# Sessão gráfica do Kairo OS
+l=$(grep -Ex '[a-z]{2}_[A-Z]{2}' "$HOME/.config/kairo/idioma" 2>/dev/null | head -1); [ -n "$l" ] && [ -d "/usr/share/locale/$l.UTF-8" ] || l=pt_BR
+export LANG="$l.UTF-8" LC_ALL="$l.UTF-8"
+export XDG_CONFIG_DIRS="/usr/local/etc/xdg/kairo:/usr/local/etc/xdg:/etc/xdg"
+export XDG_DATA_DIRS="/usr/local/share/kairo/dados:/usr/local/share:/usr/share"
+export XDG_CURRENT_DESKTOP=XFCE XDG_SESSION_DESKTOP=kairo
+export PATH="/usr/local/libexec/kairo-comandos:/usr/local/bin:/usr/local/sbin:/bin:/usr/bin:/sbin:/usr/sbin:$HOME/bin"
+# Sem leitor de tela instalado, os programas não precisam esperar pelo serviço de acessibilidade
+command -v orca >/dev/null || export NO_AT_BRIDGE=1 GTK_A11Y=none
+# Programas que chamam um navegador, ou um Chromium para mostrar páginas, usam o Kairo Internet
+export BROWSER=kairo-internet CHROME_PATH=/usr/local/bin/kairo-internet CHROME_BIN=/usr/local/bin/kairo-internet CHROME_EXECUTABLE=/usr/local/bin/kairo-internet PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/kairo-internet
+# O barramento precisa nascer já com as variáveis acima, senão o xfconf ignora os padrões do Kairo
+if [ -z "$KAIRO_SESSAO" ]; then export KAIRO_SESSAO=1 KAIRO_T0="$(date +%s.%N)"
+	# A animação de carregamento abre primeiro de tudo; a área de trabalho avisa quando ela pode sair. Desliga em Configurações, Aparência
+	grep -q '"animacao": *false' "$HOME/.config/kairo/config.json" 2>/dev/null || { kairo-python /usr/local/share/kairo/kairo_abertura.py >/dev/null 2>&1 & export KAIRO_ABERTURA=$!; }
+	exec dbus-run-session -- "$0" "$@"
+fi
+export ENV=/usr/local/share/kairo/shrc
+# Programas do GNOME no mesmo modo, claro ou escuro (kairo_comum.py muda junto quando a pessoa troca)
+grep -q '"modo": *"claro"' "$HOME/.config/kairo/config.json" 2>/dev/null && export ADW_DEBUG_COLOR_SCHEME=prefer-light || export ADW_DEBUG_COLOR_SCHEME=prefer-dark
+export POWERSHELL_TELEMETRY_OPTOUT=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off
+# Onde os programas, inclusive os de Linux, procuram os ponteiros do mouse
+export XCURSOR_PATH="$HOME/.icons:/usr/local/share/icons:/usr/share/icons"
+mkdir -p "$HOME/.cache"; exec >"$HOME/.cache/kairo-session.log" 2>&1
+
+rm -f "$HOME/.cache/kairo-entrada.log"
+# Escolhas antigas do XFCE apontavam para programas que o Kairo não tem mais
+h=$HOME/.config/xfce4/helpers.rc; if grep -qi '^FileManager=thunar' "$h" 2>/dev/null; then sed '/^FileManager=[Tt]hunar/d' "$h" > "$h.kairo" && mv "$h.kairo" "$h"; fi
+m=$HOME/.config/mimeapps.list; if grep -qi 'thunar' "$m" 2>/dev/null; then sed '/^inode\/directory=.*[Tt]hunar/d' "$m" > "$m.kairo" && mv "$m.kairo" "$m"; fi
+# A área de trabalho vem primeiro; o que ela não espera abre ao lado ou logo depois
+if command -v xdg-user-dirs-update >/dev/null; then if [ -s "$HOME/.config/user-dirs.dirs" ]; then xdg-user-dirs-update & else xdg-user-dirs-update; fi; fi
+xfwm4 & WM=$!
+xfsettingsd --daemon &
+# A moldura do Kairo em todos os programas, inclusive nos que desenham a própria
+{ while xset q >/dev/null 2>&1; do kairo-python -S -E /usr/local/share/kairo/kairo_molduras.py; sleep 2; done; } &
+# Tocar a tecla Windows sozinha vale Ctrl+Esc (menu Iniciar); segurada, serve aos atalhos
+command -v xcape >/dev/null && xcape -t 400 -e "Super_L=Control_L|Escape;Super_R=Control_L|Escape"
+# Preferências do usuário e programas que abrem ao entrar
+{ sleep 1; exec kairo-painel --aplicar; } &
+# Com HD, os programas fixados na barra já ficam na memória
+{ sleep 25; exec nice -n 19 kairo-python /usr/local/share/kairo/kairo_adiantar.py; } &
+# Só aparece na primeira vez que a conta entra
+{ sleep 2; exec kairo-boas-vindas --primeira; } &
+# Área de transferência entre o Windows e o Kairo, quando for uma máquina do VirtualBox
+kldstat -qn vboxguest 2>/dev/null && command -v VBoxClient >/dev/null && VBoxClient --clipboard
+# Se a área de trabalho falhar ela volta sozinha; sair normalmente encerra a sessão.
+falhas=0; abertura=--abertura
+while :; do
+	inicio=$(date +%s); kairo-shell $abertura && break; abertura=
+	[ ! -e "$HOME/.cache/kairo-recarregar" ] || { rm -f "$HOME/.cache/kairo-recarregar"; falhas=0; continue; }	# Windows+K
+	[ $(( $(date +%s) - inicio )) -lt 5 ] && falhas=$((falhas + 1)) || falhas=0
+	if [ "$falhas" -ge 4 ]; then xterm -fa "DejaVu Sans Mono" -fs 12 -bg "#0b1020" -fg "#e6ecfb" -T "Kairo: modo de recuperação" || xfce4-terminal --disable-server; break; fi
+	sleep 1
+done
+kill "$WM" 2>/dev/null; exit 0

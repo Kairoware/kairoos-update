@@ -1,0 +1,17 @@
+#!/bin/sh
+# Faz os programas de Linux enxergarem a placa de vídeo. O núcleo monta a lista de placas do Linux (/sys) uma vez só, quando liga essa parte:
+# se o driver de vídeo entrou depois, a lista fica sem placa e tudo é desenhado pelo processador. Aqui ela é refeita quando falta.
+# Pode rodar a qualquer hora, como administrador. Sai com 1 se um programa de Linux aberto não deixou
+PATH=/sbin:/bin:/usr/sbin:/usr/bin; export PATH
+[ -e /dev/dri/card0 ] && kldstat -qn linsysfs || exit 0	# sem a lista carregada, ela já nasce certa
+l=$(mount -p -t linsysfs | awk '{print $2}'); t=
+if [ -n "$l" ]; then v=$(echo "$l" | head -1)
+else t=$(mktemp -d /var/run/kairo-sys.XXXXXX) || exit 0; v=$t; mount -t linsysfs linsysfs "$t" || { rmdir "$t"; exit 0; }; fi
+n=$(ls "$v/dev/char" 2>/dev/null | grep -c '^226:')
+[ -z "$t" ] || { umount "$t"; rmdir "$t"; }
+[ "$n" = 0 ] || exit 0
+r=0; tirados=
+for m in $l; do umount "$m" 2>/dev/null && tirados="$tirados $m" || r=1; done
+[ $r = 1 ] || { kldunload linsysfs && kldload linsysfs; } >/dev/null 2>&1 || { r=1; kldload -n linsysfs 2>/dev/null; }
+for m in $tirados; do mount -t linsysfs linsysfs "$m"; done
+exit $r

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Windows+K: encerra o que está travando o computador e recarrega a área de trabalho
+exec kairo-python /usr/local/share/kairo/kairo_destravar.py "$@"

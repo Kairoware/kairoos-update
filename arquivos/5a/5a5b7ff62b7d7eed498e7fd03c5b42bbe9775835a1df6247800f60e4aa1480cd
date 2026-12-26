@@ -1,0 +1,5 @@
+#!/bin/sh
+# Prepara a jail de um aplicativo Android e roda o Droiduin nela com a conta de quem chamou (sudo). As ações aceitas estão em kairo_android.py, função na_jail.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+kldload -n nullfs fdescfs linprocfs linsysfs 2>/dev/null; kldload -n linux64 2>/dev/null
+exec kairo-python -I /usr/local/share/kairo/kairo_android.py --na-jail "$@"

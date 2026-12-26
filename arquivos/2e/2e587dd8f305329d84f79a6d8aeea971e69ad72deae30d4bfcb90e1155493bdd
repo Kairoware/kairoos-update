@@ -1,0 +1,54 @@
+#!/bin/sh
+# Abre um programa Linux: binário, AppImage, ou comando instalado na camada. Uso: kairo-linux PROGRAMA [argumentos]
+L=/compat/linux
+[ -d $L/var/db/kairo ] || exec kairo-loja --pagina compat
+[ $# -gt 0 ] || { echo "Uso: kairo-linux PROGRAMA [argumentos]"; exit 1; }
+if [ "$1" = --completo ]; then shift; exec kairo-python /usr/local/share/kairo/kairo_pacotes.py completo "$@"; fi
+p=$1; shift
+# Aberto pelo menu, ninguém vê o que o programa diz: guarda, para saber o motivo quando ele não abre
+if [ -z "$KAIRO_REGISTRO" ] && [ ! -t 1 ] && [ ! -t 2 ]; then r=${XDG_CACHE_HOME:-$HOME/.cache}/kairo-linux; mkdir -p "$r" && exec >"$r/$(basename "$p" | tr -c 'A-Za-z0-9._\n-' '_').log" 2>&1; fi
+export KAIRO_REGISTRO=1
+case "$p" in
+/*)	[ ! -e "$L$p" ] && [ ! -h "$L$p" ] || p=$L$p ;;
+*/*)	p=$(realpath "$p") || exit 1 ;;
+*)	for d in usr/bin usr/local/bin usr/games bin; do [ ! -e "$L/$d/$p" ] && [ ! -h "$L/$d/$p" ] || { p=$L/$d/$p; break; }; done
+	# Não está na camada, mas pode estar no ambiente completo
+	case "$p" in /*) ;; *) for d in usr/bin usr/games; do [ ! -e "/compat/kairo/completo/$d/$p" ] && [ ! -h "/compat/kairo/completo/$d/$p" ] || exec kairo-python /usr/local/share/kairo/kairo_pacotes.py completo "$p" "$@"; done ;; esac ;;
+esac
+# Atalhos absolutos do Linux (/opt/x) apontam para dentro da camada
+i=0; while [ -h "$p" ] && [ $i -lt 10 ]; do a=$(readlink "$p"); case "$a" in /*) [ -e "$L$a" ] || [ -h "$L$a" ] || break; p=$L$a ;; *) p=$(dirname "$p")/$a ;; esac; i=$((i + 1)); done
+[ -f "$p" ] || { echo "Programa Linux não encontrado: $p"; exit 1; }
+[ -x "$p" ] || chmod u+x "$p" 2>/dev/null
+# Os primeiros bytes dizem o que é: ELF, AppImage ("AI" no lugar 8) ou script
+cab=$(od -An -tx1 -N10 "$p" | tr -d ' \n')
+
+case "$cab" in 7f454c46????????4149)
+	# AppImage: extrai uma vez na pasta do usuário e cria um atalho no menu Iniciar
+	nome=$(basename "$p" | sed 's/\.[Aa]pp[Ii]mage$//' | tr -c 'A-Za-z0-9._\n-' '_'); casa=$HOME/.local/share/kairo-linux; app=$casa/$nome
+	if [ ! -e "$app/AppRun" ] || [ "$p" -nt "$app/AppRun" ]; then
+		mkdir -p "$casa" && t=$(mktemp -d "$casa/.novo.XXXXXX") || exit 1
+		trap 'rm -rf "${t:?}"' EXIT
+		(cd "$t" && "$p" --appimage-extract >/dev/null 2>&1); [ -e "$t/squashfs-root/AppRun" ] || { echo "Não foi possível abrir este AppImage."; exit 1; }
+		[ ! -d "$app" ] || mv "$app" "$t/anterior"
+		mv "$t/squashfs-root" "$app"; touch "$app/AppRun"; trap - EXIT; rm -rf "${t:?}"
+		KAIRO_APPIMAGE=$app kairo-python /usr/local/share/kairo/kairo_atalhos.py >/dev/null
+	fi
+	p=$app/AppRun; export APPDIR="$app" APPIMAGE="$p"; cab=$(od -An -tx1 -N10 "$p" | tr -d ' \n') ;;
+esac
+# Programas feitos com Chromium/Electron dependem de um isolamento que o núcleo não oferece
+d=${p%/*}
+if [ -e "$d/chrome-sandbox" ]; then
+	set -- --no-sandbox --no-zygote --test-type "$@"
+	# São centenas de MB lidos aos pedaços, o que num disco comum demora: ler de uma vez, em segundo plano, adianta a abertura
+	[ "$(sysctl -n hw.physmem 2>/dev/null || echo 0)" -lt 3500000000 ] || cat "$p" "$d"/*.so "$d"/*.pak "$d"/*.dat "$d"/*.bin >/dev/null 2>&1 &
+fi
+export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb NO_AT_BRIDGE=1
+# Só as placas AMD precisam do caminho antigo de vídeo, que é mais lento: com o novo, a janela pode nunca aparecer nelas
+! kldstat -q -m amdgpu 2>/dev/null || export LIBGL_DRI3_DISABLE=1
+if [ "${cab%"${cab#????}"}" = 2321 ]; then
+	# Scripts pedem o interpretador do Linux, que fica na camada
+	int=$(head -1 "$p" | sed 's/^#! *//'); prog=${int%% *}; arg=${int#"$prog"}; arg=${arg# }
+	[ ! -x "$L$prog" ] || prog=$L$prog
+	exec "$prog" ${arg:+"$arg"} "$p" "$@"
+fi
+exec "$p" "$@"

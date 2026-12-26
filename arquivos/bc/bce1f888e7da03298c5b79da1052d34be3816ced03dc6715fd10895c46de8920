@@ -1,0 +1,15 @@
+# Kairo OS: início e desligamento sem texto na tela. As preferências do computador ficam em rc.conf, não aqui.
+# Para ver as mensagens: tecla no início > Mostrar mensagens.
+# Depois de um desligamento forçado, o disco se conserta até o fim sozinho. Sem isto o início para e espera um comando que ninguém vê
+fsck_y_enable=YES
+# Teste pelo pendrive: estas placas de Wi-Fi esperam o sistema completo, que traz o firmware delas
+[ "$(/bin/kenv -q kairo.modo)" != testar ] || [ -e /etc/kairo-teste ] || devmatch_blocklist="if_iwlwifi if_rtw88 if_rtw88_pci if_rtw89 if_rtw89_pci if_mt76"
+case "$0" in
+/etc/rc|/etc/rc.shutdown)
+	if [ -z "$_kairo_quieto" ] && [ "$(/bin/kenv -q boot_mute)" = YES ] && [ -z "$(/bin/kenv -q boot_verbose)" ] && [ -c /dev/ttyv0 ]; then
+		_kairo_quieto=1
+		printf '\033[?25l' > /dev/ttyv0
+		/usr/local/libexec/kairo-abertura "$0" >/dev/null 2>&1 &
+		exec >/dev/null 2>&1
+	fi ;;
+esac

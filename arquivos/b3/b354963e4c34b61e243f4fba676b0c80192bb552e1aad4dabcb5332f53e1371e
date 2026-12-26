@@ -1,0 +1,53 @@
+/* Tema Kairo para GTK 4 e programas do GNOME. Gerado por ferramentas/gerar-arte.py a partir de tema4.css.modelo: edite o modelo. */
+@import url("resource:///org/gtk/libgtk/theme/Default/Default-light.css");
+@define-color accent_color #1c62d1;
+@define-color accent_bg_color #3a7bea;
+@define-color accent_fg_color #ffffff;
+@define-color destructive_bg_color #c93347;
+@define-color destructive_fg_color #ffffff;
+@define-color window_bg_color #f1f4fb;
+@define-color window_fg_color #18213a;
+@define-color view_bg_color #ffffff;
+@define-color view_fg_color #18213a;
+@define-color headerbar_bg_color #f1f4fb;
+@define-color headerbar_fg_color #18213a;
+@define-color headerbar_border_color #18213a;
+@define-color headerbar_backdrop_color #f1f4fb;
+@define-color sidebar_bg_color #e8edf8;
+@define-color sidebar_fg_color #18213a;
+@define-color sidebar_backdrop_color #e8edf8;
+@define-color secondary_sidebar_bg_color #e8edf8;
+@define-color secondary_sidebar_fg_color #18213a;
+@define-color card_bg_color #ffffff;
+@define-color card_fg_color #18213a;
+@define-color dialog_bg_color #ffffff;
+@define-color dialog_fg_color #18213a;
+@define-color popover_bg_color #ffffff;
+@define-color popover_fg_color #18213a;
+@define-color theme_bg_color #f1f4fb;
+@define-color theme_fg_color #18213a;
+@define-color theme_base_color #ffffff;
+@define-color theme_text_color #18213a;
+@define-color theme_selected_bg_color #3a7bea;
+@define-color theme_selected_fg_color #ffffff;
+
+window.background { background-color: #f1f4fb; color: #18213a; }
+/* A moldura é a do Kairo (kairo_molduras.py): a deles some */
+window.csd, window.solid-csd, window.csd:backdrop, window.solid-csd:backdrop { margin: 0; padding: 0; border: none; border-radius: 0; box-shadow: none; outline: none; }
+window.csd > .titlebar, window.solid-csd > .titlebar { border-radius: 0; }
+headerbar { background: #f1f4fb; color: #18213a; min-height: 42px; box-shadow: none; border-bottom: 1px solid alpha(#142350,.15); }
+headerbar:backdrop { background: #f1f4fb; }
+.navigation-sidebar, .sidebar { background-color: #e8edf8; }
+popover > contents { background-color: #ffffff; color: #18213a; border-radius: 12px; }
+button { border-radius: 10px; }
+button:not(.flat):not(.suggested-action):not(.destructive-action):not(.image-button) { background: #ffffff; border: 1px solid alpha(#142350,.15); color: #18213a; box-shadow: none; }
+button:not(.flat):not(.suggested-action):not(.destructive-action):hover { background: #e3eafb; }
+headerbar button:not(.suggested-action):not(.destructive-action) { background: transparent; border-color: transparent; }
+headerbar button:not(.suggested-action):not(.destructive-action):hover { background: #e3eafb; }
+.view, textview, textview > text, list, listview, columnview { background-color: #ffffff; color: #18213a; }
+check:checked, radio:checked { background: #3a7bea; border-color: transparent; color: #ffffff; }
+entry, spinbutton { border-radius: 10px; background: #ffffff; color: #18213a; border: 1px solid alpha(#142350,.15); box-shadow: none; }
+button.suggested-action { background: linear-gradient(120deg, #1477c9, #4f5fe0); color: #ffffff; }
+switch:checked { background: #3a7bea; }
+headerbar:not(.header-bar) windowcontrols, headerbar:not(.header-bar) windowcontrols button { min-width: 0; min-height: 0; padding: 0; margin: 0; border: none; border-spacing: 0; opacity: 0; -gtk-icon-size: 0; }
+headerbar:not(.header-bar) windowcontrols button image { min-width: 0; min-height: 0; padding: 0; margin: 0; -gtk-icon-size: 0; }

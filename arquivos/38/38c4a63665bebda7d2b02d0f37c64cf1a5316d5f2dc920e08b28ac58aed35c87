@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Instalar aplicativo Android
+Name[en]=Install Android app
+Name[es]=Instalar aplicación Android
+Exec=kairo-android %f
+Icon=/usr/local/share/kairo/icones/android.png
+NoDisplay=true
+MimeType=application/vnd.android.package-archive;application/x-kairo-android-pacote;

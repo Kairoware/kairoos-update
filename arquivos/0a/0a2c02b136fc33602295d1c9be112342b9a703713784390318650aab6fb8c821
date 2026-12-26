@@ -1,0 +1,13 @@
+#!/bin/sh
+# Deixa os programas Linux mais rápidos. Eles rodam direto no núcleo do Kairo, sem emulação: o que atrasa é o caminho em volta deles.
+# Roda ao instalar a camada e a cada atualização do Kairo OS; repetir não faz mal.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+L=/compat/linux; [ -d $L/var/db/kairo ] || exit 0
+# Escreve o ajuste uma vez no arquivo do sistema, sem mexer no que a pessoa já escolheu, e aplica agora
+ajuste() { grep -q "^$1=" /etc/sysctl.conf 2>/dev/null || { echo "$1=$2" >> /etc/sysctl.conf; sysctl "$1=$2" >/dev/null 2>&1; }; }
+ajuste kern.ipc.shm_allow_removed 1	# navegadores e apps como o Discord passam as imagens pela memória, e não pela conexão com a tela, quando isto está ligado
+ajuste kern.sched.preempt_thresh 224	# clique e janela passam na frente de um cálculo pesado
+# Mapas prontos de bibliotecas e de letras: sem eles, cada programa monta o seu ao abrir
+for l in $L/sbin/ldconfig $L/sbin/ldconfigDisabled; do [ ! -x $l ] || { $l 2>/dev/null; break; }; done
+[ ! -x $L/usr/bin/fc-cache ] || $L/usr/bin/fc-cache -s >/dev/null 2>&1
+exit 0

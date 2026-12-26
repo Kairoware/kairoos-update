@@ -1,0 +1,4 @@
+#!/bin/sh
+# Quem chama o gerenciador de arquivos do XFCE pelo nome recebe o do Kairo
+case "${1:-}" in --daemon|-q|--quit|-V|--version|-h|--help) exit 0 ;; -*) shift ;; esac
+exec kairo-arquivos "$@"

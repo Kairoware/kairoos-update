@@ -1,0 +1,29 @@
+#!/bin/sh
+# Para quem vem do Linux: os comandos do apt, feitos pelo gerenciador de pacotes do Kairo OS (kpm) e, no que só existe no Debian, pela camada Linux
+CAMADA=/usr/local/libexec/kairo-camada-linux; raiz() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+c=${1:-ajuda}; [ $# -eq 0 ] || shift
+for a; do shift; case "$a" in -y|--yes|--assume-yes) export ASSUME_ALWAYS_YES=yes ;; -*) ;; *) set -- "$@" "$a" ;; esac; done
+case "$c" in
+update) exec kpm update ;;
+upgrade|full-upgrade|dist-upgrade) exec kpm upgrade ;;
+install)
+	# O que existe pronto para o Kairo vem dele. O que só existe no Debian vai para o ambiente Linux completo
+	[ $# -gt 0 ] || exec kpm instalar
+	[ -n "$(pkg rquery -U '%n' pkg 2>/dev/null)" ] || kpm update || exit 1
+	n=; s=0
+	for p; do case "$p" in *.deb) kairo linux "$p" || s=1 ;; *) if [ -n "$(pkg rquery -U '%n' "$p" 2>/dev/null)" ]; then n="$n $p"; else
+		printf '%s\n' "$p" | grep -Eqx '[a-z0-9][a-z0-9.+-]+' || { echo "ERRO: nome inválido: $p"; exit 1; }
+		echo "$p não existe pronto para o Kairo. Procurando no Debian..."; if raiz $CAMADA debian "$p"; then echo "Pronto. Está no menu Iniciar, se tiver janela, ou use: kairo-linux $p"; else s=1; fi; fi ;; esac; done
+	[ -z "$n" ] || kpm instalar $n || s=1
+	exit $s ;;
+remove|purge)
+	n=; s=0
+	for p; do if [ "$(head -1 "/compat/linux/var/db/kairo/$(basename "$p").lista" 2>/dev/null)" = @completo ]; then raiz $CAMADA tirar "$p" || s=1; else n="$n $p"; fi; done
+	[ -z "$n" ] || kpm remover $n || s=1
+	exit $s ;;
+search) exec kpm buscar "$@" ;;
+list) exec kpm listar "$@" ;;
+show) exec kpm info "$@" ;;
+autoremove|clean|autoclean) exec kpm limpar ;;
+*) echo "Os comandos do apt funcionam no Kairo OS. O programa vem pronto para o Kairo quando existe; senão, vem do Debian:"; echo; echo "  apt update   apt upgrade   apt install NOME   apt remove NOME   apt search TEXTO   apt list   apt show NOME"; [ "$c" = ajuda ] || exit 1 ;;
+esac

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Kairo Terminal: abas, PowerShell e os outros interpretadores
+exec kairo-python /usr/local/share/kairo/kairo_terminal.py "$@"

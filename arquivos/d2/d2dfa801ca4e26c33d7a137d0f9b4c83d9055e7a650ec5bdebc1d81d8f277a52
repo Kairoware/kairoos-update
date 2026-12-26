@@ -1,0 +1,5 @@
+#!/bin/sh
+# Os atalhos que a Steam cria para cada jogo chamam "steam". O programa com este nome no pacote abre o cliente antigo e fecha a área de trabalho ao terminar:
+# esta pasta vem primeiro no PATH da sessão (kairo-session) e leva ao lançador do Kairo OS
+for a; do case "$a" in steam://*) exec kairo-steam "$a" ;; esac; done
+exec kairo-steam

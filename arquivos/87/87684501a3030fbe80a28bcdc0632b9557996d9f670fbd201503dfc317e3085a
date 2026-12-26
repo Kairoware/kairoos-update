@@ -1,0 +1,294 @@
+"""Calculadora do Kairo: padrão, científica, programador e conversor de medidas, com histórico. Uso: kairo-calculadora [CONTA]
+As contas usam números decimais exatos (0,1 + 0,2 = 0,3), com 40 algarismos."""
+import math
+from decimal import ROUND_HALF_EVEN, Decimal, DivisionByZero, InvalidOperation, Overflow, getcontext
+from kairo_comum import *
+from gi.repository import Pango
+getcontext().prec = 40; getcontext().Emax = 100000; getcontext().Emin = -100000
+PI = Decimal("3.141592653589793238462643383279502884197"); E_ = Decimal(1).exp()
+class Erro(Exception): pass
+# ---------- contas ----------
+FUNCOES = ("asin", "acos", "atan", "sinh", "cosh", "tanh", "sin", "cos", "tan", "log", "ln", "abs", "exp", "cbrt")
+SOBE = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
+def partes(t):
+    """Separa a conta em números, sinais e nomes. Aceita vírgula ou ponto nos decimais e espaço ou ponto nos milhares colados."""
+    t = t.strip().rstrip("=").lower().replace("×", "*").replace("·", "*").replace("÷", "/").replace("−", "-").replace("–", "-").replace("**", "^").replace("sen", "sin").replace("tg", "tan").replace("raiz", "√").replace("sqrt", "√")
+    t = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+", lambda m: "^(" + m[0].translate(SOBE) + ")", t); t = re.sub(r"(?<=\d)[ \u00a0](?=\d{3}(?!\d))", "", t)
+    if re.search(r"\d\.\d{3}(\.\d{3})*,", t) or re.search(r"\d\.\d{3}\.\d{3}", t): t = re.sub(r"(?<=\d)\.(?=\d{3}(?!\d))", "", t)          # 1.234,5
+    elif re.search(r"\d,\d{3}(,\d{3})*\.", t): t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)          # 1,234.5
+    r = []; i = 0
+    for m in re.finditer(r"\s*(?:(\d+(?:[.,]\d*)?(?:e[+-]?\d+)?|[.,]\d+(?:e[+-]?\d+)?)|(" + "|".join(FUNCOES) + r"|mod|ans|pi|π|e)|([-+*/^()%!√]))", t):
+        if m.start() != i: raise Erro("Conta incompleta")
+        i = m.end(); r.append(("n", Decimal(m[1].replace(",", "."))) if m[1] else ("f", m[2]) if m[2] else ("s", m[3]))
+    if t[i:].strip(): raise Erro("Não entendi esta conta")
+    return r
+def calcular(t, graus=True, ans=Decimal(0)):
+    """O valor da conta, em Decimal. % depois de + ou - é porcentagem do que vem antes: 200 + 10% = 220."""
+    ps = partes(t); k = [0]
+    if not ps: raise Erro("")
+    def ver(): return ps[k[0]] if k[0] < len(ps) else (None, None)
+    def pega(): v = ver(); k[0] += 1; return v
+    def soma():
+        a = produto()[0]
+        while ver() in (("s", "+"), ("s", "-")):
+            s = pega()[1]; b, pct = produto(); b = a*b if pct else b; a = a + b if s == "+" else a - b
+        return a
+    def produto():
+        a, pct = sinal()
+        while True:
+            t_, v = ver()
+            if (t_, v) in (("s", "*"), ("s", "/"), ("f", "mod")):
+                pega(); b = sinal()[0]; pct = False
+                if v == "*": a *= b
+                elif b == 0: raise Erro("Não dá para dividir por zero")
+                else: a = a/b if v == "/" else a - b*(a/b).to_integral_value(rounding="ROUND_FLOOR")
+            elif t_ in ("n", "f") or (t_, v) in (("s", "("), ("s", "√")): b = potencia()[0]; a *= b; pct = False          # 2π, 3(4)
+            else: return a, pct
+    def sinal():
+        if ver() == ("s", "-"): pega(); a, p = sinal(); return -a, p
+        if ver() == ("s", "+"): pega(); return sinal()
+        return potencia()
+    def potencia():
+        a, pct = fim()
+        if ver() == ("s", "^"): pega(); b = sinal()[0]; return elevar(a, b), False
+        return a, pct
+    def fim():
+        a = atomo(); pct = False
+        while ver() in (("s", "%"), ("s", "!")):
+            if pega()[1] == "%": a /= 100; pct = True
+            else: a = fatorial(a); pct = False
+        return a, pct
+    def atomo():
+        t_, v = pega()
+        if t_ == "n": return v
+        if (t_, v) == ("s", "("):
+            a = soma()
+            if ver() == ("s", ")"): pega()
+            elif ver() != (None, None): raise Erro("Falta fechar o parêntese")
+            return a
+        if (t_, v) == ("s", "√"):
+            a = potencia()[0]
+            if a < 0: raise Erro("Não há raiz real de número negativo")
+            return a.sqrt()
+        if v in ("pi", "π"): return PI
+        if v == "e": return E_
+        if v == "ans": return ans
+        if t_ == "f" and v != "mod": return funcao(v, potencia()[0], graus)
+        raise Erro("Conta incompleta")
+    try: r = soma()
+    except (InvalidOperation, Overflow, DivisionByZero, OverflowError, ValueError, RecursionError) as e: raise Erro("O resultado é grande demais" if isinstance(e, (Overflow, OverflowError)) else "Resultado indefinido") from e
+    if ver() != (None, None): raise Erro("Conta incompleta")
+    if not r.is_finite(): raise Erro("Resultado indefinido")
+    return r
+def elevar(a, b):
+    if a == 0 and b < 0: raise Erro("Não dá para dividir por zero")
+    if abs(b) > 100000: raise Erro("O resultado é grande demais")
+    if a < 0 and b != b.to_integral_value():
+        raise Erro("Não há resultado real")
+    return a**(int(b) if b == b.to_integral_value() else b)
+def fatorial(a):
+    if a < 0 or a != a.to_integral_value(): raise Erro("Fatorial só de inteiros positivos")
+    if a > 3000: raise Erro("O resultado é grande demais")
+    return +Decimal(math.factorial(int(a)))
+def funcao(f, a, graus):
+    if f == "abs": return abs(a)
+    if f == "exp": return a.exp()
+    if f in ("ln", "log"):
+        if a <= 0: raise Erro("Logaritmo só de número positivo")
+        return a.ln() if f == "ln" else a.log10()
+    if f == "cbrt": r = abs(a)**(Decimal(1)/3); i = r.to_integral_value(); r = i if i**3 == abs(a) else r; return r if a >= 0 else -r
+    if f in ("sin", "cos", "tan"):
+        if graus:          # valores certinhos nos ângulos redondos
+            g = a % 360; g += 360 if g < 0 else 0; s = {0: 0, 30: ".5", 90: 1, 150: ".5", 180: 0, 210: "-.5", 270: -1, 330: "-.5"}
+            if f == "sin" and g in s: return Decimal(s[g])
+            if f == "cos" and (g + 90) % 360 in s: return Decimal(s[(g + 90) % 360])
+            if f == "tan" and g % 180 in (0, 45, 135): return Decimal({0: 0, 45: 1, 135: -1}[int(g % 180)])
+            if f == "tan" and g % 180 == 90: raise Erro("A tangente não existe neste ângulo")
+        return arredondar(getattr(math, f)(math.radians(float(a)) if graus else float(a)))
+    if f in ("asin", "acos") and abs(a) > 1: raise Erro("Só de -1 a 1")
+    r = getattr(math, f)(float(a)); return arredondar(math.degrees(r) if graus and f[0] == "a" else r)
+def arredondar(x): return Decimal(0) if abs(x) < 1e-15 else +Decimal(repr(float(f"{x:.14g}")))
+VIRG = virgula("0.5")[1]; MIL = "." if VIRG == "," else ","
+def bonito(v, casas=16):
+    """O número como a pessoa lê: milhares separados e, quando é grande ou pequeno demais, em potência de dez."""
+    v = +v
+    if v == 0: return "0"
+    if not Decimal("1e-9") <= abs(v) < Decimal("1e16"):
+        m, e = f"{v:.{casas - 1}E}".split("E"); m = m.rstrip("0").rstrip(".") if "." in m else m; return m.replace(".", VIRG) + "e" + str(int(e))
+    d = max(0, casas - max(1, v.adjusted() + 1)); t = f"{v.quantize(Decimal(1).scaleb(-d), rounding=ROUND_HALF_EVEN):f}"; t = t.rstrip("0").rstrip(".") if "." in t else t; i, _, f = t.partition("."); s = "-" if i[0] == "-" else ""; i = i.lstrip("-"); return s + f"{int(i):,}".replace(",", MIL) + (VIRG + f if f else "")
+def cru(v): return bonito(v).replace(MIL, "")
+# ---------- programador ----------
+BASES = {"HEX": 16, "DEC": 10, "OCT": 8, "BIN": 2}
+def inteiros(t, base, bits):
+    """Conta de programador, com inteiros que dão a volta no tamanho escolhido."""
+    t = t.upper().replace("×", "*").replace("÷", "/").replace("−", "-"); dig = "0123456789ABCDEF"[:base]; ps = []; i = 0
+    for m in re.finditer(r"\s*(?:(AND|OR|XOR|NOT|MOD|<<|>>|[-+*/()&|^~%])|([" + dig + "]+))", t):
+        if m.start() != i: raise Erro("Conta incompleta")
+        i = m.end(); ps.append({"AND": "&", "OR": "|", "XOR": "^", "NOT": "~", "MOD": "%"}.get(m[1], m[1]) if m[1] else int(m[2], base))
+    if t[i:].strip() or not ps: raise Erro("Conta incompleta" if t.strip() else "")
+    k = [0]; ver = lambda: ps[k[0]] if k[0] < len(ps) else None; volta = lambda v: (v + (1 << bits - 1)) % (1 << bits) - (1 << bits - 1)
+    def nivel(n):
+        ops = (("|",), ("^",), ("&",), ("<<", ">>"), ("+", "-"), ("*", "/", "%"))
+        if n == len(ops): return um()
+        a = nivel(n + 1)
+        while ver() in ops[n]:
+            o = ps[k[0]]; k[0] += 1; b = nivel(n + 1)
+            if o in "/%" and b == 0: raise Erro("Não dá para dividir por zero")
+            if o in ("<<", ">>") and not 0 <= b < bits: raise Erro("Deslocamento inválido")
+            a = volta({"|": lambda: a | b, "^": lambda: a ^ b, "&": lambda: a & b, "<<": lambda: a << b, ">>": lambda: a >> b, "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a*b, "/": lambda: abs(a)//abs(b)*(1 if (a < 0) == (b < 0) else -1), "%": lambda: int(math.copysign(abs(a) % abs(b), a))}[o]())
+        return a
+    def um():
+        v = ver(); k[0] += 1
+        if v == "-": return volta(-um())
+        if v == "~": return volta(~um())
+        if v == "(":
+            a = nivel(0)
+            if ver() not in (")", None): raise Erro("Falta fechar o parêntese")
+            k[0] += 1; return a
+        if not isinstance(v, int): raise Erro("Conta incompleta")
+        return volta(v)
+    r = nivel(0)
+    if ver() is not None: raise Erro("Conta incompleta")
+    return r
+def na_base(v, base, bits):
+    if base == 10: return str(v)
+    t = {16: "X", 8: "o", 2: "b"}[base]; s = f"{v % (1 << bits):{t}}"; n = {16: 4, 8: 3, 2: 4}[base]; s = s.zfill(-(-len(s)//n)*n) if base == 2 else s; return " ".join(s[max(0, i - n):i] for i in range(len(s) % n or n, len(s) + 1, n))
+# ---------- medidas: quanto vale cada uma na unidade de referência ----------
+MEDIDAS = {"Comprimento": [("Quilômetro (km)", "1000"), ("Metro (m)", "1"), ("Centímetro (cm)", ".01"), ("Milímetro (mm)", ".001"), ("Milha (mi)", "1609.344"), ("Jarda (yd)", ".9144"), ("Pé (ft)", ".3048"), ("Polegada (in)", ".0254"), ("Milha náutica", "1852"), ("Légua brasileira", "6600")],
+           "Peso": [("Tonelada (t)", "1000"), ("Quilo (kg)", "1"), ("Grama (g)", ".001"), ("Miligrama (mg)", ".000001"), ("Arroba (15 kg)", "15"), ("Libra (lb)", ".45359237"), ("Onça (oz)", ".028349523125")], "Temperatura": [("Celsius (°C)", "C"), ("Fahrenheit (°F)", "F"), ("Kelvin (K)", "K")],
+           "Área": [("Quilômetro quadrado (km²)", "1000000"), ("Hectare (ha)", "10000"), ("Metro quadrado (m²)", "1"), ("Centímetro quadrado (cm²)", ".0001"), ("Alqueire do Norte", "27225"), ("Alqueire paulista", "24200"), ("Alqueire mineiro e goiano", "48400"), ("Acre", "4046.8564224"), ("Pé quadrado (ft²)", ".09290304")],
+           "Volume": [("Metro cúbico (m³)", "1000"), ("Litro (L)", "1"), ("Mililitro (mL)", ".001"), ("Galão americano", "3.785411784"), ("Xícara (240 mL)", ".24"), ("Colher de sopa (15 mL)", ".015"), ("Colher de chá (5 mL)", ".005"), ("Onça líquida americana", ".0295735295625")],
+           "Velocidade": [("Quilômetro por hora (km/h)", "1"), ("Metro por segundo (m/s)", "3.6"), ("Milha por hora (mph)", "1.609344"), ("Nó", "1.852")], "Tempo": [("Semana", "604800"), ("Dia", "86400"), ("Hora", "3600"), ("Minuto", "60"), ("Segundo", "1"), ("Milissegundo", ".001"), ("Ano (365,25 dias)", "31557600")],
+           "Dados": [("Byte (B)", "1"), ("Kilobyte (KB)", "1000"), ("Megabyte (MB)", "1000000"), ("Gigabyte (GB)", "1000000000"), ("Terabyte (TB)", "1000000000000"), ("Kibibyte (KiB)", "1024"), ("Mebibyte (MiB)", "1048576"), ("Gibibyte (GiB)", "1073741824"), ("Tebibyte (TiB)", "1099511627776"), ("Megabit (Mb)", "125000")],
+           "Energia": [("Quilowatt-hora (kWh)", "3600000"), ("Joule (J)", "1"), ("Quilojoule (kJ)", "1000"), ("Caloria (cal)", "4.184"), ("Quilocaloria (kcal)", "4184"), ("BTU", "1055.05585262")], "Pressão": [("Bar", "100000"), ("PSI", "6894.757293168"), ("Atmosfera (atm)", "101325"), ("Pascal (Pa)", "1"), ("Milímetro de mercúrio (mmHg)", "133.322387415")]}
+def converter(v, de, para):
+    if de in "CFK" and para in "CFK":
+        c = v if de == "C" else (v - 32)*5/9 if de == "F" else v - Decimal("273.15"); return c if para == "C" else c*9/5 + 32 if para == "F" else c + Decimal("273.15")
+    return v*Decimal(de)/Decimal(para)
+# ---------- janela ----------
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+class Calculadora(Gtk.Window):
+    MODOS = (("padrao", "Padrão"), ("cientifica", "Científica"), ("programador", "Programador"), ("medidas", "Medidas"))
+    def __init__(self, conta=""):
+        super().__init__(title="Calculadora"); vidrar(self); classe(self, "calculadora"); self.set_icon_from_file(os.path.join(AQUI, "icones", "calculadora.png")); c = ler_config()["calculadora"]; c = c if isinstance(c, dict) else {}; self.modo = c.get("modo") if c.get("modo") in dict(self.MODOS) else "padrao"; self.graus = c.get("graus") is not False; self.bits = c.get("bits") if c.get("bits") in (8, 16, 32, 64) else 64; self.base = "DEC"; self.hist = [h for h in c.get("hist", []) if isinstance(h, list) and len(h) == 2][-60:]; self.ans = Decimal(0); self.mem = Decimal(0); self.pronto = False
+        h = Gtk.Box(); self.add(h); v = Gtk.Box(orientation=1, spacing=px(10), margin=px(14)); h.pack_start(v, True, True, 0); topo = Gtk.Box(spacing=px(4)); v.pack_start(topo, False, False, 0); self.bm = {}
+        for k, n in self.MODOS: b = classe(Gtk.Button(label=n), "modo"); b.set_can_focus(False); b.connect("clicked", lambda _, k=k: self.ir(k)); topo.pack_start(b, False, False, 0); self.bm[k] = b
+        b = classe(Gtk.Button(tooltip_text="Histórico (Ctrl+H)"), "redondo", "mini"); b.add(imagem(["document-open-recent-symbolic"], 15)); b.set_can_focus(False); b.connect("clicked", lambda *_: self.historico()); topo.pack_end(b, False, False, 0)
+        q = classe(Gtk.Box(orientation=1, spacing=px(2)), "visor"); v.pack_start(q, False, False, 0); self.v_visor = q; self.e = classe(Gtk.Entry(xalign=1, has_frame=False, max_length=400), "conta"); self.e.connect("changed", lambda *_: self.previa()); self.e.connect("activate", lambda *_: self.igual()); self.e.connect("paste-clipboard", lambda *_: GLib.idle_add(self.previa)); q.add(self.e); self.r = classe(Gtk.Label(xalign=1, selectable=True, ellipsize=Pango.EllipsizeMode.START), "resultado"); self.r.set_can_focus(False); q.add(self.r)
+        self.meio = Gtk.Box(orientation=1, spacing=px(8)); v.pack_start(self.meio, True, True, 0); self.rh = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT, transition_duration=140, reveal_child=c.get("aberto") is True); h.pack_end(self.rh, False, False, 0); x = classe(Gtk.Box(orientation=1, spacing=px(8)), "lado"); x.set_size_request(px(230), -1); self.rh.add(x); cab = Gtk.Box(margin=px(12)); x.pack_start(cab, False, False, 0); cab.pack_start(rot("Histórico", "nome"), True, True, 0); b = classe(Gtk.Button(tooltip_text="Limpar o histórico"), "redondo", "mini"); b.add(imagem(["user-trash-symbolic"], 14)); b.connect("clicked", lambda *_: (self.hist.clear(), self.encher(), self.guardar())); cab.pack_end(b, False, False, 0)
+        s = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); x.pack_start(s, True, True, 0); self.lh = Gtk.Box(orientation=1, spacing=px(2), margin=px(8)); s.add(self.lh); self.connect("key-press-event", self.tecla); self.connect("destroy", Gtk.main_quit); self.encher(); self.show_all(); self.ir(self.modo); self.e.set_text(conta); self.e.set_position(-1)
+    def guardar(self): gravar_config(calculadora={"modo": self.modo, "graus": self.graus, "bits": self.bits, "aberto": self.rh.get_reveal_child(), "hist": self.hist[-60:]})
+    def ir(self, k):
+        self.modo = k; [(b.get_style_context().add_class if n == k else b.get_style_context().remove_class)("atual") for n, b in self.bm.items()]; [w.destroy() for w in self.meio.get_children()]; self.v_visor.set_visible(k != "medidas"); self.e.set_text(""); {"padrao": self.padrao, "cientifica": self.cientifica, "programador": self.programador, "medidas": self.medidas}[k](); self.meio.show_all(); self.resize(px({"padrao": 360, "medidas": 400}.get(k, 470)) + (px(230) if self.rh.get_reveal_child() else 0), px(560)); GLib.timeout_add(180, self.caber); self.guardar(); k != "medidas" and self.e.grab_focus_without_selecting(); self.previa()
+    def caber(self):
+        """Um modo mais alto não pode esconder os botões atrás da barra."""
+        if not self.get_realized(): return False
+        a = self.get_display().get_monitor_at_window(self.get_window()).get_workarea(); x, y = self.get_position(); w, h = self.get_size(); fim = a.y + a.height - px(34)
+        if y + h > fim: self.move(x, max(a.y, fim - h))
+        return False
+    # --- teclas na tela ---
+    def teclado(self, linhas, larg):
+        g = Gtk.Grid(column_spacing=px(6), row_spacing=px(6), column_homogeneous=True, row_homogeneous=True, vexpand=True); self.meio.pack_start(g, True, True, 0); self.bt = {}
+        for y, l in enumerate(linhas):
+            x = 0
+            for t in l:
+                t, larg_ = t if isinstance(t, tuple) else (t, 1); b = classe(Gtk.Button(label=Cru(t)), "tecla", "igual" if t == "=" else "sinal" if t in "÷×−+" else "num" if t in "0123456789" or t in (VIRG, "±") else "funcao"); b.set_can_focus(False); b.connect("clicked", lambda _, t=t: self.apertar(t)); g.attach(b, x, y, larg_, 1); x += larg_; self.bt[t] = b
+    def padrao(self): self.teclado([["C", "( )", "%", "÷"], ["7", "8", "9", "×"], ["4", "5", "6", "−"], ["1", "2", "3", "+"], ["⌫", "0", VIRG, "="]], 4)
+    def cientifica(self): self.teclado([["Graus" if self.graus else "Rad", "x²", "xʸ", "√", "C", "⌫"], ["sin", "cos", "tan", "(", ")", "÷"], ["asin", "7", "8", "9", "%", "×"], ["acos", "4", "5", "6", "n!", "−"], ["atan", "1", "2", "3", "ln", "+"], ["π", "e", "0", VIRG, "log", "="], ["∛", "1/x", "|x|", "MR", "M+", "MC"]], 6)
+    def programador(self):
+        g = Gtk.Grid(column_spacing=px(6), row_spacing=px(4)); self.meio.pack_start(g, False, False, 0); self.vb = {}
+        for y, b in enumerate(BASES): x = classe(Gtk.Button(), "base", *(["atual"] if b == self.base else [])); x.set_can_focus(False); h = Gtk.Box(spacing=px(12)); x.add(h); h.pack_start(rot(Cru(b), "suave", width_chars=4), False, False, 0); l = rot("0", ellipsize=Pango.EllipsizeMode.START, max_width_chars=1, hexpand=True, x=1); h.pack_start(l, True, True, 0); x.connect("clicked", lambda _, b=b: self.por_base(b)); g.attach(x, 0, y, 1, 1); x.set_hexpand(True); self.vb[b] = l, x
+        self.teclado([[f"{self.bits} bits", "AND", "OR", "XOR", "NOT", "⌫"], ["A", "B", "<<", ">>", "MOD", "C"], ["C ", "D", "7", "8", "9", "÷"], ["E", "F", "4", "5", "6", "×"], ["(", ")", "1", "2", "3", "−"], [("0", 2), "00", "+", ("=", 2)]], 6); self.ligar_digitos()
+    def ligar_digitos(self): n = BASES[self.base]; [b.set_sensitive(int(t.strip(), 16) < n) for t, b in self.bt.items() if re.fullmatch(r"[0-9ABDEF]|C |00", t)]
+    def por_base(self, b):
+        try: v = inteiros(self.e.get_text(), BASES[self.base], self.bits)
+        except Erro: v = None
+        self.base = b; [(x.get_style_context().add_class if n == b else x.get_style_context().remove_class)("atual") for n, (_, x) in self.vb.items()]; self.ligar_digitos(); self.e.set_text(na_base(v, BASES[b], self.bits).replace(" ", "") if v is not None else ""); self.e.set_position(-1)
+    def apertar(self, t):
+        e = self.e; T_ = {"÷": "÷", "×": "×", "−": "−", "x²": "²", "xʸ": "^", "n!": "!", "∛": "cbrt(", "|x|": "abs("}
+        if t == "=": self.igual()
+        elif t == "C": e.set_text("")
+        elif t == "⌫": self.apagar()
+        elif t in ("Graus", "Rad"): self.graus = not self.graus; self.bt[t].set_label("Graus" if self.graus else "Rad"); self.guardar(); self.previa()
+        elif t.endswith(" bits"): self.bits = {64: 32, 32: 16, 16: 8, 8: 64}[self.bits]; self.bt[t].set_label(f"{self.bits} bits"); self.guardar(); self.previa()
+        elif t == "( )": a = e.get_text()[:e.get_position()]; self.escrever(")" if a.count("(") > a.count(")") and a[-1:] not in "(+−×÷^" else "(")
+        elif t in ("M+", "MR", "MC"):
+            if t == "MR": self.escrever(cru(self.mem))
+            elif t == "MC": self.mem = Decimal(0)
+            else:
+                try: self.mem += calcular(e.get_text(), self.graus, self.ans)
+                except Erro: pass
+        elif t == "1/x": self.igual(); e.set_text("1÷(" + e.get_text() + ")") if e.get_text() else None; self.igual()
+        elif t in FUNCOES: self.escrever(t + "(")
+        elif t in ("AND", "OR", "XOR", "MOD", "NOT"): self.escrever(f" {t} ")
+        elif t in ("<<", ">>"): self.escrever(f" {t} ")
+        else: self.escrever(T_.get(t, t.strip()))
+    def escrever(self, t):
+        e = self.e; e.has_focus() or e.grab_focus_without_selecting()
+        if self.pronto: self.pronto = False; (re.match(r"[\w(√π.,]", t) and not re.fullmatch(r" (AND|OR|XOR|MOD) ", t)) and e.set_text("")          # depois do =, um número começa outra conta; um sinal continua
+        if e.get_selection_bounds(): e.delete_selection()
+        p = e.get_position(); e.insert_text(t, p); e.set_position(p + len(t))
+    def apagar(self):
+        e = self.e
+        if e.get_selection_bounds(): e.delete_selection(); return
+        p = e.get_position(); a = e.get_text()[:p]; m = re.search(r"(?:" + "|".join(FUNCOES) + r")\($| (?:AND|OR|XOR|MOD|NOT|<<|>>) $", a); p and e.delete_text(p - (len(m[0]) if m else 1), p)
+    def valor(self):
+        t = self.e.get_text(); return inteiros(t, BASES[self.base], self.bits) if self.modo == "programador" else calcular(t, self.graus, self.ans)
+    def previa(self):
+        if self.modo == "medidas" or not hasattr(self, "r"): return False
+        t = self.e.get_text().strip(); c = self.r.get_style_context(); c.remove_class("erro"); v = None
+        try: v = self.valor(); self.r.set_text(Cru("" if self.pronto else na_base(v, BASES[self.base], self.bits) if self.modo == "programador" else bonito(v)) if v is not None and (self.modo == "programador" or not re.fullmatch(r"-?[\d.,]+", t)) else "")
+        except Erro: self.r.set_text("")
+        if self.modo == "programador" and hasattr(self, "vb"): [l.set_text(Cru(na_base(v or 0, BASES[b], self.bits))) for b, (l, _) in self.vb.items()]
+        return False
+    def igual(self):
+        t = self.e.get_text().strip()
+        if not t: return
+        try: v = self.valor()
+        except Erro as x: x = str(x); self.r.set_text(x or ""); classe(self.r, "erro"); return
+        prog = self.modo == "programador"; res = na_base(v, BASES[self.base], self.bits).replace(" ", "") if prog else cru(v)
+        if t.replace(MIL, "") != res and (not self.hist or self.hist[-1] != [t, res]): self.hist.append([t, res]); self.encher(); self.guardar()
+        self.ans = Decimal(v) if prog else v; self.pronto = True; self.e.set_text(res); self.e.set_position(-1); self.r.set_text(Cru(t + " ="))
+    # --- histórico ---
+    def historico(self): a = not self.rh.get_reveal_child(); self.rh.set_reveal_child(a); w, h = self.get_size(); self.resize(w + (px(230) if a else -px(230)), h); self.guardar()
+    def encher(self):
+        [w.destroy() for w in self.lh.get_children()]
+        if not self.hist: self.lh.add(rot("As contas aparecem aqui.", "suave"))
+        for t, r in reversed(self.hist): b = classe(Gtk.Button(tooltip_text="Usar este resultado"), "linha"); v = Gtk.Box(orientation=1); b.add(v); v.add(rot(Cru(t), "suave", x=1, ellipsize=Pango.EllipsizeMode.START, max_width_chars=1, hexpand=True)); v.add(rot(Cru(r), "nome", x=1, ellipsize=Pango.EllipsizeMode.START, max_width_chars=1, hexpand=True)); b.connect("clicked", lambda _, r=r: self.modo != "medidas" and self.escrever(r)); self.lh.add(b)
+        self.lh.show_all()
+    # --- medidas ---
+    def medidas(self):
+        self.cg = Gtk.ComboBoxText(); [self.cg.append(k, T(k)) for k in MEDIDAS]; self.cg.set_active(0); self.meio.pack_start(self.cg, False, False, 0); self.lados = []; self.mexe = False
+        for i in range(2):
+            c = classe(Gtk.Box(orientation=1, spacing=px(8)), "visor"); e = classe(Gtk.Entry(xalign=1, has_frame=False), "conta"); u = Gtk.ComboBoxText(); c.add(e); c.add(u); self.meio.pack_start(c, False, False, 0); self.lados.append((e, u)); e.connect("changed", lambda _, i=i: self.passar(i)); u.connect("changed", lambda _, i=i: self.passar(0))
+        self.todas = Gtk.Grid(column_spacing=px(16), row_spacing=px(5), margin=px(6)); r = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); r.add(self.todas); self.meio.pack_start(r, True, True, 0); self.cg.connect("changed", lambda *_: self.grupo()); self.grupo(); self.lados[0][0].grab_focus()
+    def grupo(self):
+        self.mexe = True; us = MEDIDAS[self.cg.get_active_id()]
+        for i, (e, u) in enumerate(self.lados): u.remove_all(); [u.append(str(k), T(n)) for k, (n, _) in enumerate(us)]; u.set_active(i)
+        self.lados[0][0].set_text("1"); self.mexe = False; self.passar(0)
+    def passar(self, i):
+        if self.mexe: return
+        self.mexe = True; us = MEDIDAS[self.cg.get_active_id()]; (a, ua), (b, ub) = self.lados[i], self.lados[1 - i]; [w.destroy() for w in self.todas.get_children()]
+        try:
+            v = calcular(a.get_text()); de = us[ua.get_active()][1]; b.set_text(bonito(converter(v, de, us[ub.get_active()][1]), 10))
+            for y, (n, k) in enumerate(us): self.todas.attach(rot(n, "suave"), 0, y, 1, 1); self.todas.attach(rot(Cru(bonito(converter(v, de, k), 10)), x=1, hexpand=True, selectable=True), 1, y, 1, 1)
+            self.todas.show_all()
+        except (Erro, InvalidOperation): b.set_text("")
+        self.mexe = False
+    def tecla(self, _, e):
+        n = Gdk.keyval_name(e.keyval); C = e.state & Gdk.ModifierType.CONTROL_MASK
+        if C and n in ("h", "H"): self.historico(); return True
+        if C and n in ("1", "2", "3", "4"): self.ir(self.MODOS[int(n) - 1][0]); return True
+        if self.modo == "medidas" or C: return False
+        if n == "Escape": self.e.set_text(""); return True
+        if n in ("equal", "Return", "KP_Enter"): self.igual(); return True
+        if n == "BackSpace": self.pronto = False; self.apagar(); return True
+        t = {"asterisk": "×", "KP_Multiply": "×", "slash": "÷", "KP_Divide": "÷", "minus": "−", "KP_Subtract": "−", "KP_Decimal": VIRG, "KP_Separator": VIRG, "KP_Add": "+"}.get(n) or (e.string if e.string and e.string.isprintable() else "")
+        if self.modo == "programador": t = {"&": " AND ", "|": " OR ", "^": " XOR ", "~": " NOT ", "%": " MOD "}.get(t, t.upper())
+        if not t or not self.e.get_visible(): return False
+        if self.modo == "programador" and self.base != "HEX" and t in "ABCDEF": self.por_base("HEX")          # uma letra só existe em hexadecimal
+        self.escrever(t); return True
+def main():
+    GLib.set_prgname("kairo-calculadora"); estilo(); Calculadora(" ".join(sys.argv[1:]))
+    import signal; GLib.unix_signal_add(0, signal.SIGHUP, lambda: estilo() or True); Gtk.main()
+if __name__ == "__main__": main()

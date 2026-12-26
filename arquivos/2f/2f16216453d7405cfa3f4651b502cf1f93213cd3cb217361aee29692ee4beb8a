@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Kairo App Store: a loja de programas do Kairo OS. A interface roda como usuário; só o motor usa a senha de administrador."""
+import datetime, hashlib, math, signal, threading, time, unicodedata, urllib.parse
+from kairo_comum import *
+from gi.repository import Pango
+import kairo_pacotes as fora          # Flathub e Snap Store
+import kairo_web as web          # sites que abrem como programas
+from kairo_programas import DELICADO          # peças que só entram em Atualizar tudo
+
+MOTOR = os.environ.get("KAIRO_LOJA_MOTOR", "/usr/local/libexec/kairo-loja-motor")
+STEAM = "linux-steam-utils"; SEMPRE = {STEAM, "linux-chrome", "chromium"}      # aparecem mesmo quando o servidor está sem eles
+def proton():
+    """Endereço do Proton que combina com o wine-proton instalado; versões diferentes não funcionam juntas."""
+    v = re.search(r"wine-(\d+)", saida("/usr/local/wine-proton/bin/wine", "--version", prazo=15) or saida("/usr/local/wine-proton/bin/wine64", "--version", prazo=15))
+    return "steam://install/" + {"9": "2805730", "10": "3658110"}.get(v[1] if v else "", "4628710")
+DESTAQUES = ["linux-chrome", "web:youtube", "web:instagram", STEAM, "web:chatgpt", "web:docs", "libreoffice", "web:onedrive", "gimp", "vlc", "telegram-desktop", "supertuxkart", "vscode", "krita", "obs-studio"]
+NATIVOS = {"org.prismlauncher.PrismLauncher"}      # o mesmo programa já aparece antes, na versão do Kairo
+REG_LINUX = "/compat/linux/var/db/kairo"
+IA = "Inteligência artificial"
+SOCIAL = "Redes sociais"
+ICONES = {SOCIAL: "social", IA: "ia", "Internet": "internet", "Escritório": "escritorio", "Imagem e design": "imagem", "Som e vídeo": "video", "Jogos": "jogos", "Educação": "educacao", "Programação": "programacao", "Ferramentas": "ferramentas"}
+DROID = os.path.join(AQUI, "icones", "android.png")
+DROID_LIVRES = [("com.darkempire78.opencalculator", "OpenCalc", "Calculadora simples e completa", ""), ("org.schabi.newpipe", "NewPipe", "Vídeos e músicas da web, sem anúncios", ""), ("com.kunzisoft.keepass.libre", "KeePassDX", "Guarda suas senhas com segurança", "keepass"),
+                ("de.tobiasbielefeld.solitaire", "Simple Solitaire", "Vários jogos de paciência", ""), ("InfinityLoop1309.NewPipeEnhanced", "PipePipe", "Outro tocador de vídeos da web", ""), ("org.billthefarmer.siggen", "Signal Generator", "Gera sons para testar as caixas", "")]
+DROID_PLAY = [("com.whatsapp", "WhatsApp", "Conversas e chamadas", "whatsapp"), ("com.instagram.android", "Instagram", "Fotos, stories e reels", "instagram"), ("org.telegram.messenger", "Telegram", "Mensagens e grupos", "telegram"), ("com.spotify.music", "Spotify", "Músicas e podcasts", "spotify"),
+              ("com.facebook.katana", "Facebook", "Amigos, grupos e páginas", "facebook"), ("com.reddit.frontpage", "Reddit", "Comunidades sobre todos os assuntos", "reddit"), ("com.google.android.youtube", "YouTube", "Vídeos e canais. Usa os serviços do Google", "youtube"), ("com.google.android.apps.maps", "Google Maps", "Mapas e rotas. Usa os serviços do Google", "google-maps"), ("com.google.android.apps.translate", "Google Tradutor", "Traduz textos e conversas", "google-translate")]
+VELHOS = {"descobrir": "go-home", "social": "system-users", "ia": "applications-science", "compat": "preferences-desktop-apps", "sobre": "dialog-information", "instalados": "emblem-default", "atualizacoes": "system-software-update", "pacote": "package-x-generic",
+          "internet": "applications-internet", "escritorio": "applications-office", "imagem": "applications-graphics", "video": "applications-multimedia", "jogos": "applications-games", "educacao": "applications-education", "programacao": "applications-development", "ferramentas": "applications-utilities"}
+COR = {"internet": 0, "social": 2, "ia": 1, "escritorio": 4, "imagem": 8, "video": 7, "jogos": 3, "educacao": 5, "programacao": 6, "ferramentas": 9}          # cor do cartão de cada categoria (kairo.css)
+def icone(n, tam): return imagem(["kairo-loja-" + n, VELHOS[n]], tam)          # desenhos do Kairo (kairo_icones.py); os comuns, se o tema for outro
+def simples(t): return "".join(c for c in unicodedata.normalize("NFD", t.casefold()) if not unicodedata.combining(c))
+def icone_app(a, tam):
+    img = imagem([a.icone, "package-x-generic"], tam)
+    if a.pacote.startswith("web:"): web.buscar_icone(a.pacote[4:], lambda: img.get_parent() and img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(a.icone, tam, tam)))
+    return img
+def rot(t, *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+def tamanho(b):
+    for u in ("B", "KB", "MB", "GB"):
+        if b < 1000 or u == "GB": return f"{b:.0f} {u}" if u in ("B", "KB") or b >= 100 else virgula(f"{b:.1f} {u}")
+        b /= 1000
+
+LOJAS = {"flatpak": "Flathub", "snap": "Snap Store"}
+class Fora:
+    """Programa de outra loja. O pacote leva o tipo junto: flatpak:org.gnome.Calculator."""
+    def __init__(self, tipo, ident, nome, desc="", icone=""): self.tipo, self.id, self.nome, self.desc, self.url, self.pacote, self.cat = tipo, ident, nome, desc, icone, f"{tipo}:{ident}", ""
+def icone_da_web(img, url, tam):
+    """Baixa o ícone uma vez e guarda. Enquanto isso, fica o ícone comum."""
+    if not url.startswith("https://"): return
+    p = os.path.join(GLib.get_user_cache_dir(), "kairo-icones", hashlib.sha256(url.encode()).hexdigest()); por = lambda: img.get_parent() and img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_size(p, tam, tam))
+    def fio():
+        try:
+            if not os.path.exists(p):
+                b = fora.pedir(url, prazo=15).read(3 << 20); os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p + ".novo", "wb") as f: f.write(b)
+                os.replace(p + ".novo", p)
+        except (OSError, fora.Falha): return
+        def x():
+            try: por()
+            except GLib.Error: pass
+            return False
+        GLib.idle_add(x)
+    threading.Thread(target=fio, daemon=True).start()
+
+# As descrições dos programas do servidor são em inglês: quem procura em português ou espanhol também acha
+SENTIDO = {"corrida": "racing", "carreras": "racing", "carro": "car", "coche": "car", "tiro": "shooter", "disparos": "shooter", "xadrez": "chess", "ajedrez": "chess", "estrategia": "strategy", "quebra-cabeca": "puzzle", "rompecabezas": "puzzle", "plataforma": "platform", "cartas": "card", "damas": "checkers", "futebol": "soccer", "futbol": "soccer", "aviao": "flight", "avion": "flight", "nave": "space", "espaco": "space", "espacio": "space",
+           "aventura": "adventure", "guerra": "war", "tanque": "tank", "cidade": "city", "ciudad": "city", "trem": "train", "tren": "train", "luta": "fighting", "lucha": "fighting", "cobra": "snake", "blocos": "block", "bloques": "block", "jogo": "game", "juego": "game", "emulador": "emulator", "musica": "music", "foto": "photo", "desenho": "drawing", "dibujo": "drawing", "calculadora": "calculator", "planilha": "spreadsheet", "relogio": "clock", "reloj": "clock", "navegador": "browser", "mapa": "map", "camera": "camera", "gravador": "recorder"}
+PARTE = re.compile(r"(py\d+-|p5-|rubygem-|hs-|php\d+-|lib|linux-|R-cran|kodi-addon|gimp-.*-plugin|.*-(data|doc|docs|server|music|sounds|scenarios|devel|shared|common|levels|maps|dedicated)$)")          # peças de programas, que ninguém procura
+junto = lambda t: re.sub(r"[^a-z0-9]", "", simples(t))
+MESMO = {"minecraft": "prismlauncher", "minecraftlauncher": "prismlauncher", "legacylauncher": "prismlauncher", "obsstudio": "obs-studio", "retroarch": "RetroArch", "supertux": "supertux2", "telegram": "telegram-desktop"}          # nomes diferentes, mesmo uso
+def dia(t, hora=False):
+    """Hoje, ontem ou a data."""
+    d = time.localtime(t); q = (datetime.date.today() - datetime.date(*d[:3])).days; h = time.strftime("%H:%M", d)
+    if hora: return f"hoje às {h}" if q == 0 else f"ontem às {h}" if q == 1 else time.strftime("%d/%m/%Y", d)
+    return "Hoje" if q == 0 else "Ontem" if q == 1 else f"Há {q} dias"
+class Disco(Gtk.DrawingArea):
+    """O desenho redondo da página de atualizações: procurando, em dia, com novidades ou andando (0 a 1)."""
+    def __init__(self, est):
+        super().__init__(valign=Gtk.Align.CENTER); self.est, self.f, self.g = est, 0, 0; self.set_size_request(px(104), px(104)); self.connect("draw", self.pintar)
+        if est in ("busca", "anda"): t = GLib.timeout_add(40, self.girar); self.connect("destroy", lambda *_: GLib.source_remove(t))
+    def girar(self): self.g += .11; self.get_mapped() and self.queue_draw(); return True
+    def pintar(self, _, c):
+        l = self.get_allocated_width() / 104; c.scale(l, l); c.translate(52, 52); c.set_line_cap(1); c.set_line_join(1)
+        c.set_source_rgba(1, 1, 1, .13); c.arc(0, 0, 50, 0, 7); c.fill(); c.set_source_rgba(1, 1, 1, .16); c.arc(0, 0, 38, 0, 7); c.fill(); c.set_line_width(5)
+        if self.est in ("busca", "anda"):
+            c.set_source_rgba(1, 1, 1, .22); c.arc(0, 0, 44, 0, 7); c.stroke(); c.set_source_rgb(1, 1, 1); de = self.g if self.est == "busca" or self.f <= 0 else -math.pi/2; c.arc(0, 0, 44, de, de + (1.6 if self.est == "busca" or self.f <= 0 else 2*math.pi*self.f)); c.stroke()
+        c.set_source_rgb(1, 1, 1); c.set_line_width(6)
+        if self.est == "ok": c.move_to(-16, 1); c.line_to(-5, 13); c.line_to(17, -11); c.stroke()
+        elif self.est == "duvida": c.move_to(0, -17); c.line_to(0, 4); c.stroke(); c.arc(0, 17, 3.6, 0, 7); c.fill()
+        elif self.est == "busca": c.arc(-3, -3, 12, 0, 7); c.stroke(); c.move_to(6, 6); c.line_to(16, 16); c.stroke()
+        else:
+            y = 3 * math.sin(self.g * 1.4) if self.est == "anda" else 0; c.move_to(0, -18 + y); c.line_to(0, 7 + y); c.move_to(-10, -2 + y); c.line_to(0, 8 + y); c.line_to(10, -2 + y); c.stroke(); c.move_to(-15, 19); c.line_to(15, 19); c.stroke()
+
+class App:
+    def __init__(self, nome, pacote, icone, desc, cat=""): self.nome, self.pacote, self.icone, self.desc, self.cat = nome, pacote, icone, desc, cat
+
+class Loja(Gtk.Window):
+    def __init__(self, busca="", pagina=None, deb=None):
+        super().__init__(title="Kairo App Store"); self.set_default_size(px(1120), px(720)); vidrar(self); self.set_position(Gtk.WindowPosition.CENTER); self.set_icon_from_file(os.path.join(AQUI, "icones", "loja.png"))
+        self.instalados, self.repo, self.fila, self.agora, self.senha_ok, self.pagina, self.fora_nomes, self.achados = set(), {}, [], None, False, ("inicio", None), {}, (None, []); self.pronto = False; self.achado, self.vendo, self.disco, self.atual_bar = None, False, None, None
+        with open(os.path.join(AQUI, "catalogo.json"), encoding="utf-8") as f: self.cat = [(c, [App(*a, c) for a in l]) for c, l in json.load(f)]
+        for c, l in self.cat:          # apps da web entram no meio dos outros, um sim, um não
+            nativos = len(l)
+            for n, a in enumerate(App(d[0], "web:" + i, web.icone(i), d[2], c) for i, d in web.LISTA.items() if d[5] == c): l.insert(min(2*n + 1, len(l)) if nativos > 2 else n, a)
+        self.apps = {a.pacote: a for _, l in self.cat for a in l}
+        v = Gtk.Box(orientation=1); self.add(v); h = Gtk.Box(); v.pack_start(h, True, True, 0)
+        lado = classe(Gtk.Box(orientation=1, spacing=2), "lado", "loja"); lado.set_size_request(224, -1); h.pack_start(lado, False, False, 0)
+        m = classe(Gtk.Box(spacing=10), "marca"); m.pack_start(imagem(os.path.join(AQUI, "icones", "loja.png"), 34), False, False, 0); mt = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); m.pack_start(mt, True, True, 0)
+        mt.add(rot("Kairo", "suave")); mt.add(rot("App Store", "nome")); lado.pack_start(m, False, False, 0)
+        self.busca = Gtk.SearchEntry(placeholder_text="Pesquisar", margin_bottom=10); lado.pack_start(self.busca, False, False, 0); self.busca.connect("search-changed", self.pesquisar)
+        rn = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); lado.pack_start(rn, True, True, 0); lst = Gtk.Box(orientation=1, spacing=2); rn.add(lst); self.nav = {}
+        def item(chave, nome, ic, fim=False):
+            b = Gtk.Button(); x = Gtk.Box(spacing=11); b.add(x); x.pack_start(imagem(ic, 24) if ic == DROID else icone(ic, 24), False, False, 0); r = rot(nome); x.pack_start(r, True, True, 0); b.conta = classe(rot("", valign=Gtk.Align.CENTER), "conta"); b.conta.set_no_show_all(True); x.pack_end(b.conta, False, False, 0)
+            b.connect("clicked", lambda *_: self.ir(*chave)); self.nav[chave] = b; (lado.pack_end if fim else lst.pack_start)(b, False, False, 0)
+        item(("inicio", None), "Descobrir", "descobrir")
+        for c, _ in self.cat: item(("categoria", c), c, ICONES[c])
+        item(("android", None), "Android", DROID); item(("compat", None), "Outros sistemas", "compat")
+        item(("sobre", None), "Sobre a App Store", "sobre", True); item(("atualizacoes", None), "Atualizações", "atualizacoes", True); item(("instalados", None), "Instalados", "instalados", True)
+        self.rol = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); h.pack_start(self.rol, True, True, 0)
+        self.pe = classe(Gtk.Box(spacing=16), "rodape"); self.pe.set_no_show_all(True); v.pack_end(self.pe, False, False, 0)
+        self.pe_txt = rot("", ellipsize=Pango.EllipsizeMode.END); self.pe_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER); self.pe_bar.set_size_request(260, -1); self.pe_pct = rot("", "suave", width_chars=5)
+        q = Gtk.Button(label="Ver os passos", valign=Gtk.Align.CENTER); q.connect("clicked", lambda *_: abrir("kairo-atividade")); self.pe.pack_end(q, False, False, 0)
+        self.pe.pack_start(self.pe_txt, True, True, 0); self.pe.pack_end(self.pe_pct, False, False, 0); self.pe.pack_end(self.pe_bar, False, False, 0); [w.show() for w in self.pe.get_children()]
+        self.connect("delete-event", self.sair); self.connect("destroy", Gtk.main_quit)
+        self.ir(pagina or "inicio", None); self.show_all(); self.recarregar(lambda: self.primeira_vez())
+        if busca: self.busca.set_text(busca)
+        if deb: GLib.idle_add(self.abrir_deb, os.path.abspath(deb))
+
+    # ---------- dados ----------
+    def recarregar(self, depois=None):
+        """Lê o que está instalado e o que existe no servidor, sem travar a janela."""
+        def fio():
+            inst = set(saida("pkg", "query", "-a", "%n", prazo=30).split()); repo = {}
+            for l in saida("pkg", "rquery", "-U", "%n|%v|%sb|%o|%c", prazo=90).splitlines():
+                p = l.split("|", 4)
+                if len(p) == 5 and not p[0].startswith("FreeBSD-"): repo[p[0]] = (p[1], int(p[2]) if p[2].isdigit() else 0, p[4], p[3])
+            def pronto():
+                self.instalados, self.repo, self.pronto = inst, repo, True; self.ir(*self.pagina, manter=True); self.procurar(); depois and depois()
+            GLib.idle_add(pronto)
+        threading.Thread(target=fio, daemon=True).start()
+    def primeira_vez(self):
+        if not self.repo and not self.agora and not self.fila: self.pedir("catalogo", None)
+    def tem(self, a): return not self.repo or a.pacote in SEMPRE or a.pacote.startswith("web:") or a.pacote in self.repo or a.pacote in self.instalados
+
+    def nativo(self, a):
+        """Um programa de outra loja que também existe direto para o Kairo. None se não existe."""
+        if not hasattr(self, "nomes") or self.nomes[0] is not self.repo:
+            m = {junto(k): k for k in self.repo if not PARTE.match(k)}; m.update({junto(x.nome): x.pacote for x in self.apps.values() if x.pacote in self.repo and not x.pacote.startswith(("linux-", "web:"))}); m.update({k: v for k, v in MESMO.items() if v in self.repo}); self.nomes = (self.repo, m)
+        p = next((self.nomes[1][k] for k in (junto(a.nome), junto(a.id.split(".")[-1] if a.tipo == "flatpak" else a.id)) if len(k) > 2 and k in self.nomes[1]), None)
+        return p and (self.apps.get(p) or App(p, p, p.casefold(), self.repo[p][2]))
+    def jogos(self):
+        """Todos os jogos do servidor feitos para esta base, fora os que já têm cartão."""
+        return sorted(((k, v) for k, v in self.repo.items() if v[3].startswith("games/") and k not in self.apps and not PARTE.match(k) and "freebsd" not in (k + v[2]).casefold()), key=lambda t: t[0].casefold())
+    def linhas(self, cx, l, passo=30, cat=""):
+        """Programas do servidor sem cartão próprio, um por linha, com um botão para mostrar o resto."""
+        x = classe(Gtk.Box(orientation=1, spacing=2), "cartao"); self.por(cx, x)
+        def por(de):
+            for k, v in l[de:de + passo]:
+                b = classe(Gtk.Button(), "flat"); h = Gtk.Box(spacing=12); b.add(h); h.pack_start(imagem([k.casefold(), "package-x-generic"], 28), False, False, 0); h.pack_start(rot(k, "nome"), False, False, 0)
+                h.pack_start(rot(v[2], "suave", ellipsize=Pango.EllipsizeMode.END), True, True, 0); k in self.instalados and h.pack_end(rot("Instalado", "bom"), False, False, 0)
+                b.connect("clicked", lambda _, k=k, v=v: self.ir("app", App(k, k, k.casefold(), v[2], cat))); x.pack_start(b, False, False, 0)
+            if len(l) > de + passo: m = classe(Gtk.Button(label="Mostrar mais"), "flat"); m.connect("clicked", lambda w: (w.destroy(), por(de + passo))); x.pack_start(m, False, False, 0)
+            x.show_all()
+        por(0)
+    def esta(self, a):
+        """Instalado neste computador. Apps da web ficam na conta da pessoa, fora do pkg."""
+        return web.instalado(a.pacote[4:]) if a.pacote.startswith("web:") else a.pacote in self.instalados
+    def por_web(self, a):
+        if web.motor(): web.instalar(a.pacote[4:]); self.ir(*self.pagina, manter=True)
+        else: self.pedir("web", a.pacote)          # Kairo antigo: baixa antes o Chromium dos apps
+    def tem_fora(self, a): return any((t, i) == (a.tipo, a.id) for t, i, _ in fora.instalados())
+    def esperando(self, a): return a.pacote in [p for _, p in self.fila] or bool(self.agora and self.agora[1] == a.pacote)
+    def botoes_fora(self, a, cx, curto=False):
+        def bt(t, f, *cl): b = classe(Gtk.Button(label=t, valign=Gtk.Align.CENTER), *cl); b.connect("clicked", lambda *_: f()); cx.pack_start(b, False, False, 0)
+        if self.esperando(a): cx.pack_start(classe(Gtk.Button(label="Aguarde", sensitive=False, valign=Gtk.Align.CENTER), *(["obter"] if curto else [])), False, False, 0)
+        elif self.tem_fora(a): bt("Abrir", lambda: abrir(a.tipo, "run", a.id), *(["obter", "tem"] if curto else ["principal"])); bt("Remover", lambda: self.confirmar(a))
+        else: bt("Obter" if curto else "Instalar", lambda: self.pedir_fora(a), "obter" if curto else "principal")
+    def pedir_fora(self, a): self.fora_nomes[a.pacote] = a.nome; self.pedir(a.tipo + "-instalar", a.pacote)
+    def linhas_fora(self, cx, l):
+        for a in l:
+            f = classe(Gtk.Box(spacing=10), "cartao", "app"); b = classe(Gtk.Button(relief=Gtk.ReliefStyle.NONE), "miolo"); x = Gtk.Box(spacing=13); b.add(x); img = imagem(["package-x-generic"], 40); icone_da_web(img, a.url, 40); x.pack_start(img, False, False, 0); t = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); x.pack_start(t, True, True, 0)
+            t.add(rot(a.nome, "nome", ellipsize=Pango.EllipsizeMode.END)); t.add(rot(a.desc or a.id, "suave", ellipsize=Pango.EllipsizeMode.END)); b.connect("clicked", lambda _, a=a: self.ir("fora", a)); f.pack_start(b, True, True, 0); self.nativo(a) and f.pack_start(rot("Tem opção nativa", "selo", valign=Gtk.Align.CENTER), False, False, 0); f.pack_start(rot(LOJAS[a.tipo], "selo", valign=Gtk.Align.CENTER), False, False, 0); h = Gtk.Box(spacing=8); self.botoes_fora(a, h, True); f.pack_end(h, False, False, 0); self.por(cx, f)
+    def p_fora(self, cx, a):
+        q = self.busca.get_text().strip(); v = classe(Gtk.Button(label="‹  Voltar", halign=Gtk.Align.START), "flat"); v.connect("clicked", lambda *_: self.ir("busca", q) if q else self.ir("instalados", None)); self.por(cx, v)
+        h = Gtk.Box(spacing=24); self.por(cx, h); img = imagem(["package-x-generic"], 112); icone_da_web(img, a.url, 112); h.pack_start(img, False, False, 0); t = Gtk.Box(orientation=1, spacing=8, valign=Gtk.Align.CENTER); h.pack_start(t, True, True, 0); t.add(rot(a.nome, "titulo")); t.add(rot(a.desc, "suave", wrap=True, max_width_chars=60)); s = Gtk.Box(spacing=8); t.add(s); [s.add(rot(x, "selo")) for x in (LOJAS[a.tipo], a.id)]; b = Gtk.Box(spacing=10, margin_top=6); t.add(b); self.botoes_fora(a, b)
+        if (nat := self.nativo(a)) and not self.tem_fora(a):
+            c = classe(Gtk.Box(spacing=16), "cartao"); self.por(cx, c); y = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); c.pack_start(y, True, True, 0); y.add(rot(T("Opção nativa do Kairo:") + " " + T(nat.nome), "nome")); y.add(rot("Roda direto no sistema e não depende da camada Linux.", "suave", wrap=True)); z = classe(Gtk.Button(label="Ver a opção nativa", valign=Gtk.Align.CENTER), "principal"); z.connect("clicked", lambda *_: self.ir("app", nat)); c.pack_end(z, False, False, 0)
+        for x in ("Feito para Linux, em formato " + a.tipo.capitalize() + ". Usa a camada de compatibilidade, e o primeiro programa também baixa uma base grande, que pode passar de 1 GB.", "O isolamento original não existe aqui: o programa enxerga a sua pasta pessoal. Instale só o que você confia.", "Nem todos abrem. Jogos 3D, programas que mexem com aparelhos e os que dependem de serviços do Linux podem falhar."): self.por(cx, rot(x, "suave", wrap=True, max_width_chars=90))
+    # ---------- páginas ----------
+    def ir(self, tipo, arg, manter=False):
+        ant = self.rol.get_vadjustment().get_value(); self.pagina = (tipo, arg)
+        for k, b in self.nav.items(): (b.get_style_context().add_class if k == (tipo, arg) or k[0] == tipo == "android" else b.get_style_context().remove_class)("atual")
+        if self.rol.get_child(): self.rol.get_child().destroy()
+        cx = Gtk.Box(orientation=1, spacing=16, margin=26); getattr(self, "p_" + tipo)(cx, arg); self.rol.add(cx); self.rol.show_all()
+        GLib.idle_add(lambda: self.rol.get_vadjustment().set_value(ant if manter else 0) and False)
+    def por(self, cx, w): cx.pack_start(w, False, False, 0); return w
+    def botao_app(self, a):
+        """Botão curto do cartão: Obter, Abrir ou o andamento."""
+        espera = a.pacote in [p for _, p in self.fila] or (self.agora and self.agora[1] == a.pacote)
+        if espera: return classe(Gtk.Button(label="Aguarde", sensitive=False, valign=Gtk.Align.CENTER), "obter")
+        if self.esta(a): b = classe(Gtk.Button(label="Abrir", valign=Gtk.Align.CENTER), "obter", "tem"); b.connect("clicked", lambda *_: self.abrir_app(a)); return b
+        if self.repo and a.pacote not in self.repo and not a.pacote.startswith("web:"): return None
+        b = classe(Gtk.Button(label="Obter", valign=Gtk.Align.CENTER), "obter"); b.connect("clicked", lambda *_: self.por_web(a) if a.pacote.startswith("web:") else self.pedir("instalar", a.pacote)); return b
+    def abrir_app(self, a):
+        if a.pacote == STEAM: abrir("kairo-steam"); return
+        d = self.atalho(a.pacote)
+        if d: abrir_app(d)
+        else: avisar(f"{a.nome} não tem janela própria.", "Use-o pelo Terminal.", self)
+    def cartoes(self, cx, apps):
+        g = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, min_children_per_line=2, max_children_per_line=4, row_spacing=12, column_spacing=12)
+        for a in apps:
+            # dois botões lado a lado sobre o mesmo cartão: o grande abre a página, o pequeno instala
+            f = classe(Gtk.Box(spacing=4), "cartao", "app"); b = classe(Gtk.Button(relief=Gtk.ReliefStyle.NONE), "miolo"); x = Gtk.Box(spacing=13); b.add(x); x.pack_start(icone_app(a, 52), False, False, 0); t = Gtk.Box(orientation=1, spacing=2, valign=Gtk.Align.CENTER); x.pack_start(t, True, True, 0)
+            t.pack_start(rot(a.nome, "nome", ellipsize=Pango.EllipsizeMode.END), False, False, 0); t.pack_start(rot(a.desc, "suave", wrap=True, lines=2, ellipsize=Pango.EllipsizeMode.END, max_width_chars=20, width_chars=15), False, False, 0)
+            b.connect("clicked", lambda _, a=a: self.ir("app", a)); f.pack_start(b, True, True, 0); o = self.botao_app(a); o and f.pack_end(o, False, False, 0); g.add(f)
+        for f in g.get_children(): f.set_can_focus(False)
+        self.por(cx, g)
+    def secao(self, cx, titulo, ver=None):
+        h = Gtk.Box(margin_top=8); self.por(cx, h); h.pack_start(rot(titulo, "subtitulo"), True, True, 0)
+        if ver: b = classe(Gtk.Button(label="Ver tudo  ›"), "flat"); b.connect("clicked", lambda *_: self.ir(*ver)); h.pack_end(b, False, False, 0)
+    CAPAS = [(STEAM, "Sua biblioteca de jogos chegou", "Jogos de Linux e, com o Proton, muitos de Windows.", "capa-azul"), ("linux-chrome", "O Chrome que você conhece", "Favoritos e senhas da sua conta Google, no Kairo OS.", "capa-verde"),
+             ("libreoffice", "Textos, planilhas e apresentações", "Abre e salva arquivos do Word, Excel e PowerPoint.", "capa-roxa"), ("krita", "Pinte como um artista", "Pincéis, camadas e animação, de graça.", "capa-rosa"), ("obs-studio", "Grave e transmita sua tela", "Cenas, webcam e som num só lugar.", "capa-laranja")]
+    def capa(self, cx):
+        """Destaque grande no topo, que troca sozinho a cada 7 segundos."""
+        l = [(self.apps[p], *r) for p, *r in self.CAPAS if p in self.apps and self.tem(self.apps[p])]
+        if not l: return
+        st = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=450, homogeneous=True); pts = Gtk.Box(spacing=7, halign=Gtk.Align.CENTER); bs = []
+        for n, (a, titulo, frase, cor) in enumerate(l):
+            f = classe(Gtk.Box(spacing=26), "faixa", cor); t = Gtk.Box(orientation=1, spacing=8, valign=Gtk.Align.CENTER); f.pack_start(t, True, True, 0); t.add(rot(Cru(T(a.cat).upper()), "olho")); t.add(rot(titulo, "titulo", wrap=True)); t.add(rot(frase, wrap=True, max_width_chars=52))
+            b = Gtk.Button(label="Abrir" if a.pacote in self.instalados else f"Conhecer {a.nome}", halign=Gtk.Align.START, margin_top=8); b.connect("clicked", lambda _, a=a: self.abrir_app(a) if a.pacote in self.instalados else self.ir("app", a)); t.add(b); f.pack_end(imagem([a.icone, "package-x-generic"], 128), False, False, 14); st.add_named(f, str(n))
+            p = classe(Gtk.Button(), "ponto"); p.connect("clicked", lambda _, n=n: mostrar(n)); pts.add(p); bs.append(p)
+        def mostrar(n): st.set_visible_child_name(str(n)); [(b.get_style_context().add_class if i == n else b.get_style_context().remove_class)("atual") for i, b in enumerate(bs)]
+        def girar():
+            if st.get_parent() is None: return False
+            mostrar((int(st.get_visible_child_name() or 0) + 1) % len(l)); return True
+        self.por(cx, st); self.por(cx, pts); st.show_all(); mostrar(0); GLib.timeout_add_seconds(7, girar)
+    def p_inicio(self, cx, _):
+        self.capa(cx)
+        if self.pronto and not self.repo: self.por(cx, rot("A lista de programas ainda não foi baixada. Verifique a internet.", "suave"))
+        self.secao(cx, "Categorias"); g = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True); self.por(cx, g)
+        for i, (c, l) in enumerate(self.cat):
+            b = classe(Gtk.Button(), "telha", f"cor{COR[ICONES[c]]}"); x = Gtk.Box(spacing=11); b.add(x); x.pack_start(icone(ICONES[c], 36), False, False, 0); t = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); x.pack_start(t, True, True, 0)
+            t.add(rot(c, "nome", wrap=True, max_width_chars=13)); t.add(rot(f"{sum(self.tem(a) for a in l)} programas", "olho")); b.connect("clicked", lambda _, c=c: self.ir("categoria", c)); g.attach(b, i % 4, i // 4, 1, 1)
+        self.secao(cx, "Mais procurados"); self.cartoes(cx, [self.apps[p] for p in DESTAQUES if self.tem(self.apps[p])][:9])
+        for c in (SOCIAL, IA, "Escritório", "Jogos", "Imagem e design", "Programação"): self.secao(cx, c, ("categoria", c)); self.cartoes(cx, [a for a in dict(self.cat)[c] if self.tem(a)][:6])
+    def p_sobre(self, cx, _):
+        try: ver = open(os.path.join(AQUI, "versao")).read().strip()
+        except OSError: ver = "?"
+        f = classe(Gtk.Box(spacing=24), "faixa", "capa-azul"); self.por(cx, f); f.pack_start(imagem(os.path.join(AQUI, "icones", "loja.png"), 96), False, False, 0); t = Gtk.Box(orientation=1, spacing=5, valign=Gtk.Align.CENTER); f.pack_start(t, True, True, 0)
+        t.add(rot("Kairo App Store", "titulo")); t.add(rot(f"Versão {ver}")); t.add(rot("A loja de aplicativos do Kairo OS. Todos os programas são gratuitos para baixar.", wrap=True, max_width_chars=60)); t.add(rot("Desenvolvida pela Kairoware."))
+        g = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True); self.por(cx, g); esc = sum(self.tem(a) for a in self.apps.values()); ocupa = sum(self.repo[p][1] for p in self.instalados if p in self.repo); mil = lambda n: f"{n:,}".replace(",", ".")
+        dados = [(mil(esc) if self.pronto else "...", "aplicativos selecionados"), (mil(len(self.repo)) if self.pronto else "...", "pacotes no servidor"), (mil(len(self.instalados)) if self.pronto else "...", "pacotes instalados aqui"), (tamanho(ocupa) if self.pronto else "...", "em programas instalados")]
+        for i, (n, d) in enumerate(dados): c = classe(Gtk.Box(orientation=1, spacing=3), "cartao"); c.add(rot(n, "numero")); c.add(rot(d, "suave", wrap=True)); g.attach(c, i, 0, 1, 1)
+        try: quando = time.strftime("%d/%m/%Y às %H:%M", time.localtime(max(os.path.getmtime(os.path.join(r, x)) for r, _, fs in os.walk("/var/db/pkg/repos") for x in fs)))
+        except (OSError, ValueError): quando = "ainda não baixada"
+        self.secao(cx, "Detalhes"); g = classe(Gtk.Grid(column_spacing=28, row_spacing=11), "cartao"); self.por(cx, g); base = sum(p.startswith("FreeBSD-") for p in self.instalados)
+        for i, (a, b) in enumerate([("Sistema", f"Kairo OS {ver}"), ("Lista de programas", "Atualizada em " + quando if quando[0].isdigit() else quando), ("Partes do sistema", f"{base} pacotes"), ("Camada Windows (Wine)", "Instalada" if "wine-devel" in self.instalados else "Não instalada"), ("Camada Linux", "Instalada" if os.path.isdir(REG_LINUX) else "Não instalada"), ("Registro de instalações", "~/.cache/kairo-instalacoes.log")]):
+            g.attach(rot(a, "suave"), 0, i, 1, 1); g.attach(rot(b, selectable=True), 1, i, 1, 1)
+        h = Gtk.Box(spacing=10); self.por(cx, h)
+        for n, q in (("Atualizar a lista", lambda: self.pedir("catalogo", None)), ("Ver pacotes instalados", lambda: self.ir("pacotes", None)), ("Ver atualizações", lambda: self.ir("atualizacoes", None)), ("Licenças", lambda: abrir("kairo-licencas"))): b = Gtk.Button(label=n); b.connect("clicked", lambda _, q=q: q()); h.pack_start(b, False, False, 0)
+    def p_pacotes(self, cx, _):
+        """Lista completa, com filtro. São centenas: mostra os 200 primeiros que combinam."""
+        v = classe(Gtk.Button(label="‹  Voltar", halign=Gtk.Align.START), "flat"); v.connect("clicked", lambda *_: self.ir("sobre", None)); self.por(cx, v); self.por(cx, rot("Pacotes instalados", "titulo"))
+        l = sorted((p for p in self.instalados if not p.startswith("FreeBSD-")), key=str.casefold); e = Gtk.SearchEntry(placeholder_text="Filtrar"); self.por(cx, e); n = self.por(cx, rot("", "suave")); g = classe(Gtk.Grid(column_spacing=28, row_spacing=7), "cartao"); self.por(cx, g)
+        def encher(*_):
+            [w.destroy() for w in g.get_children()]; q = e.get_text().strip().casefold(); a = [p for p in l if q in p.casefold()]; n.set_text(f"{len(a)} pacotes" + (", mostrando 200" if len(a) > 200 else ""))
+            for i, p in enumerate(a[:200]):
+                ver, tam, d = self.repo.get(p, ("", 0, ""))[:3]; g.attach(rot(p, "nome"), 0, i, 1, 1); g.attach(rot(ver.split(",")[0], "suave"), 1, i, 1, 1); g.attach(rot(tamanho(tam) if tam else "", "suave", x=1), 2, i, 1, 1); g.attach(rot(d.replace("FreeBSD", "sistema"), "suave", ellipsize=Pango.EllipsizeMode.END, hexpand=True), 3, i, 1, 1)
+            g.show_all()
+        e.connect("search-changed", encher); encher()
+    def p_categoria(self, cx, c):
+        f = classe(Gtk.Box(spacing=18), "faixa", "baixa", f"cor{COR[ICONES[c]]}"); self.por(cx, f); f.pack_start(icone(ICONES[c], 60), False, False, 0); t = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); f.pack_start(t, True, True, 0); l = [a for a in dict(self.cat)[c] if self.tem(a)]; t.add(rot(c, "titulo")); t.add(rot(f"{len(l)} programas"))
+        self.cartoes(cx, [a for a in dict(self.cat)[c] if self.tem(a)])
+        if c == "Jogos" and (j := self.jogos()): self.por(cx, rot("Mais jogos feitos para o Kairo", "subtitulo")); self.por(cx, rot(f"{len(j)} jogos que rodam direto, sem camada de Linux ou de Windows. As descrições são em inglês.", "suave", wrap=True)); self.linhas(cx, j, 60, c)
+    # ---------- camadas de compatibilidade ----------
+    def p_compat(self, cx, _):
+        self.por(cx, rot("Outros sistemas", "titulo")); self.por(cx, rot("Use programas feitos para outros sistemas. Muitos funcionam bem; alguns, não.", "suave", wrap=True))
+        c = classe(Gtk.Box(spacing=18), "cartao"); self.por(cx, c); c.pack_start(imagem(os.path.join(AQUI, "icones", "compativel.png"), 60), False, False, 0); t = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); c.pack_start(t, True, True, 0)
+        t.add(rot("Assistente de Compatibilidade", "subtitulo")); t.add(rot("Diz se um jogo ou programa funciona, instala o que falta e abre.", "suave", wrap=True, max_width_chars=60)); b = classe(Gtk.Button(label="Abrir", valign=Gtk.Align.CENTER), "principal"); b.connect("clicked", lambda *_: abrir("kairo-compativel")); c.pack_end(b, False, False, 0)
+        ocupado = {x[0] for x in self.fila + ([self.agora] if self.agora else [])}; tem_w = "wine-devel" in self.instalados; tem_l = os.path.isdir(REG_LINUX)
+        def cartao(ic, nome, desc, pronto, acao, rotulo, extras):
+            c = classe(Gtk.Box(spacing=18), "cartao"); self.por(cx, c); c.pack_start(imagem(ic, 60), False, False, 0); t = Gtk.Box(orientation=1, spacing=7); c.pack_start(t, True, True, 0)
+            t.pack_start(rot(nome, "subtitulo"), False, False, 0); t.pack_start(rot(desc, "suave", wrap=True, max_width_chars=70), False, False, 0); b = Gtk.Box(spacing=10, margin_top=5); t.pack_start(b, False, False, 0)
+            if acao in ocupado: b.pack_start(Gtk.Button(label="Aguarde...", sensitive=False), False, False, 0)
+            elif not pronto: x = classe(Gtk.Button(label=rotulo), "principal"); x.connect("clicked", lambda *_: self.pedir(acao, None)); b.pack_start(x, False, False, 0)
+            else:
+                b.pack_start(rot("Instalado", "bom"), False, False, 0)
+                for n, f in extras: x = Gtk.Button(label=n); x.connect("clicked", lambda _, f=f: f()); b.pack_start(x, False, False, 0)
+        cartao(["wine", "application-x-executable"], "Programas do Windows", "Usa o Wine. Depois de instalar, dê dois cliques em arquivos .exe ou .msi para abrir. Jogos com antitrapaça e drivers não funcionam.", tem_w, "windows", "Instalar o Wine",
+               [("Abrir arquivo .exe...", self.abrir_exe), ("Configurar", lambda: abrir("kairo-windows"))])
+        cartao(["utilities-terminal"], "Programas Linux", "Uma camada de bibliotecas. Abre AppImage, programas soltos, pacotes .deb, Flatpak e Snap. O que faltar a um .deb é baixado sozinho. Contêineres e programas que dependem do núcleo Linux não funcionam.", tem_l, "linux", "Instalar a camada Linux",
+               [("Instalar arquivo .deb...", self.escolher_deb), ("Abrir AppImage ou programa...", self.abrir_linux), ("Procurar no Flathub e na Snap Store", lambda: self.busca.grab_focus())])
+        c = classe(Gtk.Box(spacing=18), "cartao"); self.por(cx, c); c.pack_start(imagem(DROID, 60), False, False, 0); t = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); c.pack_start(t, True, True, 0); t.add(rot("Aplicativos Android", "subtitulo")); t.add(rot("Agora têm uma seção própria na App Store.", "suave", wrap=True))
+        b = Gtk.Button(label="Abrir a seção Android", valign=Gtk.Align.CENTER); b.connect("clicked", lambda *_: self.ir("android", None)); c.pack_end(b, False, False, 0)
+        apps = sorted(f[:-6] for f in os.listdir(REG_LINUX) if f.endswith(".lista")) if tem_l else []
+        if apps: self.por(cx, rot("Pacotes .deb instalados", "subtitulo"))
+        for n in apps:
+            h = classe(Gtk.Box(spacing=12), "cartao"); h.pack_start(imagem([n, "package-x-generic"], 32), False, False, 0); h.pack_start(rot(n, "nome"), True, True, 0)
+            b = Gtk.Button(label="Remover", sensitive=("linux-tirar", n) not in self.fila + [self.agora]); b.connect("clicked", lambda _, n=n: self.pedir("linux-tirar", n)); h.pack_end(b, False, False, 0); self.por(cx, h)
+    # ---------- Android ----------
+    def cartoes_android(self, cx, l):
+        """l: (pacote, nome, descrição, ícone, loja). Do F-Droid, instala daqui; do Google Play, abre a página dele na Aurora Store."""
+        import kairo_android
+        tem = {p for p, _ in kairo_android.instalados()}; g = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, min_children_per_line=2, max_children_per_line=3, row_spacing=12, column_spacing=12)
+        for p, nome, desc, ic, loja in l:
+            f = classe(Gtk.Box(spacing=12), "cartao", "app"); f.set_tooltip_text(p); img = imagem([ic] if ic and Gtk.IconTheme.get_default().has_icon(ic) else DROID, 46); icone_da_web(img, ic, px(46)); f.pack_start(img, False, False, 0); t = Gtk.Box(orientation=1, spacing=2, valign=Gtk.Align.CENTER); f.pack_start(t, True, True, 0)
+            t.pack_start(rot(Cru(nome), "nome", ellipsize=Pango.EllipsizeMode.END), False, False, 0); t.pack_start(rot(desc, "suave", wrap=True, lines=2, ellipsize=Pango.EllipsizeMode.END, max_width_chars=22, width_chars=15), False, False, 0)
+            b = classe(Gtk.Button(label="Abrir" if p in tem else "Obter" if loja == "fdroid" else "Ver", valign=Gtk.Align.CENTER, sensitive=kairo_android.pronto()), "obter", *(["tem"] if p in tem else [])); b.connect("clicked", lambda _, p=p, o="--abrir" if p in tem else "--" + loja: self.android(o, p)); f.pack_end(b, False, False, 0); g.add(f)
+        for f in g.get_children(): f.set_can_focus(False)
+        self.por(cx, g); g.show_all()
+    def android(self, *args):
+        """Roda o kairo-android e, quando ele termina, atualiza a página: o aplicativo pode ter sido instalado."""
+        p = subprocess.Popen(["kairo-android", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); ver = lambda: tuple(self.droides()); antes = [ver()]
+        def olhar():
+            fim = p.poll() is not None; a = ver()
+            if a != antes[0]: antes[0] = a; self.pagina[0] == "android" and self.ir(*self.pagina, manter=True)
+            return not fim
+        GLib.timeout_add(1500, olhar)
+    def droides(self): import kairo_android; return kairo_android.instalados()
+    def p_android(self, cx, q):
+        import kairo_android
+        h = Gtk.Box(spacing=18); self.por(cx, h); h.pack_start(imagem(DROID, 64), False, False, 0); t = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); h.pack_start(t, True, True, 0); t.add(rot("Android", "titulo")); t.add(rot("Aplicativos de celular que abrem como janelas do Kairo. Cada um roda isolado dos seus arquivos.", "suave", wrap=True, max_width_chars=70))
+        if not kairo_android.pronto():
+            c = classe(Gtk.Box(spacing=18), "cartao"); self.por(cx, c); t = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); c.pack_start(t, True, True, 0); t.add(rot("Falta o suporte a aplicativos Android.", "nome")); t.add(rot("Instale-o uma vez para liberar esta seção. O download passa de 200 MB.", "suave", wrap=True))
+            vai = ("android", None) in [x[:2] for x in self.fila + ([self.agora] if self.agora else [])]; b = classe(Gtk.Button(label="Aguarde..." if vai else "Instalar o suporte a Android", sensitive=not vai, valign=Gtk.Align.CENTER), "principal"); b.connect("clicked", lambda *_: self.pedir("android", None)); c.pack_end(b, False, False, 0)
+        l = Gtk.Box(spacing=10); self.por(cx, l); e = Gtk.SearchEntry(placeholder_text="Procurar aplicativos Android livres", text=q or ""); l.pack_start(e, True, True, 0); e.connect("activate", lambda *_: self.ir("android", e.get_text().strip() or None))
+        for n, f, cl in (("Procurar", lambda: self.ir("android", e.get_text().strip() or None), "principal"), ("Abrir o Android Market", lambda: self.android("--play"), ""), ("Instalar arquivo .apk...", self.escolher_apk, "")):
+            b = Gtk.Button(label=n, sensitive=n == "Procurar" or kairo_android.pronto()); cl and classe(b, cl); b.connect("clicked", lambda _, f=f: f()); l.pack_start(b, False, False, 0)
+        if q:
+            v = classe(Gtk.Button(label="‹  Voltar", halign=Gtk.Align.START), "flat"); v.connect("clicked", lambda *_: self.ir("android", None)); self.por(cx, v); self.por(cx, rot(f"Resultados para “{q}”", "subtitulo")); self.procurar_android(cx, q)
+            self.por(cx, rot("Estes são aplicativos livres, do F-Droid. Para os outros, como redes sociais, use o Android Market.", "suave", wrap=True)); return
+        meus = self.droides()
+        if meus: self.por(cx, rot("Instalados", "subtitulo"))
+        for p, n in meus:
+            h = classe(Gtk.Box(spacing=12), "cartao"); h.pack_start(imagem(kairo_android.icone_do(p) or DROID, 32), False, False, 0); h.pack_start(rot(Cru(n), "nome"), True, True, 0)
+            b = Gtk.Button(label="Remover"); b.connect("clicked", lambda _, p=p, n=n: confirmar(self, f"Remover {n}?", "Os dados guardados nele também são apagados.", "Remover", "destructive-action") and (kairo_android.remover(p), self.ir("android", None))); h.pack_end(b, False, False, 0)
+            for r, o in (("Abrir", "--abrir"), *((("Serviços do Google", "--google"), ("Conta Google", "--conta")) if kairo_android.ficha(p).get("google") else ())): b = Gtk.Button(label=r); b.connect("clicked", lambda _, p=p, o=o: abrir("kairo-android", o, p)); h.pack_end(b, False, False, 0)
+            self.por(cx, h)
+        self.por(cx, rot("Livres, instalam direto daqui", "subtitulo")); self.cartoes_android(cx, [(*x, "fdroid") for x in DROID_LIVRES])
+        self.por(cx, rot("Conhecidos, pelo Android Market", "subtitulo")); self.por(cx, rot("Abrem no Android Market, que mostra o catálogo do Google Play pela Aurora Store, um programa livre. Estes já funcionaram no motor Android que o Kairo usa, mas podem falhar em alguns computadores.", "suave", wrap=True)); self.cartoes_android(cx, [(*x, "play") for x in DROID_PLAY])
+        self.por(cx, rot("Aplicativos de banco, vídeo protegido e compras dentro do aplicativo não funcionam.", "suave", wrap=True))
+    def procurar_android(self, cx, q):
+        """Procura no F-Droid sem travar a janela."""
+        l = self.por(cx, Gtk.Box(orientation=1, spacing=10)); l.add(rot("Procurando...", "suave"))
+        def encher(res, txt):
+            if not l.get_parent(): return False
+            [w.destroy() for w in l.get_children()]; self.cartoes_android(l, res) if res else l.add(rot(txt, "suave")); l.show_all(); return False
+        def fio():
+            try:
+                j = json.loads(fora.pedir("https://search.f-droid.org/api/search_apps?" + urllib.parse.urlencode({"q": q}), prazo=20).read(4 << 20)); res = []
+                for a in j.get("apps", [])[:30]:
+                    p = str(a.get("url", "")).rstrip("/").rsplit("/", 1)[-1]
+                    if re.fullmatch(r"[A-Za-z0-9_.]{3,150}", p) and "." in p: res.append((p, str(a.get("name", p))[:80], Cru(re.sub(r"<[^>]*>", "", str(a.get("summary") or ""))[:160]), str(a.get("icon") or ""), "fdroid"))
+                GLib.idle_add(encher, res, "Nada encontrado no F-Droid.")
+            except (OSError, ValueError, AttributeError, fora.Falha): GLib.idle_add(encher, [], "Sem acesso ao F-Droid agora. Verifique a internet.")
+        threading.Thread(target=fio, daemon=True).start()
+    def escolher(self, titulo, nome, *padroes):
+        w = Gtk.FileChooserNative.new(titulo, self, Gtk.FileChooserAction.OPEN, "Abrir", "Cancelar"); f = Gtk.FileFilter(); f.set_name(nome); [f.add_pattern(p) for p in padroes]; w.add_filter(f)
+        r = w.get_filename() if w.run() == Gtk.ResponseType.ACCEPT else None; w.destroy(); return r
+    def abrir_exe(self):
+        f = self.escolher("Abrir programa do Windows", "Programas do Windows", "*.exe", "*.EXE", "*.msi", "*.MSI")
+        if f: abrir("kairo-compativel", f)
+    def abrir_linux(self):
+        f = self.escolher("Abrir programa Linux", "Todos os arquivos", "*")
+        if f: abrir("kairo-compativel", f)
+    def escolher_apk(self):
+        f = self.escolher("Instalar aplicativo Android", "Aplicativos Android", "*.apk", "*.APK", "*.xapk", "*.XAPK", "*.apks", "*.apkm")
+        if f: self.android(f)
+    def escolher_deb(self):
+        f = self.escolher("Instalar pacote .deb", "Pacotes .deb", "*.deb")
+        if f: self.abrir_deb(f)
+    def abrir_deb(self, f):
+        if f.endswith((".flatpakref", ".snap")):
+            try: a = Fora("flatpak", (i := fora.ler_ref(f)), i) if f.endswith(".flatpakref") else Fora("snap", f, os.path.basename(f), "Pacote Snap no seu computador")
+            except (fora.Falha, OSError, UnicodeDecodeError) as e: avisar("Não foi possível abrir este arquivo.", str(e), self); return
+            self.ir("fora", a); return
+        self.ir("compat", None)
+        if not os.path.isdir(REG_LINUX): avisar("Instale primeiro a camada Linux.", "Clique em “Instalar a camada Linux” e depois abra o arquivo de novo.", self); return
+        if confirmar(self, f"Instalar {os.path.basename(f)}?", "Instale só arquivos de quem você confia: o programa terá acesso aos seus documentos.", "Instalar", icone=("system-software-install",)): self.pedir("linux-deb", f)
+    def p_instalados(self, cx, _):
+        self.por(cx, rot("Instalados", "titulo")); l = [a for a in self.apps.values() if self.esta(a)]
+        self.cartoes(cx, l) if l else self.por(cx, rot("Os programas instalados pela App Store aparecem aqui.", "suave"))
+        o = [Fora(t, i, n) for t, i, n in fora.instalados()]
+        if o: self.por(cx, rot("Do Flathub e da Snap Store", "subtitulo")); self.linhas_fora(cx, o)
+    def p_app(self, cx, a):
+        v = Gtk.Button(label="‹  Voltar", halign=Gtk.Align.START); classe(v, "flat"); v.connect("clicked", lambda *_: self.ir("categoria", a.cat) if a.cat else self.ir("busca", self.busca.get_text().strip())); self.por(cx, v)
+        h = Gtk.Box(spacing=24); self.por(cx, h); h.pack_start(icone_app(a, 112), False, False, 0); t = Gtk.Box(orientation=1, spacing=8, valign=Gtk.Align.CENTER); h.pack_start(t, True, True, 0)
+        t.pack_start(rot(a.nome, "titulo"), False, False, 0); t.pack_start(rot(a.desc, "suave", wrap=True, max_width_chars=60), False, False, 0); s = Gtk.Box(spacing=8); t.pack_start(s, False, False, 0)
+        ver, tam, _ = self.repo.get(a.pacote, ("", 0, ""))[:3]
+        for x in (a.cat, ver and "Versão " + ver.split(",")[0].split("_")[0], tam and "Ocupa " + tamanho(tam)): x and s.pack_start(rot(x, "selo"), False, False, 0)
+        b = Gtk.Box(spacing=10, margin_top=6); t.pack_start(b, False, False, 0)
+        def bt(txt, f, cl=None, liga=True): w = Gtk.Button(label=txt, sensitive=liga); cl and classe(w, cl); w.connect("clicked", lambda *_: f()); b.pack_start(w, False, False, 0)
+        espera = a.pacote in [p for _, p in self.fila] or (self.agora and self.agora[1] == a.pacote)
+        if espera: bt("Aguarde...", lambda: None, None, False)
+        elif self.esta(a):
+            if a.pacote == STEAM:
+                bt("Abrir", lambda: abrir("kairo-steam"), "principal")
+                if "wine-proton" in self.instalados: bt("Instalar o Proton", lambda: abrir("kairo-steam", proton()))
+            elif self.atalho(a.pacote): bt("Abrir", lambda: abrir_app(self.atalho(a.pacote)), "principal")
+            bt("Remover", lambda: self.confirmar(a))
+        elif a.pacote.startswith("web:"): bt("Instalar", lambda: self.por_web(a), "principal")
+        elif self.repo and a.pacote not in self.repo: bt("Indisponível no momento", lambda: None, None, False)
+        else: bt("Instalar", lambda: self.pedir("instalar", a.pacote), "principal")
+        if a.pacote == STEAM:
+            for x in ("O Kairo OS escolhe sozinho como abrir cada jogo. Se faltar o Proton, usado nos jogos de Windows, ele oferece o download na primeira vez.",
+                      "Jogos 3D precisam de placa de vídeo com driver próprio; numa máquina virtual, quase nenhum abre. Não funcionam: controles, realidade virtual, transmissão e a maioria dos jogos com antitrapaça.",
+                      "A Steam roda na sua conta: os jogos ficam na sua pasta pessoal e, como no Windows, enxergam os seus arquivos."): self.por(cx, rot(x, "suave", wrap=True, max_width_chars=90))
+        elif a.pacote.startswith("web:"):
+            emp = web.EMPRESA.get(web.LISTA[a.pacote[4:]][4])
+            for x in ("Abre o site oficial em janela própria, com ícone no menu Iniciar e na barra. Precisa de internet para funcionar.",
+                      f"Entre na sua conta {emp} uma vez: ela vale para todos os apps {'do' if emp == 'Google' else 'da'} {emp} instalados aqui, e fica separada dos seus navegadores." if emp else "A sua conta fica separada dos seus navegadores.",
+                      "Serviço de outra empresa, com as regras e os preços dela. A Kairoware não tem ligação com ela."): self.por(cx, rot(x, "suave", wrap=True, max_width_chars=90))
+        elif a.pacote.startswith("linux-"): self.por(cx, rot("Feito para Linux. Na primeira vez, a App Store também instala a camada de compatibilidade, que ocupa mais espaço.", "suave", wrap=True, max_width_chars=90))
+        if a.cat:
+            o = [x for x in dict(self.cat)[a.cat] if x is not a and self.tem(x)][:4]
+            if o: r = self.por(cx, rot("Mais em " + a.cat, "subtitulo")); r.set_margin_top(18); self.cartoes(cx, o)
+    def atalho(self, pacote):
+        if pacote == "chromium": return Gio.DesktopAppInfo.new("kairo-internet.desktop")
+        if pacote.startswith("web:"):
+            try: return Gio.DesktopAppInfo.new_from_filename(web.atalho(pacote[4:]))
+            except TypeError: return None
+        for l in saida("pkg", "query", "%Fp", pacote, prazo=10).splitlines():
+            if "/share/applications/" in l and l.endswith(".desktop"):
+                try: d = Gio.DesktopAppInfo.new_from_filename(l)
+                except TypeError: continue
+                if d and d.should_show(): return d
+        return None
+    def pesquisar(self, e):
+        q = e.get_text().strip(); self.ir("busca", q) if q else self.ir("inicio", None)
+    def p_busca(self, cx, q):
+        self.por(cx, rot(f"Resultados para “{q}”", "titulo")); n = simples(q); a = [x for x in self.apps.values() if self.tem(x) and n in simples(f"{x.nome} {x.pacote} {x.desc} {x.cat} {T(x.nome)} {T(x.desc)} {T(x.cat)}")]
+        if a: self.cartoes(cx, a)
+        # restante do servidor: primeiro o nome, depois a descrição; peças de programas e itens da base ficam de fora
+        en = " ".join(SENTIDO.get(w, w) for w in n.split()); pal = [w for w in en.split() if len(w) > 2]
+        def peso(k, v):
+            kk = k.casefold(); d = v[2].casefold()
+            if "freebsd" in kk + d or PARTE.match(k): return None
+            if n in kk: return (0 if kk.startswith(n) else 1, len(k), kk)
+            return (2 if v[3].startswith("games/") else 3, len(k), kk) if pal and all(re.search(r"\b" + re.escape(w), kk + " " + d) for w in pal) else None
+        r = sorted(((p, (k, v)) for k, v in self.repo.items() if len(n) > 1 and k not in self.apps and (p := peso(k, v))), key=lambda t: t[0]); r = [x for _, x in r]
+        if r: self.por(cx, rot("Outros programas feitos para o Kairo (descrição em inglês)", "subtitulo")); self.linhas(cx, r)
+        if not a and not r: self.por(cx, rot("Nada encontrado na App Store.", "suave"))
+        # Flathub, Snap Store e F-Droid: respondem depois, sem travar
+        if len(n) < 2: return
+        dr = [(*x, "play") for x in DROID_PLAY if n in simples(x[1])]; vd = Gtk.Box(spacing=10); vd.pack_start(rot("Aplicativos Android", "subtitulo"), True, True, 0); b = classe(Gtk.Button(label="Procurar na seção Android  ›"), "flat"); b.connect("clicked", lambda *_: self.ir("android", q)); vd.pack_end(b, False, False, 0); self.por(cx, vd); dr and self.cartoes_android(cx, dr)
+        self.por(cx, rot("Mais programas de Linux (Flathub e Snap Store)", "subtitulo")); l = self.por(cx, Gtk.Box(orientation=1, spacing=10))
+        def encher(res, txt=""):
+            if not l.get_parent(): return
+            [w.destroy() for w in l.get_children()]; self.linhas_fora(l, res) if res else l.add(rot(txt, "suave")); l.show_all()
+        if self.achados[0] == q: encher(self.achados[1], "Nada encontrado nessas lojas."); return
+        l.add(rot("Procurando...", "suave"))
+        def fio():
+            time.sleep(.5)          # espera o usuário terminar de digitar
+            if not l.get_parent(): return
+            try: res, txt = [Fora(*x) for x in fora.buscar(q) if x[1] not in NATIVOS], "Nada encontrado nessas lojas."
+            except fora.Falha: res, txt = None, "Sem acesso a essas lojas agora. Verifique a internet."
+            def x():
+                if res is not None: self.achados = (q, res)
+                encher(res or [], txt); return False
+            GLib.idle_add(x)
+        threading.Thread(target=fio, daemon=True).start()
+    # ---------- atualizações ----------
+    def procurar(self):
+        """Vê, sem travar a janela, o que tem versão nova: os programas e o próprio Kairo OS."""
+        if self.vendo: return
+        self.vendo = True
+        def fio():
+            novos = [x.split()[0].rpartition("-")[::2] for x in saida("pkg", "version", "-RUl", "<", prazo=60).splitlines() if x.strip()]
+            try: kairo = json.loads(saida("/usr/local/libexec/kairo-atualizar-motor", "ver", prazo=40))
+            except ValueError: kairo = None          # sem internet, ou o servidor não respondeu
+            datas = {}
+            for l in saida("pkg", "query", "-a", "%n|%t", prazo=30).splitlines():
+                n, _, t = l.partition("|")
+                if n in self.apps and t.isdigit(): datas[n] = int(t)
+            def pronto():
+                self.vendo = False; self.achado = novos, kairo if isinstance(kairo, dict) else None, datas; n = self.quantas(); q = self.nav[("atualizacoes", None)].conta; q.set_text(Cru(str(n))); q.set_visible(n > 0)
+                if self.pagina[0] == "atualizacoes": self.ir(*self.pagina, manter=True)
+            GLib.idle_add(pronto)
+        threading.Thread(target=fio, daemon=True).start()
+    def quantas(self):
+        """O núcleo e as bibliotecas contam como uma atualização cada: ninguém escolhe essas partes uma a uma."""
+        novos, kairo, _ = self.achado; return sum(n in self.apps for n, _ in novos) + any(n.startswith("FreeBSD-") for n, _ in novos) + any(n not in self.apps and not n.startswith("FreeBSD-") for n, _ in novos) + bool(kairo)
+    def atualizando(self): return bool(self.agora) and self.agora[0] in ("atualizar", "sistema", "atualizar-um", "catalogo")
+    def p_atualizacoes(self, cx, _):
+        novos, kairo, datas = self.achado or ([], None, {}); espera = self.achado is None or not self.pronto; n = self.quantas() if self.achado else 0; teste = os.path.exists("/etc/kairo-teste"); fora_tem = bool(fora.instalados())
+        self.topo_atual(cx, espera, n, novos, kairo, teste, fora_tem)
+        if espera: self.automatico(cx); return
+        if kairo: self.cartao_kairo(cx, kairo)
+        progs = sorted(((self.apps[p], v) for p, v in novos if p in self.apps), key=lambda x: simples(x[0].nome)); base = [p for p, _ in novos if p.startswith("FreeBSD-")]; pecas = [(p, v) for p, v in novos if p not in self.apps and p not in base]
+        if progs or base or pecas:
+            self.secao(cx, "Programas"); c = classe(Gtk.Box(orientation=1), "cartao", "lista"); self.por(cx, c)
+            for a, v in progs: self.linha_atual(c, icone_app(a, 44), Cru(a.nome), self.versoes(a.pacote, v), None if DELICADO.fullmatch(a.pacote) else a)
+            if base: self.linha_atual(c, imagem(os.path.join(AQUI, "icones", "kairo.png"), 44), "Núcleo e sistema", f"{len(base)} componentes. Entram juntos, em Atualizar tudo")
+            if pecas: self.linha_atual(c, icone("pacote", 44), "Bibliotecas e componentes", "1 item usado pelos programas" if len(pecas) == 1 else f"{len(pecas)} itens usados pelos programas", itens=pecas)
+        lim = time.time() - 30*86400; rec = sorted(((t, p) for p, t in datas.items() if t > lim), reverse=True)[:6]
+        if rec:
+            self.secao(cx, "Instalados ou atualizados há pouco"); g = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True); self.por(cx, g)
+            for i, (t, p) in enumerate(rec):
+                b = classe(Gtk.Button(), "cartao", "app"); h = Gtk.Box(spacing=12, margin=6); b.add(h); h.pack_start(icone_app(self.apps[p], 36), False, False, 0); x = Gtk.Box(orientation=1, valign=Gtk.Align.CENTER); h.pack_start(x, True, True, 0)
+                x.add(rot(Cru(self.apps[p].nome), "nome", ellipsize=Pango.EllipsizeMode.END)); x.add(rot(dia(t), "suave")); b.connect("clicked", lambda _, a=self.apps[p]: self.ir("app", a)); g.attach(b, i % 3, i // 3, 1, 1)
+        self.automatico(cx)
+    def topo_atual(self, cx, espera, n, novos, kairo, teste, fora_tem):
+        """A faixa colorida: diz em uma frase como está o computador e tem o botão principal."""
+        anda = self.atualizando(); parado = not espera and not anda; em_dia = parado and not n and (kairo is not None or teste)
+        f = classe(Gtk.Box(spacing=26), "faixa", "atual", "capa-ok" if em_dia else "capa-azul"); self.por(cx, f); self.disco = Disco("anda" if anda else "busca" if espera else "nova" if n else "ok" if em_dia else "duvida"); f.pack_start(self.disco, False, False, 0)
+        t = Gtk.Box(orientation=1, spacing=6, valign=Gtk.Align.CENTER); f.pack_start(t, True, True, 0)
+        if anda: tit, sub = self.titulo, "Pode continuar usando o computador. Não desligue até terminar."
+        elif espera: tit, sub = "Procurando atualizações", "Isso leva alguns instantes."
+        elif n: tit, sub = "1 atualização disponível" if n == 1 else f"{n} atualizações disponíveis", "Seus arquivos e suas configurações continuam como estão."
+        elif em_dia: tit, sub = "Tudo está atualizado", "O Kairo OS e os seus programas estão na versão mais nova."
+        else: tit, sub = "Não foi possível conferir o Kairo OS", "Verifique a internet e procure de novo. Os programas não têm atualização na última lista baixada."
+        self.atual_tit = rot(tit, "titulo", wrap=True); t.add(self.atual_tit); self.atual_sub = rot(sub, wrap=True, max_width_chars=60); t.add(self.atual_sub)
+        try: q = dia(os.path.getmtime("/var/db/kairo/lista.conferida"), True)
+        except OSError: q = ""
+        if q and parado: t.add(rot(f"Última busca: {q}", "olho"))
+        self.atual_bar = None
+        if anda: self.atual_bar = Gtk.ProgressBar(margin_top=8); t.add(self.atual_bar); return
+        h = Gtk.Box(spacing=10, margin_top=8); t.add(h)
+        if parado and (n or fora_tem) and not teste: b = classe(Gtk.Button(label="Atualizar tudo", sensitive=not self.agora), "claro"); b.connect("clicked", lambda *_: self.pedir("atualizar", None)); h.pack_start(b, False, False, 0)
+        if not espera and not teste: b = classe(Gtk.Button(label="Procurar agora", sensitive=not self.agora), "vidro"); b.connect("clicked", lambda *_: self.pedir("catalogo", None)); h.pack_start(b, False, False, 0)
+        if parado and fora_tem and not n: t.add(rot("Atualizar tudo também confere os programas do Flathub e da Snap Store.", "olho", wrap=True))
+    def cartao_kairo(self, cx, k):
+        c = classe(Gtk.Box(orientation=1, spacing=16), "cartao", "kairo-novo"); self.por(cx, c); h = Gtk.Box(spacing=18); c.add(h); h.pack_start(imagem(os.path.join(AQUI, "icones", "kairo.png"), 64), False, False, 0); t = Gtk.Box(orientation=1, spacing=6, valign=Gtk.Align.CENTER); h.pack_start(t, True, True, 0)
+        t.add(rot(Cru(f"Kairo OS {k['versao']}"), "grande")); s = Gtk.Box(spacing=8); t.add(s); mb = virgula(f"{max(k['tamanho']/1048576, .1):.1f} MB")
+        for x in (Cru(f"{k['atual']}  →  {k['versao']}"), f"Download de {mb}"): s.pack_start(classe(rot(x), "etiqueta"), False, False, 0)
+        b = classe(Gtk.Button(label="Atualizar só o Kairo OS", valign=Gtk.Align.CENTER, sensitive=not self.agora), "principal"); b.connect("clicked", lambda *_: self.pedir("sistema", None)); h.pack_end(b, False, False, 0)
+        l = [str(x) for x in k["novidades"]]
+        if not l: return
+        c.add(Gtk.Separator()); c.add(rot("O que há de novo", "nome")); g = Gtk.Grid(column_spacing=28, row_spacing=16, column_homogeneous=True); c.add(g)
+        def por(de, ate):
+            for i, x in enumerate(l[de:ate], de):
+                a, _, r = x.partition(": "); tit = r and len(a) < 60; v = Gtk.Box(orientation=1, spacing=2, valign=Gtk.Align.START); d = Gtk.Box(spacing=11); d.pack_start(classe(Gtk.Box(valign=Gtk.Align.START, margin_top=px(6)), "pingo"), False, False, 0); d.pack_start(v, True, True, 0)
+                if tit: v.add(rot(Cru(a), "nome", wrap=True, max_width_chars=30))
+                r = r if tit else x; v.add(rot(Cru(r[:1].upper() + r[1:]), "suave" if tit else "texto", wrap=True, max_width_chars=30)); g.attach(d, i % 2, i // 2, 1, 1)
+            g.show_all()
+        por(0, 4)
+        if len(l) > 4: m = classe(Gtk.Button(label=f"Mostrar todas as {len(l)} novidades", halign=Gtk.Align.START), "obter"); m.connect("clicked", lambda w: (w.destroy(), por(4, None))); c.add(m)
+    def versoes(self, p, velha):
+        nova = self.repo[p][0] if p in self.repo else ""; a, b = (re.sub(r"[_,]\d+", "", x) for x in (velha, nova))          # 1.2_3,1: só o 1.2 é do programa; o resto é a contagem do pacote
+        return Cru(f"{a}  →  {b}") if b and a != b else f"Versão {a}, com correções"
+    def linha_atual(self, c, img, nome, sub, app=None, itens=None):
+        if c.get_children(): c.add(Gtk.Separator())
+        h = Gtk.Box(spacing=14, margin_top=9, margin_bottom=9); c.add(h); h.pack_start(img, False, False, 0); t = Gtk.Box(orientation=1, spacing=2, valign=Gtk.Align.CENTER); h.pack_start(t, True, True, 0); t.add(rot(nome, "nome")); t.add(rot(sub, "suave", ellipsize=Pango.EllipsizeMode.END))
+        if app:
+            esp = ("atualizar-um", app.pacote) in self.fila + [self.agora] or bool(self.agora) and self.agora[0] == "atualizar"
+            b = classe(Gtk.Button(label="Aguarde" if esp else "Atualizar", sensitive=not esp, valign=Gtk.Align.CENTER), "obter"); b.connect("clicked", lambda *_: self.pedir("atualizar-um", app.pacote)); h.pack_end(b, False, False, 0)
+        if itens:
+            r = Gtk.Revealer(); g = Gtk.Grid(column_spacing=28, row_spacing=5, column_homogeneous=True, margin_start=px(58), margin_bottom=12); r.add(g); c.add(r); vis = [x for x in itens if "freebsd" not in x[0].casefold()]
+            for i, (p, v) in enumerate(vis[:60]): g.attach(rot(Cru(p), "suave", ellipsize=Pango.EllipsizeMode.END), i % 3, i // 3, 1, 1)
+            if len(itens) > 60: g.attach(rot(f"e mais {len(itens) - 60}", "suave"), 0, 21, 1, 1)
+            b = classe(Gtk.Button(label="Ver quais", valign=Gtk.Align.CENTER), "obter", "tem"); h.pack_end(b, False, False, 0); b.connect("clicked", lambda w: (r.set_reveal_child(not r.get_reveal_child()), w.set_label("Ver quais" if not r.get_reveal_child() else "Esconder")))
+    def automatico(self, cx):
+        c = classe(Gtk.Box(spacing=16), "cartao"); self.por(cx, c); c.pack_start(icone("atualizacoes", 40), False, False, 0); t = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); c.pack_start(t, True, True, 0); t.add(rot("Atualizar os programas sozinho", "nome")); t.add(rot("O Kairo OS procura versões novas várias vezes por dia e instala quando o programa está fechado. As partes do sistema esperam o botão Atualizar tudo.", "suave", wrap=True))
+        ch = Gtk.Switch(active=not os.path.exists("/var/db/kairo/programas-manual"), valign=Gtk.Align.CENTER, sensitive=not os.path.exists("/etc/kairo-teste")); c.pack_end(ch, False, False, 0)
+        def virar(w, sim):
+            if self.autorizar() and subprocess.run(["sudo", "-n", MOTOR, "sozinho", "sim" if sim else "nao"], capture_output=True).returncode == 0: w.set_state(sim)
+            else: w.handler_block(sinal); w.set_active(w.get_state()); w.handler_unblock(sinal)
+            return True
+        sinal = ch.connect("state-set", virar)
+
+    # ---------- instalar, remover, atualizar ----------
+    def confirmar(self, a):
+        if a.pacote.startswith("web:"):
+            i = a.pacote[4:]; ultimo = not any(o != i and web.instalado(o) for o in web.LISTA)
+            if web.aberto(i) or ultimo and web.janelas(): avisar("Feche os outros apps da web antes de remover." if ultimo else f"Feche o {a.nome} antes de remover.", "", self); return
+            if confirmar(self, f"Remover {a.nome}?", "O que está na sua conta continua na internet." + (" Como é o último app da web, as contas usadas neles saem deste computador." if ultimo else ""), "Remover", "destructive-action", ("user-trash",)): web.remover(i); self.ir(*self.pagina, manter=True)
+            return
+        if confirmar(self, f"Remover {a.nome}?", "Seus documentos não são apagados.", "Remover", "destructive-action", ("user-trash",)): self.fora_nomes[a.pacote] = a.nome; self.pedir(a.tipo + "-remover" if isinstance(a, Fora) else "remover", a.pacote)
+    def pedir(self, acao, pacote):
+        if (acao, pacote) in self.fila or self.agora == (acao, pacote): return
+        if not self.autorizar(): return
+        self.fila.append((acao, pacote)); self.proximo(); self.ir(*self.pagina, manter=True)
+    def autorizar(self): return autorizar(self, "Digite sua senha para mudar os programas")
+    def proximo(self):
+        if self.agora or not self.fila: return
+        if not self.autorizar(): self.fila.clear(); return      # a autorização pode ter vencido durante uma instalação longa
+        self.agora = acao, pac = self.fila.pop(0); nome = self.apps[pac].nome if pac in self.apps else self.fora_nomes.get(pac, pac or "")
+        self.titulo = {"instalar": f"Instalando {nome}", "web": f"Instalando {nome}", "remover": f"Removendo {nome}", "atualizar": "Atualizando tudo", "atualizar-um": f"Atualizando {nome}", "sistema": "Atualizando o Kairo OS", "catalogo": "Buscando a lista de programas", "windows": "Instalando o suporte a Windows", "android": "Instalando o suporte a Android", "linux": "Instalando a camada Linux", "linux-tirar": f"Removendo {nome}", "linux-deb": f"Instalando {os.path.basename(nome)}", **{f"{t}-{x}": f"{y} {os.path.basename(nome)}" for t in LOJAS for x, y in (("instalar", "Instalando"), ("remover", "Removendo"))}}[acao]
+        self.pe.set_no_show_all(False); self.pe.show(); self.andar(0, self.titulo)
+        executar(["sudo", "-n", MOTOR, acao] + ([pac.split(":", 1)[1] if acao.split("-")[0] in LOJAS else pac] if pac else []), lambda f, t: self.andar(f, self.titulo + t), self.fim)
+    def andar(self, f, t):
+        a, _, b = t.partition(": "); x = T(b[:1].upper() + b[1:]); t2 = T(a) + (": " + x[:1].lower() + x[1:] if b else "")          # cada parte se traduz sozinha
+        self.pe_txt.set_text(Cru(t2) + (f"  (mais {len(self.fila)} na fila)" if self.fila else "")); self.pe_bar.set_fraction(min(f, 1)); self.pe_pct.set_text(f"{f*100:.0f}%"); self.andar_topo(f, t)
+    def andar_topo(self, f, t):
+        if self.pagina[0] != "atualizacoes" or not self.atual_bar: return
+        a, _, b = t.partition(": "); self.atual_tit.set_text(a); self.atual_bar.set_fraction(min(f, 1)); self.disco.f = min(f, 1); b and self.atual_sub.set_text(b[:1].upper() + b[1:])
+    def fim(self, ok, log):
+        acao, pac = self.agora; self.agora = None; self.pe.hide()
+        if ok and acao == "web": web.instalar(pac[4:])
+        if not ok:
+            det = motivo(log)
+            avisar({"instalar": "Não foi possível instalar.", "web": "Não foi possível instalar.", "remover": "Não foi possível remover.", "atualizar": "A atualização não terminou.", "atualizar-um": "A atualização não terminou.", "sistema": "A atualização não terminou.", "catalogo": "Não foi possível buscar a lista de programas."}.get(acao, "Não foi possível concluir."), det, self)
+        else:
+            av = [l[7:] for l in log if l.startswith("AVISO: ")]
+            if av: avisar("Concluído, com um aviso.", "\n".join(av), self)
+            elif not self.fila and acao != "catalogo": import kairo_som; kairo_som.tocar("pronto")
+        self.recarregar(self.proximo)
+    def sair(self, *_):
+        if not self.agora or self.agora[0] == "catalogo": return False          # a lista continua sendo buscada sem a janela
+        avisar("Aguarde o fim da operação.", "Fechar agora poderia deixar o programa pela metade.", self); return True
+
+if __name__ == "__main__":
+    GLib.set_prgname("kairo-loja"); estilo(); a = sys.argv[1:]; op = a[0] if len(a) == 2 and a[0].startswith("--") else None
+    Loja("" if op else " ".join(a), pagina=a[1] if op == "--pagina" and a[1] in ("android", "compat", "atualizacoes", "instalados", "sobre") else None, deb=a[1] if op == "--deb" else None)
+    GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()

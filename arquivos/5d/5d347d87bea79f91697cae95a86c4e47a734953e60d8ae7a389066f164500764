@@ -1,0 +1,9 @@
+#!/bin/sh
+# O Prism Launcher chama isto antes de abrir o Minecraft. Só na primeira vez de cada instalação do jogo, e só em placa de vídeo antiga,
+# começa com o vídeo leve. Depois, quem manda é o que a pessoa escolher nas opções do jogo
+o=${INST_MC_DIR:-}/options.txt
+[ -d "${INST_MC_DIR:-}" ] && [ ! -e "$o" ] || exit 0
+if kairo-python -c 'import sys; sys.path[0] = "/usr/local/share/kairo"; import kairo_analise; sys.exit(not kairo_analise.video_antigo())' 2>/dev/null; then
+	printf '%s\n' renderDistance:6 simulationDistance:5 graphicsMode:0 fancyGraphics:false ao:false 'renderClouds:"false"' particles:1 mipmapLevels:0 entityShadows:false biomeBlendRadius:0 maxFps:60 enableVsync:false > "$o"
+fi
+exit 0

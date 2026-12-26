@@ -1,0 +1,3 @@
+#!/bin/sh
+# Kairo Game Library: faz os jogos de Linux rodarem. Uso: kairo-jogos ARQUIVO-OU-PASTA | --jogar JOGO | --lista | --tirar JOGO
+exec kairo-python /usr/local/share/kairo/kairo_biblioteca.py "$@"

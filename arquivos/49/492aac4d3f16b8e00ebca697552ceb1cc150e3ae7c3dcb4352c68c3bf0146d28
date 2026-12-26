@@ -1,0 +1,47 @@
+#!/bin/sh
+# "Abra isto com o programa certo": o pedido padrão que OBS, VLC, Discord e outros fazem para mostrar uma pasta, um arquivo ou um endereço.
+# Fica à frente do pacote xdg-utils, que pode faltar e, quando existe, procura um gerenciador de arquivos que o Kairo não tem.
+case "${1:-}" in
+	--version) echo "xdg-open (Kairo OS)"; exit 0 ;;
+	--help) echo "Uso: xdg-open {arquivo | pasta | endereço}"; exit 0 ;;
+	""|-*) echo "Uso: xdg-open {arquivo | pasta | endereço}" >&2; exit 1 ;;
+esac
+# file:///V%C3%ADdeos vira /Vídeos
+decifrar() {
+	s=$1; o=
+	while :; do
+		case "$s" in *%*) ;; *) break ;; esac
+		o=$o${s%%"%"*}; s=${s#*"%"}
+		case "$s" in [0-9a-fA-F][0-9a-fA-F]*) t=${s#??}; o=$o$(printf "\\$(printf %03o "0x${s%"$t"}")"); s=$t ;; *) o=$o% ;; esac
+	done
+	printf %s "$o$s"
+}
+# O programa que chamou pode trazer bibliotecas próprias e outro caminho de comandos
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONPATH PYTHONHOME
+export PATH="/usr/local/libexec/kairo-comandos:/usr/local/bin:/usr/bin:/bin:$PATH"
+r=${XDG_CACHE_HOME:-$HOME/.cache}/kairo/abrir.txt; mkdir -p "${r%/*}" 2>/dev/null; [ -w "${r%/*}" ] || r=/dev/null
+[ ! -f "$r" ] || [ "$(wc -c < "$r")" -lt 20000 ] || : > "$r"
+echo "$(date '+%d/%m %H:%M:%S') $1" >> "$r"
+c=
+case "$1" in
+	file://*) c=${1#file://}; c=$(decifrar "/${c#*/}") ;;
+	*://*|mailto:*) ;;
+	*) c=$1 ;;
+esac
+if [ -n "$c" ]; then
+	# Uma pasta de gravações pode ainda não existir: abre a mais próxima que existe, em vez de não fazer nada
+	if [ ! -e "$c" ]; then
+		p=$c; while [ ! -d "$p" ] && [ "$p" != / ] && [ "$p" != . ]; do p=$(dirname "$p"); done
+		echo "  não existe; abrindo $p" >> "$r"
+		case "$p/" in "$HOME"/*) c=$p ;; *) echo "xdg-open: $c: não existe" >&2; exit 2 ;; esac
+	fi
+	if [ -d "$c" ]; then nohup kairo-arquivos "$(cd "$c" && pwd)" </dev/null >>"$r" 2>&1 & exit 0; fi
+	set -- "$(cd "$(dirname "$c")" && pwd)/$(basename "$c")"
+fi
+exec kairo-python -c '
+import sys
+from gi.repository import Gio, GLib
+u = sys.argv[1]
+try: Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(u).get_uri() if u[0] == "/" else u, None)
+except GLib.Error as e: print("  " + e.message); sys.exit(3)
+' "$1" </dev/null >>"$r" 2>&1

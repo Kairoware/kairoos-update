@@ -1,0 +1,213 @@
+"""Kairo Terminal: abas, vidro, PowerShell e os outros interpretadores do computador.
+Uso: kairo-terminal [--pasta=PASTA] [--titulo=TEXTO] [--perfil=kairo|powershell|python|linux|admin] [--script=ARQUIVO.ps1] [-x COMANDO ...]
+Quem desenha o texto é a biblioteca VTE, a mesma do terminal do Xfce, que segue instalado como reserva."""
+import pwd, shlex, signal, urllib.parse
+from kairo_comum import *
+from gi.repository import Pango
+try: gi.require_version("Vte", "2.91"); from gi.repository import Vte
+except (ValueError, ImportError): os.execvp("xterm", ["xterm", "-fa", "DejaVu Sans Mono", "-fs", "11", "-bg", "#0b1020", "-fg", "#e6ecfb"] + (["-e", *sys.argv[sys.argv.index("-x") + 1:]] if "-x" in sys.argv else []))          # sem a biblioteca, o terminal de reserva
+from kairo_cores import rgb
+C, S, A = Gdk.ModifierType.CONTROL_MASK, Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.MOD1_MASK
+CASA = os.path.expanduser("~"); PS1 = os.path.join(AQUI, "kairo.ps1"); COMPLETO = "/compat/kairo/completo/etc/kairo-pronto"
+ESCURO = "#1b2338 #ff6b81 #5fd8a0 #ffc56b #6aa5ff #b78bff #58d5e8 #dce5fa #5b678a #ff93a3 #8ceabd #ffd894 #96c0ff #d0b0ff #8de6f3 #ffffff".split()
+CLARO = "#1d2540 #c42a45 #15804f #9a6200 #1f5fd0 #7a3fd0 #0f7c90 #55607c #8591b2 #dd4560 #1f9c63 #b97a10 #3a7bea #9560e8 #1597ad #131a30".split()
+def cor(h, a=1.): c = Gdk.RGBA(); c.parse(h); c.alpha = a; return c
+def tem(cmd): return shutil.which(cmd)
+def perfis():
+    """(chave, nome, ícone, está instalado)"""
+    return [("kairo", "Terminal", ["utilities-terminal-symbolic"], True), ("powershell", "PowerShell", ["utilities-terminal-symbolic"], bool(tem("pwsh"))), ("python", "Python", ["text-x-python-symbolic", "text-x-script-symbolic"], True)] + \
+           ([("linux", "Linux (Debian)", ["computer-symbolic"], True)] if os.path.exists(COMPLETO) else []) + [("admin", "Administrador", ["security-high-symbolic", "dialog-password-symbolic"], True)]
+def comando(perfil):
+    if perfil == "powershell":
+        # Faz parte do sistema. Se ainda estiver baixando (atualização recente), a aba termina a instalação e já abre
+        abre = ["pwsh", "-NoLogo", "-NoExit", "-Command", f". '{PS1}'"]
+        return abre if tem("pwsh") else ["sh", "-c", 'echo "$1"; echo; kpm instalar powershell && { hash -r; shift; clear; exec "$@"; }; echo; echo "$0"; exec "${SHELL:-/bin/sh}"', T("O PowerShell não foi instalado. Verifique a internet e tente de novo."), T("O PowerShell ainda não está neste computador. Instalando:"), *abre]
+    if perfil == "python": return [tem("kairo-python") or tem("python3") or "python3", "-q"]
+    if perfil == "linux": return ["kairo-linux", "--completo", "bash"]
+    if perfil == "admin": return ["sudo", "-i"] if os.getuid() else [os.environ.get("SHELL") or "/bin/sh"]
+    try: sh = pwd.getpwuid(os.getuid()).pw_shell
+    except KeyError: sh = ""
+    return [sh if sh and os.access(sh, os.X_OK) else "/bin/sh"]
+class Aba(Gtk.Box):
+    """Um terminal, com a barra de rolagem e a faixa que aparece quando o programa termina."""
+    def __init__(self, jan, perfil, onde, cmd=None, titulo=None):
+        super().__init__(orientation=1); self.jan, self.perfil, self.fixo, self.pid, self.cmd = jan, perfil, titulo, 0, cmd; self.set_name("aba")
+        t = self.t = Vte.Terminal(); t.set_scrollback_lines(20000); t.set_scroll_on_output(False); t.set_scroll_on_keystroke(True); t.set_mouse_autohide(True); t.set_allow_hyperlink(True); t.set_bold_is_bright(False); t.set_clear_background(False); t.set_audible_bell(False)
+        h = Gtk.Box(); self.pack_start(h, True, True, 0); t.set_margin_start(px(12)); t.set_margin_top(px(6)); h.pack_start(t, True, True, 0); h.pack_end(Gtk.Scrollbar(orientation=1, adjustment=t.get_vadjustment()), False, False, 0)
+        try: self.link = t.match_add_regex(Vte.Regex.new_for_match(r"(https?|ftp)://[^\s<>\"'`]+[^\s<>\"'`.,;:!?)\]]", -1, 0x400 | 0x8), 0); t.match_set_cursor_name(self.link, "pointer")          # PCRE2: várias linhas, sem diferenciar maiúsculas
+        except GLib.Error: pass
+        t.connect("window-title-changed", lambda *_: self.nomear()); t.connect("current-directory-uri-changed", lambda *_: self.nomear()); t.connect("child-exited", self.saiu); t.connect("button-press-event", self.botao); t.connect("bell", lambda *_: self.sino())
+        t.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY); t.drag_dest_add_uri_targets(); t.drag_dest_add_text_targets(); t.connect("drag-data-received", self.soltaram)
+        self.rot = Gtk.Label(ellipsize=Pango.EllipsizeMode.MIDDLE, width_chars=8, max_width_chars=22); self.tampa = classe(Gtk.Box(spacing=px(2)), "aba"); b = Gtk.EventBox(visible_window=False); x = Gtk.Box(spacing=px(8), margin_start=px(12), margin_top=px(6), margin_bottom=px(6)); b.add(x); x.add(imagem(next((p[2] for p in perfis() if p[0] == perfil), ["utilities-terminal-symbolic"]), 15)); x.add(self.rot); self.tampa.pack_start(b, True, True, 0)
+        f = classe(Gtk.Button(tooltip_text="Fechar aba", valign=Gtk.Align.CENTER), "redondo", "fechar-aba"); f.add(imagem(["window-close-symbolic"], 11)); f.connect("clicked", lambda *_: jan.fechar(self)); self.tampa.pack_end(f, False, False, 0)
+        b.connect("button-press-event", lambda _, e: e.button == 2 and (jan.fechar(self) or True)); self.tampa.show_all(); self.vestir(); self.nomear(); self.show_all(); self.comecar(onde)
+    def comecar(self, onde):
+        onde = onde if onde and os.path.isdir(onde) else CASA; cmd = self.cmd or comando(self.perfil); env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "KairoTerminal"}
+        if self.jan.livro.get_n_pages(): env["KAIRO_FETCH"] = "1"          # o resumo do computador só na primeira aba
+        env.update(POWERSHELL_TELEMETRY_OPTOUT="1", DOTNET_CLI_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")          # nada de estatísticas; quem atualiza é o Kairo
+        for k in ("KAIRO_ABERTURA", "WINDOWID"): env.pop(k, None)
+        def foi(_, pid, erro, *__):
+            if erro: self.t.feed((T("Não foi possível abrir: ") + erro.message + "\r\n").encode()); self.pid = 0
+            else: self.pid = pid
+        self.t.spawn_async(Vte.PtyFlags.DEFAULT, onde, cmd, [f"{k}={v}" for k, v in env.items()], GLib.SpawnFlags.SEARCH_PATH, None, None, -1, None, foi)
+    def vestir(self):
+        """Letra e cores do modo claro ou escuro."""
+        c = ler_config(); j = c["terminal"] if isinstance(c["terminal"], dict) else {}; claro = c["modo"] == "claro"; self.t.set_font(Pango.FontDescription(j.get("letra") or "DejaVu Sans Mono 11")); d = cor_destaque(c)
+        self.t.set_colors(cor("#131a30" if claro else "#e6ecfb"), cor("#ffffff" if claro else "#0b1020", .0), [cor(x) for x in (CLARO if claro else ESCURO)]); self.t.set_color_cursor(cor(d)); self.t.set_color_cursor_foreground(cor("#ffffff")); self.t.set_color_highlight(cor(d, .45)); self.t.set_color_highlight_foreground(None)
+    # --- nome e pasta ---
+    def pasta(self):
+        u = self.t.get_current_directory_uri()
+        if u: p = urllib.parse.unquote(urllib.parse.urlparse(u).path)
+        elif not self.pid: p = ""
+        elif BSD: p = (saida("procstat", "-h", "pwdx", str(self.pid)).split(": ", 1) + [""])[1].strip()
+        else:
+            try: p = os.readlink(f"/proc/{self.pid}/cwd")
+            except OSError: p = ""
+        return p if os.path.isdir(p) else CASA
+    def nomear(self):
+        n = next((p[1] for p in perfis() if p[0] == self.perfil), "Terminal"); u = self.t.get_current_directory_uri(); d = urllib.parse.unquote(urllib.parse.urlparse(u).path) if u else ""
+        t = self.fixo or self.t.get_window_title() or (("~" if d == CASA else os.path.basename(d) or d) if d else "") or T(n); self.nome = t if self.fixo or self.perfil == "kairo" or t == T(n) else f"{T(n)}: {t}"; self.rot.set_text(Cru(self.nome)); self.tampa.set_tooltip_text(Cru(d or self.nome)); self.jan.titular()
+    def ocupada(self):
+        """Há um programa rodando além do interpretador?"""
+        try: g = os.tcgetpgrp(self.t.get_pty().get_fd()); return bool(self.pid) and g > 0 and g != self.pid
+        except (OSError, AttributeError): return False
+    def sino(self): classe(self.tampa, "chama") if self.jan.atual() is not self else None
+    def saiu(self, _, cod):
+        self.pid = 0
+        if cod and self.cmd: self.t.feed(f"\r\n\x1b[2m[{T('o programa terminou')}]\x1b[0m\r\n".encode()); return          # um comando que falhou: a mensagem dele fica na tela
+        self.jan.tirar(self)
+    # --- mouse ---
+    def endereco(self, e): return self.t.hyperlink_check_event(e) or (self.t.match_check_event(e) or (None, 0))[0]
+    def botao(self, _, e):
+        u = self.endereco(e)
+        if e.button == 1 and e.state & C and u: self.ir_a(u); return True
+        if e.button == 3 and not e.state & S: self.jan.menu(self, e, u); return True
+        return False
+    def ir_a(self, u):
+        try: Gio.AppInfo.launch_default_for_uri(u, self.get_display().get_app_launch_context())
+        except GLib.Error as e: avisar("Não foi possível abrir o endereço.", Cru(e.message), self.jan)
+    def soltaram(self, _, ctx, x, y, d, info, t):
+        us = d.get_uris(); ps = [Gio.File.new_for_uri(u).get_path() or u for u in us or []]; s = " ".join(self.citar(p) for p in ps) + " " if ps else d.get_text() or ""; s and self.t.paste_text(s); self.t.grab_focus()
+    def citar(self, p): return "'" + p.replace("'", "''") + "'" if self.perfil == "powershell" else shlex.quote(p)
+class Terminal(Gtk.Window):
+    abertas = []
+    def __init__(self):
+        super().__init__(title="Terminal"); self.set_default_size(px(900), px(560)); vidrar(self); classe(self, "terminal"); self.set_icon_from_file(os.path.join(AQUI, "icones", "terminal.png")); Terminal.abertas.append(self); self.letra = 1.
+        v = Gtk.Box(orientation=1); self.add(v); topo = classe(Gtk.Box(spacing=px(6)), "topo-abas"); v.pack_start(topo, False, False, 0); self.fita = Gtk.Box(spacing=px(6)); r = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, hscrollbar_policy=Gtk.PolicyType.EXTERNAL, propagate_natural_width=True); r.add(self.fita); self.rol = r; topo.pack_start(r, False, True, 0)
+        r.add_events(Gdk.EventMask.SCROLL_MASK); r.connect("scroll-event", lambda w, e: (lambda a: a.set_value(a.get_value() + (60 if e.direction in (Gdk.ScrollDirection.DOWN, Gdk.ScrollDirection.RIGHT) else -60)))(r.get_hadjustment()) or True)
+        def bt(ic, dica, f): b = classe(Gtk.Button(tooltip_text=dica, valign=Gtk.Align.CENTER), "redondo", "mini"); b.add(imagem(ic, 14)); b.connect("clicked", f); return b
+        topo.pack_start(bt(["list-add-symbolic"], "Nova aba", lambda *_: self.nova()), False, False, 0); topo.pack_start(bt(["pan-down-symbolic", "go-down-symbolic"], "Escolher o que abrir", self.escolher), False, False, 0); topo.pack_end(bt(["open-menu-symbolic", "view-more-symbolic"], "Opções", self.opcoes), False, False, 0); topo.pack_end(bt(["edit-find-symbolic"], "Procurar no texto", lambda *_: self.procurar()), False, False, 0)
+        self.livro = Gtk.Notebook(show_tabs=False, show_border=False); self.barra = Gtk.SearchBar(); h = Gtk.Box(spacing=px(6)); self.busca = Gtk.SearchEntry(width_chars=34, placeholder_text="Procurar"); h.add(self.busca); h.add(bt(["go-up-symbolic"], "Anterior", lambda *_: self.achar(-1))); h.add(bt(["go-down-symbolic"], "Próxima", lambda *_: self.achar(1))); self.barra.add(h); self.barra.connect_entry(self.busca); v.pack_start(self.barra, False, False, 0)
+        self.busca.connect("search-changed", lambda *_: self.achar(-1, True)); self.busca.connect("activate", lambda *_: self.achar(-1)); self.busca.connect("stop-search", lambda *_: (self.barra.set_search_mode(False), self.focar()))
+        v.pack_start(self.livro, True, True, 0); self.livro.connect("switch-page", lambda _, p, n: GLib.idle_add(self.mudou)); self.connect("key-press-event", self.tecla); self.connect("delete-event", self.sair); self.connect("destroy", self.fim); self.cheia = False
+        self.connect("window-state-event", lambda _, e: setattr(self, "cheia", bool(e.new_window_state & Gdk.WindowState.FULLSCREEN))); self.show_all()
+    # --- abas ---
+    def abas(self): return [self.livro.get_nth_page(i) for i in range(self.livro.get_n_pages())]
+    def atual(self): return self.livro.get_nth_page(self.livro.get_current_page())
+    def focar(self): a = self.atual(); a and a.t.grab_focus()
+    def nova(self, perfil=None, onde=None, cmd=None, titulo=None):
+        a = self.atual(); c = ler_config()["terminal"]; perfil = perfil or (c.get("perfil") if isinstance(c, dict) else None) or "kairo"; n = Aba(self, perfil, onde or (a.pasta() if a else None), cmd, titulo); n.t.set_font_scale(self.letra)
+        i = self.livro.append_page(n, None); self.fita.pack_start(n.tampa, False, False, 0); self.arrastar(n); self.livro.set_current_page(i); GLib.idle_add(self.focar); return n
+    def arrastar(self, n):
+        """Arrastar uma aba para os lados muda a ordem."""
+        w = n.tampa.get_children()[0]; w.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
+        def anda(_, e):
+            if not e.state & Gdk.ModifierType.BUTTON1_MASK: return False
+            ok, x, y = True, *(w.translate_coordinates(self.fita, int(e.x), 0) or (0, 0)); ts = self.abas(); i = ts.index(n)
+            for j, o in enumerate(ts):
+                r = o.tampa.get_allocation()
+                if j != i and r.x <= x <= r.x + r.width and (x > r.x + r.width/2 if j > i else x < r.x + r.width/2): self.livro.reorder_child(n, j); self.fita.reorder_child(n.tampa, j); break
+            return False
+        w.connect("motion-notify-event", anda); w.connect("button-press-event", lambda _, e: e.button == 1 and (self.livro.set_current_page(self.abas().index(n)), self.focar()) and False)
+    def mudou(self):
+        a = self.atual()
+        for o in self.abas(): s = o.tampa.get_style_context(); (s.add_class if o is a else s.remove_class)("atual")
+        if a:
+            a.tampa.get_style_context().remove_class("chama"); self.titular(); r, h = a.tampa.get_allocation(), self.rol.get_hadjustment()
+            if r.width > 1: h.clamp_page(r.x, r.x + r.width)
+        return False
+    def titular(self): a = self.atual() if hasattr(self, "livro") else None; a and self.set_title(Cru(a.nome))
+    def fechar(self, a):
+        if a.ocupada() and not confirmar(self, "Fechar esta aba?", "Ainda há um programa rodando nela.", "Fechar", "destructive-action", ("utilities-terminal",)): return
+        self.tirar(a)
+    def tirar(self, a):
+        if a not in self.abas(): return
+        a.t.disconnect_by_func(a.saiu); a.pid and self.soltar(a); self.fita.remove(a.tampa); self.livro.remove_page(self.livro.page_num(a)); a.destroy(); self.destroy() if not self.livro.get_n_pages() else self.focar()
+    def soltar(self, a):
+        try: os.kill(a.pid, signal.SIGHUP)
+        except OSError: pass
+    def sair(self, *_):
+        n = sum(a.ocupada() for a in self.abas())
+        if n and not confirmar(self, "Fechar o Terminal?", "Há um programa rodando." if n == 1 else f"Há programas rodando em {n} abas.", "Fechar", "destructive-action", ("utilities-terminal",)): return True
+        for a in self.abas(): a.t.disconnect_by_func(a.saiu); a.pid and self.soltar(a)
+        return False
+    def fim(self, *_): self in Terminal.abertas and Terminal.abertas.remove(self); Terminal.abertas or Gtk.main_quit()
+    # --- menus ---
+    def mostrar_menu(self, itens, onde):
+        m = Gtk.Menu(attach_widget=self)
+        for i in itens:
+            if i is None: m.append(Gtk.SeparatorMenuItem()); continue
+            nome, f, *r = i; x = Gtk.CheckMenuItem(label=nome, active=r[0], draw_as_radio=True) if r and r[0] is not None else Gtk.MenuItem(label=nome); x.connect("activate", lambda _, f=f: f()); m.append(x)
+        m.show_all(); m.popup_at_pointer(onde) if isinstance(onde, Gdk.EventButton) or hasattr(onde, "button") and not isinstance(onde, Gtk.Widget) else m.popup_at_widget(onde, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, Gtk.get_current_event())
+    def escolher(self, b): self.mostrar_menu([(n + ("" if ok else "  (" + T("instalar") + ")"), lambda k=k: self.nova(k)) for k, n, _, ok in perfis()] + [None, ("Conectar por SSH...", self.ssh)], b)
+    def ssh(self):
+        d = Caixa("Conectar por SSH", "Digite o usuário e o endereço do outro computador.", ("network-server", "computer"), self).botoes("Cancelar", "Conectar"); e = Gtk.Entry(placeholder_text="usuario@192.168.1.20", activates_default=True, width_chars=34); d.corpo.add(e); d.show_all(); e.grab_focus(); r = d.run(); t = e.get_text().strip(); d.destroy()
+        if r != 1 or not t: return
+        if not re.fullmatch(r"([\w.-]+@)?[\w.:\[\]][\w.:\[\]-]*", t, re.A): avisar("Este endereço não parece certo.", "Exemplo: usuario@192.168.1.20", self); return
+        self.nova(cmd=["ssh", t], titulo=t)
+    def guardar(self, **k): c = ler_config()["terminal"]; gravar_config(terminal={**(c if isinstance(c, dict) else {}), **k}); [a.vestir() for w in Terminal.abertas for a in w.abas()]
+    def opcoes(self, b):
+        c = ler_config()["terminal"]; c = c if isinstance(c, dict) else {}; at = c.get("perfil") or "kairo"
+        def letra():
+            d = Gtk.FontChooserDialog(title=T("Letra do Terminal"), transient_for=self); d.set_filter_func(lambda f, _: f.is_monospace(), None) if hasattr(d, "set_filter_func") else None; d.set_font(c.get("letra") or "DejaVu Sans Mono 11")
+            if d.run() == Gtk.ResponseType.OK: self.guardar(letra=d.get_font())
+            d.destroy()
+        self.mostrar_menu([("Nova janela", lambda: nova_janela(self.atual() and self.atual().pasta())), None, *[(T("Abrir com") + ": " + T(n), lambda k=k: self.guardar(perfil=k), k == at) for k, n, _, ok in perfis() if k in ("kairo", "powershell")], None,
+                           ("Letra...", letra), ("Aumentar", lambda: self.zoom(1.1)), ("Diminuir", lambda: self.zoom(1/1.1)), ("Tamanho normal", lambda: self.zoom(0)), None, ("Tela cheia", self.tela_cheia), ("Aparência do Kairo OS", lambda: abrir("kairo-painel", "aparencia"))], b)
+    def menu(self, a, e, u):
+        sel = a.t.get_has_selection(); self.mostrar_menu(([("Abrir link", lambda: a.ir_a(u)), ("Copiar link", lambda: Gtk.Clipboard.get_default(self.get_display()).set_text(u, -1)), None] if u else []) + ([("Copiar", lambda: self.copiar())] if sel else []) +
+            [("Colar", lambda: self.colar()), ("Selecionar tudo", lambda: a.t.select_all()), None, ("Nova aba aqui", lambda: self.nova(a.perfil)), ("Abrir a pasta", lambda: abrir("kairo-arquivos", a.pasta())), ("Procurar no texto", self.procurar), None, ("Limpar", lambda: a.t.reset(True, True) or a.t.feed_child(b"\x0c")), ("Fechar aba", lambda: self.fechar(a))], e)
+    # --- comandos ---
+    def copiar(self): a = self.atual(); a and a.t.get_has_selection() and a.t.copy_clipboard_format(Vte.Format.TEXT)
+    def colar(self):
+        """Várias linhas coladas rodariam sozinhas: pergunta antes, como o Terminal do Windows."""
+        a = self.atual(); t = Gtk.Clipboard.get_default(self.get_display()).wait_for_text()
+        if not a or not t: return
+        n = len(t.strip().splitlines())
+        if n > 1 and not confirmar(self, "Colar várias linhas?", f"São {n} linhas, e cada uma pode ser executada na hora.", "Colar", icone=("edit-paste",)): return
+        a.t.paste_text(t if n > 1 else t.rstrip("\r\n")); a.t.grab_focus()
+    def zoom(self, k): self.letra = max(.5, min(4, self.letra*k)) if k else 1.; [a.t.set_font_scale(self.letra) for a in self.abas()]
+    def tela_cheia(self): self.unfullscreen() if self.cheia else self.fullscreen()
+    def procurar(self): self.barra.set_search_mode(True); self.busca.grab_focus()
+    def achar(self, d, novo=False):
+        a = self.atual(); q = self.busca.get_text()
+        if not a: return
+        try: a.t.search_set_regex(Vte.Regex.new_for_search(re.escape(q), -1, 0x400 | 0x8) if q else None, 0); a.t.search_set_wrap_around(True)
+        except GLib.Error: return
+        if q: a.t.search_find_previous() if d < 0 else a.t.search_find_next()
+    def tecla(self, _, e):
+        m = e.state & (C | S | A); k = Gdk.keyval_name(Gdk.keyval_to_lower(e.keyval)) or ""; n = self.livro.get_n_pages(); i = self.livro.get_current_page()
+        if self.busca.has_focus() and m & (C | A) == 0: return False
+        f = {(C | S, "t"): self.nova, (C | S, "n"): lambda: nova_janela(self.atual() and self.atual().pasta()), (C | S, "w"): lambda: self.fechar(self.atual()), (C | S, "c"): self.copiar, (C | S, "v"): self.colar, (S, "insert"): self.colar, (C, "insert"): self.copiar, (C | S, "f"): self.procurar, (C | S, "p"): lambda: self.nova("powershell"),
+             (C, "tab"): lambda: self.livro.set_current_page((i + 1) % n), (C | S, "iso_left_tab"): lambda: self.livro.set_current_page((i - 1) % n), (C, "page_down"): lambda: self.livro.set_current_page((i + 1) % n), (C, "page_up"): lambda: self.livro.set_current_page((i - 1) % n),
+             (C, "plus"): lambda: self.zoom(1.1), (C | S, "plus"): lambda: self.zoom(1.1), (C, "equal"): lambda: self.zoom(1.1), (C, "kp_add"): lambda: self.zoom(1.1), (C, "minus"): lambda: self.zoom(1/1.1), (C, "kp_subtract"): lambda: self.zoom(1/1.1), (C, "0"): lambda: self.zoom(0), (0, "f11"): self.tela_cheia,
+             **{(A, str(j)): lambda j=j: j <= n and self.livro.set_current_page(j - 1) for j in range(1, 10)}}.get((int(m), k.lower()))
+        if not f: return False
+        f(); return True
+def nova_janela(onde=None, **k): w = Terminal(); w.nova(onde=onde, **k); return w
+def main():
+    a = sys.argv[1:]; o = {}; cmd = None; i = 0
+    while i < len(a):          # aceita também as opções do terminal do Xfce, que outros programas usam
+        x = a[i]; n, tem_, v = x.partition("=")
+        if x in ("-x", "--execute", "--"): cmd = a[i + 1:]; break
+        elif n in ("-e", "--command"): i += not tem_; cmd = ["sh", "-c", v if tem_ else a[i] if i < len(a) else ""]; o.setdefault("titulo", v if tem_ else a[i] if i < len(a) else "")
+        elif n in ("--pasta", "--working-directory", "--titulo", "--title", "-T", "--perfil", "--script"): i += not tem_; o[{"--working-directory": "pasta", "--title": "titulo", "-T": "titulo"}.get(n, n.lstrip("-"))] = v if tem_ else a[i] if i < len(a) else ""
+        elif x == "--powershell": o["perfil"] = "powershell"
+        elif not x.startswith("-") and os.path.isdir(x): o["pasta"] = os.path.abspath(x)
+        i += 1
+    if o.get("script"):          # um .ps1 aberto pelo Arquivos: a janela fica aberta para ler o resultado
+        f = os.path.abspath(o["script"]); cmd = comando("powershell"); i = cmd.index("-Command") + 1; cmd[i] += "; & '" + f.replace("'", "''") + "'"; o.update(titulo=os.path.basename(f), pasta=os.path.dirname(f))
+    GLib.set_prgname("kairo-terminal"); estilo(); nova_janela(o.get("pasta") or os.getcwd(), perfil=o.get("perfil"), cmd=cmd or None, titulo=o.get("titulo") or None)
+    def cores(): estilo(); [(w.vestir()) for t in Terminal.abertas for w in t.abas()]; [t.queue_draw() for t in Terminal.abertas]; return True
+    GLib.unix_signal_add(0, signal.SIGHUP, cores); Gtk.main()
+if __name__ == "__main__": main()

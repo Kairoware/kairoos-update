@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Partes que o Wine e o Proton pedem ao abrir o primeiro programa (Mono, no lugar do .NET, e Gecko, para páginas dentro dos programas).
+Sem elas, o Wine abre uma caixa em inglês pedindo para baixar. Aqui a versão certa é lida do próprio Wine, baixada do endereço oficial e conferida.
+Uso, como administrador: kairo_wine.py [--falta]     --falta só diz o que falta, sem baixar. Pode rodar várias vezes."""
+import hashlib, os, re, shutil, sys, urllib.request
+BASES = [b for b in os.environ.get("KAIRO_WINES", "/usr/local:/usr/local/wine-proton").split(":")]; SITE = os.environ.get("KAIRO_WINEHQ", "https://dl.winehq.org/wine")
+NOME = re.compile("wine-(mono|gecko)-(\\d[\\d.]*)-(x86_64|x86)\\.msi")
+
+def pedidos(base):
+    """[(tipo, versão, arquivo, assinaturas aceitas)] que este Wine procura."""
+    r = {}
+    for arq in ("x86_64-windows", "i386-windows"):
+        try:
+            with open(os.path.join(base, "lib/wine", arq, "appwiz.cpl"), "rb") as f: b = f.read()
+        except OSError: continue
+        somas = {s.decode() for s in re.findall(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", b)}
+        for passo in (0, 1):          # os textos do Windows têm dois bytes por letra e podem começar em posição ímpar
+            for m in NOME.finditer(b[passo:].decode("utf-16-le", "replace")): r.setdefault(m[0], (m[1], m[2], m[0], set()))[3].update(somas)
+    return list(r.values())
+def faltam():
+    r = []
+    for b in BASES:
+        for tipo, v, nome, somas in pedidos(b):
+            d = os.path.join(b, "share/wine", tipo)
+            if somas and not os.path.exists(os.path.join(d, nome)) and not os.path.isdir(os.path.join(d, nome[:-4])) and not (tipo == "mono" and os.path.isdir(os.path.join(d, f"wine-mono-{v}"))): r.append((tipo, v, nome, somas, d))
+    return r
+def baixar(tipo, v, nome, somas, d, i, n):
+    os.makedirs(d, exist_ok=True); destino = os.path.join(d, nome)
+    for b in BASES:          # o outro Wine já pode ter o mesmo arquivo
+        o = os.path.join(b, "share/wine", tipo, nome)
+        if os.path.isfile(o) and hashlib.sha256(open(o, "rb").read()).hexdigest() in somas: shutil.copyfile(o, destino); return
+    h = hashlib.sha256(); foi = 0
+    try:
+        with urllib.request.urlopen(f"{SITE}/wine-{tipo}/{v}/{nome}", timeout=60) as r, open(destino + ".novo", "wb") as f:
+            tot = int(r.headers.get("Content-Length") or 0)
+            while b := r.read(1 << 18): f.write(b); h.update(b); foi += len(b); tot and print(f"@{int(3 + 94*(i + foi/tot)/n)} Baixando partes do Windows ({i + 1} de {n})", flush=True)
+        if h.hexdigest() not in somas: raise OSError("o arquivo baixado não confere")
+        os.chmod(destino + ".novo", 0o644); os.replace(destino + ".novo", destino)
+    finally:
+        if os.path.exists(destino + ".novo"): os.unlink(destino + ".novo")
+if __name__ == "__main__":
+    l = faltam()
+    if "--falta" in sys.argv: print("\n".join(sorted({x[2] for x in l}))); sys.exit(not l)
+    erro = 0
+    for i, x in enumerate(l):
+        try: baixar(*x, i, len(l))
+        except (OSError, ValueError) as e: erro = 1; print(f"AVISO: não foi possível baixar {x[2]}: {e}")
+    print("@100 Pronto"); sys.exit(erro)

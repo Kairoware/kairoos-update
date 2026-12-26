@@ -1,0 +1,5 @@
+#!/bin/sh
+# O PowerShell do sistema. "powershell" e "pwsh" são o mesmo programa
+command -v pwsh >/dev/null || { echo "O PowerShell ainda está sendo baixado em segundo plano. Tente de novo em alguns minutos, ou use: kpm instalar powershell"; exit 1; }
+[ $# -gt 0 ] || set -- -NoLogo -NoExit -Command ". /usr/local/share/kairo/kairo.ps1"
+exec pwsh "$@"

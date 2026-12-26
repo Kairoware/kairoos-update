@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Gestos de três e quatro dedos no touchpad. Roda separado da área de trabalho (kairo_shell.py) e escreve uma linha por gesto: "3 cima", "4 esquerda".
+Pede os gestos direto ao servidor gráfico (XInput 2.4), sem outro programa e sem administrador. Sem touchpad que os entenda, termina e não gasta nada.
+Uso: kairo_gestos.py ARQUIVO-DE-ESTADO"""
+import ctypes as C, select, sys
+class Info(C.Structure): _fields_ = [("deviceid", C.c_int), ("name", C.c_char_p), ("use", C.c_int), ("attachment", C.c_int), ("enabled", C.c_int), ("num_classes", C.c_int), ("classes", C.POINTER(C.POINTER(C.c_int*3)))]
+class Mascara(C.Structure): _fields_ = [("deviceid", C.c_int), ("mask_len", C.c_int), ("mask", C.POINTER(C.c_ubyte))]
+class Tecla(C.Structure): _fields_ = [("modifiers", C.c_int), ("status", C.c_int)]
+class Cookie(C.Structure): _fields_ = [("type", C.c_int), ("serial", C.c_ulong), ("send_event", C.c_int), ("display", C.c_void_p), ("extension", C.c_int), ("evtype", C.c_int), ("cookie", C.c_uint), ("data", C.c_void_p)]
+class Evento(C.Union): _fields_ = [("cookie", Cookie), ("folga", C.c_long*24)]
+class Gesto(C.Structure): _fields_ = [("type", C.c_int), ("serial", C.c_ulong), ("send_event", C.c_int), ("display", C.c_void_p), ("extension", C.c_int), ("evtype", C.c_int), ("time", C.c_ulong), ("deviceid", C.c_int), ("sourceid", C.c_int), ("dedos", C.c_int), ("root", C.c_ulong), ("event", C.c_ulong), ("child", C.c_ulong),
+                                      *((n, C.c_double) for n in ("root_x", "root_y", "event_x", "event_y", "dx", "dy", "dx_puro", "dy_puro")), ("flags", C.c_int)]
+COMECO, ANDA, FIM = 30, 31, 32; CLASSE = 9; TODOS, MESTRES, QUALQUER = 0, 1, C.c_int(1 << 31).value
+class Leitor:
+    """Junta os movimentos e decide a direção. Para cima ou para baixo vale uma vez por gesto; para os lados, a cada PASSO."""
+    MINIMO, PASSO = 55, 130
+    def __init__(self): self.x = self.y = 0; self.feito = None
+    def ver(self, tipo, dedos, dx, dy, flags=0):
+        if tipo == COMECO: self.x = self.y = 0; self.feito = None; return None
+        if tipo != ANDA or dedos < 3: return None
+        self.x += dx; self.y += dy; l = self.PASSO if self.feito == "lado" else self.MINIMO
+        if self.feito == "vertical" or max(abs(self.x), abs(self.y)) < l: return None
+        if abs(self.x) > 1.2*abs(self.y): r = "direita" if self.x > 0 else "esquerda"; self.feito = "lado"
+        elif abs(self.y) > 1.2*abs(self.x) and self.feito is None: r = "cima" if self.y < 0 else "baixo"; self.feito = "vertical"
+        else: return None
+        self.x = self.y = 0; return f"{min(dedos, 4)} {r}"
+def main(estado):
+    def dizer(t):
+        try:
+            with open(estado, "w", encoding="utf-8") as f: f.write(t + "\n")
+        except OSError: pass
+    try: X, XI = C.CDLL("libX11.so.6"), C.CDLL("libXi.so.6"); pegar = XI.XIGrabSwipeGestureBegin
+    except (OSError, AttributeError): dizer("sem suporte: a biblioteca de gestos não está neste sistema"); return
+    P = C.c_void_p; X.XOpenDisplay.restype = P; X.XOpenDisplay.argtypes = [C.c_char_p]; X.XDefaultRootWindow.restype = C.c_ulong; [setattr(f, "argtypes", [P]) for f in (X.XDefaultRootWindow, X.XConnectionNumber, X.XPending, X.XFlush)]
+    X.XNextEvent.argtypes = X.XGetEventData.argtypes = X.XFreeEventData.argtypes = [P, P]; X.XQueryExtension.argtypes = [P, C.c_char_p, P, P, P]; XI.XIQueryVersion.argtypes = [P, P, P]; XI.XIQueryDevice.argtypes = [P, C.c_int, P]; XI.XIQueryDevice.restype = C.POINTER(Info); XI.XIFreeDeviceInfo.argtypes = [P]; pegar.argtypes = [P, C.c_int, C.c_ulong, C.c_int, C.c_int, C.c_int, P, C.c_int, P]; XI.XISelectEvents.argtypes = [P, C.c_ulong, P, C.c_int]
+    d = X.XOpenDisplay(None)
+    if not d: return
+    op, a, b = C.c_int(), C.c_int(), C.c_int(); mai, men = C.c_int(2), C.c_int(4)
+    if not X.XQueryExtension(d, b"XInputExtension", C.byref(op), C.byref(a), C.byref(b)) or XI.XIQueryVersion(d, C.byref(mai), C.byref(men)) or (mai.value, men.value) < (2, 4): dizer("sem suporte: o servidor gráfico não entende gestos"); return
+    def touchpads():
+        n = C.c_int(); l = XI.XIQueryDevice(d, TODOS, C.byref(n)); r = [i.name.decode("utf-8", "replace") for i in l[:n.value] if i.use == 3 and any(i.classes[k].contents[0] == CLASSE for k in range(i.num_classes))]; XI.XIFreeDeviceInfo(l); return r          # 3 = ponteiro ligado ao cursor
+    raiz = X.XDefaultRootWindow(d); m = (C.c_ubyte*5)(); [m.__setitem__(e >> 3, m[e >> 3] | 1 << (e & 7)) for e in (COMECO, ANDA, FIM)]; t = Tecla(QUALQUER, 0)
+    if pegar(d, MESTRES, raiz, 1, 1, 0, C.byref(Mascara(MESTRES, 5, m)), 1, C.byref(t)): dizer("ocupado: outro programa já usa os gestos"); return
+    h = (C.c_ubyte*5)(); h[11 >> 3] |= 1 << (11 & 7); XI.XISelectEvents(d, raiz, C.byref(Mascara(TODOS, 5, h)), 1)          # 11 = um aparelho foi ligado ou desligado
+    def anotar(): p = touchpads(); dizer("pronto: " + p[0] if p else "sem touchpad que entenda gestos")
+    anotar(); X.XFlush(d); le = Leitor(); ev = Evento(); fd = X.XConnectionNumber(d)
+    while True:
+        if not X.XPending(d):
+            r, _, _ = select.select([fd, sys.stdin], [], [])
+            if sys.stdin in r and not sys.stdin.buffer.read1(1): return          # a área de trabalho fechou
+            continue
+        X.XNextEvent(d, C.byref(ev)); k = ev.cookie
+        if k.type != 35 or k.extension != op.value or not X.XGetEventData(d, C.byref(ev)): continue
+        if k.evtype == 11: anotar()
+        elif k.evtype in (COMECO, ANDA, FIM):
+            g = C.cast(k.data, C.POINTER(Gesto)).contents; x = le.ver(k.evtype, g.dedos, g.dx, g.dy)
+            if x: print(x, flush=True)
+        X.XFreeEventData(d, C.byref(ev))
+if __name__ == "__main__":
+    try: main(sys.argv[1] if len(sys.argv) > 1 else "/dev/stderr")
+    except (KeyboardInterrupt, BrokenPipeError): pass

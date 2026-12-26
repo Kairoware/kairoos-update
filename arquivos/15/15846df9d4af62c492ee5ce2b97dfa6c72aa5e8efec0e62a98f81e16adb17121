@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Kairo Optimize: libera espaço, escolhe entre economia e desempenho e aponta o que está pesando. Só promete o que mede: nada de "acelerar a memória".
+A limpeza da própria pessoa é feita aqui; a do sistema, em libexec/kairo-otimizar."""
+import shutil, signal, time
+from kairo_comum import *
+import kairo_tarefas as tarefas
+
+MOTOR = os.environ.get("KAIRO_OTIMIZAR", "/usr/local/libexec/kairo-otimizar"); CASA = GLib.get_home_dir(); CACHE = GLib.get_user_cache_dir(); DADOS = GLib.get_user_data_dir()
+INICIO = os.path.join(GLib.get_user_config_dir(), "autostart"); DESLIGADOS = os.path.join(GLib.get_user_config_dir(), "kairo", "inicio-desligado"); ICONE = os.path.join(AQUI, "icones", "optimize.png")
+NAVEGADORES = {"chromium": "chrome|chromium", "mozilla": "firefox", "google-chrome": "chrome", "BraveSoftware": "brave", "librewolf": "librewolf"}
+MODOS = [("economia", "Economia", ["battery-symbolic", "battery"], "A bateria dura mais. O processador vai devagar fora da tomada."), ("equilibrado", "Equilibrado", ["speedometer-symbolic", "emblem-default-symbolic", "preferences-system"], "Acelera quando você precisa. Indicado para o dia a dia."), ("desempenho", "Desempenho", ["weather-storm-symbolic", "applications-games-symbolic", "applications-games"], "Velocidade máxima na tomada. Esquenta mais e gasta mais.")]
+medida = tarefas.medida
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+def botao(t, f, *cl, **k): b = classe(Gtk.Button(label=t, valign=Gtk.Align.CENTER, **k), *cl); b.connect("clicked", lambda *_: f()); return b
+
+# ---------- limpeza da pessoa ----------
+def peso(*ps):
+    """Bytes ocupados no disco, sem seguir atalhos."""
+    n = 0
+    for p in ps:
+        for d, _, fs in os.walk(p):
+            for f in fs:
+                try: n += os.lstat(os.path.join(d, f)).st_blocks*512
+                except OSError: pass
+        if os.path.isfile(p) and not os.path.islink(p): n += os.lstat(p).st_blocks*512
+    return n
+def esvaziar(*ps):
+    """Apaga o conteúdo das pastas dadas, que continuam existindo. Uma pasta que é atalho para outro lugar fica como está."""
+    for p in ps:
+        if os.path.islink(p): continue
+        if os.path.isfile(p):
+            try: os.unlink(p)
+            except OSError: pass
+            continue
+        try: itens = list(os.scandir(p))
+        except OSError: continue
+        for i in itens:
+            try: shutil.rmtree(i.path, ignore_errors=True) if i.is_dir(follow_symlinks=False) else os.unlink(i.path)
+            except OSError: pass
+def miniaturas(): return [os.path.join(CACHE, "thumbnails")]
+def registros(): return [f for f in glob.glob(os.path.join(CACHE, "kairo*.log")) if time.time() - os.path.getmtime(f) > 3600] + glob.glob(os.path.join(DADOS, "kairo-linux", ".novo.*"))
+def navegadores(): return [os.path.join(CACHE, n) for n, p in NAVEGADORES.items() if os.path.isdir(os.path.join(CACHE, n)) and subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", p], capture_output=True).returncode]          # aberto, fica para a próxima
+def lixeira(): return [os.path.join(DADOS, "Trash", "files"), os.path.join(DADOS, "Trash", "info")]
+# chave, nome, explicação, marcado, pastas (None = quem limpa é o motor)
+LIMPEZAS = [("pacotes", "Instaladores já usados", "Os programas continuam instalados.", True, None), ("sobras", "Partes de programas já removidos", "Nenhum programa usa mais.", True, None), ("registros", "Registros antigos do sistema", "O registro atual fica.", True, None),
+            ("miniaturas", "Miniaturas de imagens e vídeos", "São refeitas quando você abre a pasta.", True, miniaturas), ("meus", "Registros antigos dos seus programas", "Restos de instalações e de erros já resolvidos.", True, registros),
+            ("navegador", "Arquivos guardados pelos navegadores", "Senhas e histórico ficam. Os sites abrem mais devagar na primeira visita.", False, navegadores), ("lixeira", "Lixeira", "Apaga de vez o que está nela.", False, lixeira)]
+
+def ler():
+    """O estado do sistema, pelo motor, e o tamanho de cada limpeza."""
+    m = dict(l.split("=", 1) for l in saida("sudo", "-n", MOTOR, "ver", prazo=60).splitlines() if "=" in l); t = {}
+    for k, _, _, _, f in LIMPEZAS: t[k] = peso(*f()) if f else int(m.get(k) or 0)*1024
+    return m, t
+def ao_entrar():
+    """[(arquivo, nome, ligado)] dos programas que abrem sozinhos."""
+    r = []
+    for d, lig in ((INICIO, True), (DESLIGADOS, False)):
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            try: a = Gio.DesktopAppInfo.new_from_filename(os.path.join(d, f)) if f.endswith(".desktop") else None
+            except TypeError: a = None
+            if a: r.append((f, a.get_name(), lig))
+    return r
+
+class Optimize(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Kairo Optimize"); self.set_default_size(px(860), px(700)); vidrar(self); self.set_position(Gtk.WindowPosition.CENTER); self.set_icon_from_file(ICONE)
+        v = Gtk.Box(orientation=1); self.add(v); t = Gtk.Box(spacing=18, margin=26, margin_bottom=12); v.pack_start(t, False, False, 0); t.pack_start(imagem(ICONE, 64), False, False, 0)
+        x = Gtk.Box(orientation=1, spacing=4, valign=Gtk.Align.CENTER); t.pack_start(x, True, True, 0); self.tit = rot("Examinando...", "titulo", wrap=True); self.sub = rot("Vendo o que dá para melhorar.", "suave", wrap=True); x.add(self.tit); x.add(self.sub)
+        self.vai = botao("Otimizar agora", self.otimizar, "principal", sensitive=False); t.pack_end(self.vai, False, False, 0)
+        self.rol = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo"); v.pack_start(self.rol, True, True, 0)
+        self.pe = classe(Gtk.Box(spacing=16, no_show_all=True), "rodape"); v.pack_end(self.pe, False, False, 0); self.pe_t = rot(); self.pe_b = Gtk.ProgressBar(valign=Gtk.Align.CENTER); self.pe_b.set_size_request(260, -1); self.pe.pack_start(self.pe_t, True, True, 0); self.pe.pack_end(self.pe_b, False, False, 0); self.pe_t.show(); self.pe_b.show()
+        self.marcas = {}; self.escolha = {k: m for k, _, _, m, _ in LIMPEZAS}; self.ocupado = False; self.antes = None; self.feito = None; self.medidores = {}; self.connect("delete-event", self.sair); self.connect("destroy", Gtk.main_quit); self.show_all(); self.examinar(); GLib.timeout_add_seconds(2, self.medir)
+    def examinar(self):
+        def fio(): r = ler(); GLib.idle_add(self.mostrar, *r)
+        threading.Thread(target=fio, daemon=True).start()
+
+    # ---------- tela ----------
+    def mostrar(self, m, t):
+        self.m, self.t = m, t; self.ocupado = False; self.rol.set_sensitive(True); velho = self.rol.get_child(); pos = self.rol.get_vadjustment().get_value(); velho and velho.destroy(); cx = Gtk.Box(orientation=1, spacing=10, margin=26, margin_top=8); self.rol.add(cx); self.marcas = {}
+        titulo = lambda x: cx.pack_start(rot(x, "subtitulo", margin_top=10), False, False, 0)
+        if self.feito is not None:
+            c = self.cartao(cx, "object-select-symbolic", f"Você recuperou {medida(self.feito)}" if self.feito > 1 << 20 else "Tudo em ordem", "O disco grava menos e os cliques têm prioridade. Esses ajustes continuam valendo." if m.get("ajustado") else ""); self.feito = None
+        h = Gtk.Box(spacing=10, homogeneous=True); cx.pack_start(h, False, False, 0); self.medidores = {}
+        for k, n in (("cpu", "Processador"), ("mem", "Memória"), ("disco", "Disco")):
+            c = classe(Gtk.Box(orientation=1, spacing=7), "cartao"); h.pack_start(c, True, True, 0); c.add(rot(n, "suave")); a = rot("...", "nome"); b = Gtk.ProgressBar(); c.add(a); c.add(b); self.medidores[k] = (a, b)
+        for ic, nome, texto, b, f in self.dicas(): self.cartao(cx, ic, nome, texto, botao(b, f))
+        if m.get("modos"):
+            titulo("Modo do computador"); h = Gtk.Box(spacing=10, homogeneous=True); cx.pack_start(h, False, False, 0)
+            for k, n, ic, d in MODOS:
+                b = classe(Gtk.Button(), "cartao"); m.get("modo") == k and classe(b, "em-uso"); v = Gtk.Box(orientation=1, spacing=6); b.add(v); l = Gtk.Box(spacing=9); l.add(imagem(ic, 18)); l.add(rot(n, "nome")); v.add(l); v.add(rot(d, "suave", wrap=True, max_width_chars=24)); b.connect("clicked", lambda _, k=k: self.motor([["modo", k]], "Mudando o modo") if m.get("modo") != k else None); h.pack_start(b, True, True, 0)
+        titulo("Liberar espaço"); c = classe(Gtk.Box(orientation=1, spacing=12), "cartao"); cx.pack_start(c, False, False, 0)
+        for k, n, d, _, _ in LIMPEZAS:
+            l = Gtk.Box(spacing=12); c.add(l); s = Gtk.CheckButton(valign=Gtk.Align.CENTER, active=self.escolha[k] and t[k] > 0, sensitive=t[k] > 0); s.connect("toggled", lambda w, k=k: (self.escolha.update({k: w.get_active()}), self.somar())); self.marcas[k] = s; l.pack_start(s, False, False, 0)
+            x = Gtk.Box(orientation=1, spacing=1); l.pack_start(x, True, True, 0); x.add(rot(n)); x.add(rot(d, "suave", wrap=True)); l.pack_end(rot(medida(t[k]) if t[k] else "Nada", "suave", valign=Gtk.Align.CENTER), False, False, 0)
+        self.chave(cx, "Limpar sozinho toda semana", "Só instaladores já usados e registros antigos do sistema.", bool(m.get("automatico")), lambda v: self.motor([["automatico", "sim" if v else "nao"]], "Gravando"))
+        titulo("Mais leveza"); cf = ler_config()
+        def leve(v): gravar_config(transparencia=not v, animacao=not v); saida("pkill", "-HUP", "-f", r"kairo_(shell|loja|drivers)\.py"); estilo()
+        self.chave(cx, "Visual leve", "Desliga o vidro e a animação de entrada. Ajuda em computadores antigos ou com pouca memória.", not cf["transparencia"] and not cf["animacao"], leve)
+        l = ao_entrar(); titulo("Abrem sozinhos ao entrar"); l or cx.pack_start(rot("Nenhum programa. É o jeito mais rápido de entrar.", "suave"), False, False, 0)
+        for f, n, lig in l: self.chave(cx, Cru(n), "", lig, lambda v, f=f: self.inicio(f, v))
+        self.somar(); self.medir(); self.rol.show_all(); GLib.idle_add(lambda: self.rol.get_vadjustment().set_value(pos) and False); return False
+    def cartao(self, cx, ic, nome, texto="", *lado):
+        c = classe(Gtk.Box(spacing=16), "cartao"); cx.pack_start(c, False, False, 0); c.pack_start(imagem(ic if isinstance(ic, list) else [ic], 26), False, False, 0); x = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); c.pack_start(x, True, True, 0); x.add(rot(nome, "nome", wrap=True)); texto and x.add(rot(texto, "suave", wrap=True, max_width_chars=70)); [c.pack_end(w, False, False, 0) for w in lado]; return c
+    def chave(self, cx, nome, texto, ligado, f):
+        s = Gtk.Switch(valign=Gtk.Align.CENTER, active=ligado); c = classe(Gtk.Box(spacing=16), "cartao"); cx.pack_start(c, False, False, 0); x = Gtk.Box(orientation=1, spacing=3, valign=Gtk.Align.CENTER); c.pack_start(x, True, True, 0); x.add(rot(nome, "nome")); texto and x.add(rot(texto, "suave", wrap=True, max_width_chars=70)); c.pack_end(s, False, False, 0); s.connect("notify::active", lambda w, _: f(w.get_active()))
+    def dicas(self):
+        """O que está pesando de verdade, com um caminho para resolver."""
+        r = []; d = shutil.disk_usage("/"); u, tot = tarefas.maquina()["mem"]
+        if self.m.get("semvideo"): r.append((["video-display-symbolic", "video-display"], "A placa de vídeo está sem driver", "A tela é desenhada pelo processador, e tudo fica mais lento. É a melhoria que mais faz diferença.", "Ver drivers", lambda: abrir("kairo-drivers")))
+        if d.free < .1*d.total: r.append((["drive-harddisk-symbolic", "drive-harddisk"], "O disco está quase cheio", f"Restam {medida(d.free)}. Com pouco espaço, o sistema fica lento e pode não atualizar.", "Ver o que ocupa", lambda: abrir("kairo-painel", "disco")))
+        if u > .85*tot:
+            p = sorted(tarefas.processos().values(), key=lambda p: -p.mem)[:1]; r.append((["dialog-warning-symbolic"], "A memória está quase cheia", "Feche o que não estiver usando." + (f" Quem mais ocupa agora: {p[0].nome}, {medida(p[0].mem)}." if p else ""), "Ver programas", lambda: abrir("kairo-tarefas")))
+        if tot < 3.2e9 and ler_config()["transparencia"]: r.append((["preferences-desktop-theme"], "Este computador tem pouca memória", "O visual leve, mais abaixo, deixa mais espaço para os programas.", "Ligar", lambda: (gravar_config(transparencia=False, animacao=False), saida("pkill", "-HUP", "-f", r"kairo_(shell|loja|drivers)\.py"), estilo(), self.examinar())))
+        return r
+    def medir(self):
+        if not self.medidores: return True
+        m = tarefas.maquina(); d = shutil.disk_usage("/"); def_ = lambda k, t, f: (self.medidores[k][0].set_text(t), self.medidores[k][1].set_fraction(max(0, min(1, f))))
+        if self.antes: a, o = m["cpu"][0] - self.antes[0], m["cpu"][1] - self.antes[1]; f = 1 - o/a if a > 0 else 0; def_("cpu", f"{f*100:.0f}%", f)
+        self.antes = m["cpu"]; u, t = m["mem"]; def_("mem", f"{medida(u)} de {medida(t)}", u/t); def_("disco", f"{medida(d.free)} livres", d.used/d.total); return True
+    def somar(self):
+        n = sum(self.t[k] for k, s in self.marcas.items() if s.get_active()); aj = not self.m.get("ajustado") and "fim" in self.m; self.vai.set_sensitive(not self.ocupado and (n > 0 or aj)); self.vai.set_label("Otimizar agora")
+        if n > 100 << 20 or n and aj: self.tit.set_text(f"Dá para recuperar {medida(n)}"); self.sub.set_text("Nada seu é apagado: só o que o sistema sabe refazer." if not (self.marcas["lixeira"].get_active()) else "A Lixeira está marcada: o que está nela será apagado de vez.")
+        elif aj: self.tit.set_text("Há um ajuste para fazer"); self.sub.set_text("O disco pode trabalhar menos ao abrir programas.")
+        else: self.tit.set_text("Seu computador está em ordem"); self.sub.set_text(f"Ainda dá para liberar {medida(n)}." if n else "Não há nada para limpar agora.")
+    def inicio(self, f, v):
+        de, para = (DESLIGADOS, INICIO) if v else (INICIO, DESLIGADOS)
+        try: os.makedirs(para, exist_ok=True); shutil.move(os.path.join(de, f), os.path.join(para, f))
+        except OSError as e: avisar("Não foi possível mudar.", str(e), self)
+
+    # ---------- ações ----------
+    def otimizar(self):
+        q = [k for k, s in self.marcas.items() if s.get_active()]; livre = shutil.disk_usage("/").free; sis = [k for k, _, _, _, f in LIMPEZAS if k in q and not f]; meus = [f for k, _, _, _, f in LIMPEZAS if k in q and f]
+        if "lixeira" in q and not confirmar(self, "Esvaziar a Lixeira também?", "O que está nela é apagado de vez.", "Esvaziar e otimizar"): return
+        def depois():
+            def fio(): [esvaziar(*f()) for f in meus]; os.sync(); time.sleep(.5); self.feito = max(0, shutil.disk_usage("/").free - livre); r = ler(); GLib.idle_add(self.mostrar, *r)
+            self.pe_t.set_text("Limpando os seus arquivos temporários"); self.pe.show(); threading.Thread(target=lambda: (fio(), GLib.idle_add(self.pe.hide)), daemon=True).start()
+        self.motor(([["limpar", *sis]] if sis else []) + [["ajustar"]], "Otimizando", depois)
+    def motor(self, passos, titulo, depois=None):
+        """Roda as partes do sistema, com a senha pedida uma vez."""
+        if self.ocupado: return
+        if not autorizar(self, "Digite sua senha para otimizar o sistema"): self.examinar(); return
+        self.ocupado = True; self.rol.set_sensitive(False); self.vai.set_sensitive(False); self.pe.show(); total = len(passos); falhas = []
+        def andar(f, t): self.pe_t.set_text(titulo + t); self.pe_b.set_fraction(min(1, (total - len(passos) - 1 + f)/total))
+        def seguir(ok=True, log=()):
+            if not ok: falhas.append(motivo(list(log)))
+            falhas.extend(l[7:] for l in log if l.startswith("AVISO: "))
+            if passos: p = passos.pop(0); andar(0, ""); executar(["sudo", "-n", MOTOR, *p], andar, seguir); return
+            self.pe.hide(); falhas and avisar("Uma parte não terminou.", "\n".join(dict.fromkeys(falhas)), self); depois() if depois else self.examinar()
+        seguir()
+    def sair(self, *_):
+        if not self.ocupado: return False
+        avisar("Aguarde o fim da otimização.", "Fechar agora poderia deixar a limpeza pela metade.", self); return True
+
+if __name__ == "__main__":
+    GLib.set_prgname("kairo-optimize"); estilo(); Optimize()
+    GLib.unix_signal_add(0, signal.SIGHUP, lambda: (estilo(), [w.queue_draw() for w in Gtk.Window.list_toplevels()]) and True); Gtk.main()

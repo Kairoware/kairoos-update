@@ -1,0 +1,105 @@
+#!/bin/sh
+# Ambiente Linux completo: um Debian enxuto numa pasta, com o apt dele. O núcleo do Kairo executa os programas direto, sem máquina virtual.
+# Só entra em cena quando um .deb pede bibliotecas que a camada (kairo-camada-linux) não tem: o apt as baixa sozinho.
+# Também instala pelo nome o que só existe no Debian ("apt install NOME").
+# Uso, como administrador: kairo-linux-completo deb ARQUIVO | instalar NOME | tirar NOME | atualizar
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH LC_ALL=C.UTF-8
+export ASSUME_ALWAYS_YES=yes
+CX=/compat/kairo; U=$CX/completo; REG=/compat/linux/var/db/kairo
+umask 022
+erro() { echo "ERRO: $*"; exit 1; }
+[ "$(id -u)" -eq 0 ] || erro "precisa de administrador."
+montados() { mount -p | awk -v p="$1/" 'index($2, p) == 1 {print $2}' | sort -r; }
+desmontar() { for m in $(montados "$1"); do umount "$m" 2>/dev/null || return 1; done; }
+um() { mount -p | awk -v p="$2" '$2 == p {a = 1} END{exit !a}' || { mkdir -p "$2"; t=$1; d=$2; shift 2; mount -t "$t" "$@" "$t" "$d"; }; }
+montar() {
+	kldload -n linux linux64 fdescfs linprocfs linsysfs tmpfs 2>/dev/null; /usr/local/libexec/kairo-linux-video
+	um devfs $U/dev -o nocover && um linprocfs $U/proc -o nocover || erro "não foi possível preparar o ambiente Linux."
+	um fdescfs $U/dev/fd -o nocover,linrdlnk; um tmpfs $U/dev/shm -o nocover,mode=1777; um linsysfs $U/sys -o nocover
+	cp /etc/resolv.conf $U/etc/resolv.conf 2>/dev/null; true
+}
+dentro() { chroot $U /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive "$@"; }
+# O apt conta o andamento em "pmstatus:pacote:porcentagem" e "dlstatus:..."; aqui vira a barra da App Store, de $1 a $2
+apt() {
+	de=$1; ate=$2; shift 2
+	{ dentro apt-get -q -y -o APT::Status-Fd=3 "$@" 3>&1 >>"$LOG" 2>&1; echo "fim:$?"; } | awk -F: -v d="$de" -v a="$ate" '
+		/^(dl|pm)status:/ {x = $1 == "dlstatus" ? $3 / 2 : 50 + $3 / 2; n = int(d + (a - d) * x / 100); if (n > u) {printf "@%d %s\n", n, $1 == "dlstatus" ? "Baixando o que ele usa" : "Instalando"; fflush(); u = n}}
+		/^fim:/ {r = $2} END{exit r}'
+}
+LOG=/var/log/kairo-linux-completo.log
+base() {
+	[ ! -e $U/etc/kairo-pronto ] || { montar; return; }
+	[ "$(df -k /compat 2>/dev/null | awk 'END{print $4 + 0}')" -gt 3000000 ] || erro "falta espaço: são necessários 3 GB livres."
+	echo "@6 Preparando o ambiente Linux completo"; mkdir -p $CX; : > $LOG
+	/usr/local/libexec/kairo-instalar debootstrap || erro "não foi possível baixar um componente. Verifique a internet."
+	kldload -n linux linux64 fdescfs linprocfs linsysfs tmpfs 2>/dev/null
+	# Sobra de uma instalação interrompida. Só apaga depois de confirmar que não há nada montado dentro
+	desmontar $U && [ -z "$(montados $U)" ] || erro "o ambiente Linux está em uso. Reinicie e tente de novo."
+	# Debian 13 primeiro. Se ele não montar neste computador, o Ubuntu 22.04, mais antigo e mais tolerante, ocupa o lugar
+	baixar trixie http://deb.debian.org/debian --keyring=/usr/local/share/kairo/debian.gpg || baixar jammy http://archive.ubuntu.com/ubuntu || erro "o ambiente Linux não ficou pronto. Verifique a internet e tente de novo."
+	case "$VERSAO" in
+	trixie)
+		for s in $VERSAO $VERSAO-updates; do echo "deb $SITE $s main contrib non-free non-free-firmware"; done > $U/etc/apt/sources.list
+		echo "deb http://deb.debian.org/debian-security $VERSAO-security main contrib non-free non-free-firmware" >> $U/etc/apt/sources.list; novo=t64 ;;
+	*)	for s in $VERSAO $VERSAO-updates $VERSAO-security; do echo "deb $SITE $s main universe restricted multiverse"; done > $U/etc/apt/sources.list; novo= ;;
+	esac
+	# O núcleo não tem o isolamento que o apt usa para baixar; o resto deixa a instalação menor
+	printf 'APT::Sandbox::User "root";\nAPT::Cache-Start "251658240";\nAPT::Install-Recommends "false";\nAcquire::Languages "none";\nAcquire::Retries "3";\nDpkg::Options { "--force-confdef"; "--force-confold"; };\n' > $U/etc/apt/apt.conf.d/99kairo
+	# O systemd não funciona aqui dentro: nesta primeira instalação o apt fica com a alternativa a ele (dbus-x11)
+	printf 'Package: systemd systemd-sysv dbus-user-session\nPin: release *\nPin-Priority: -1\n' > $U/etc/apt/preferences.d/kairo
+	printf '#!/bin/sh\n# Aqui dentro nada liga serviços\nexit 101\n' > $U/usr/sbin/policy-rc.d; chmod 755 $U/usr/sbin/policy-rc.d
+	printf '%s.UTF-8 UTF-8\n' pt_BR es_ES en_US > $U/etc/locale.gen
+	montar; echo "@38 Baixando vídeo e som para Linux"; dentro apt-get -q update >>$LOG 2>&1 || erro "a lista de programas do Linux não pôde ser baixada. Verifique a internet."
+	apt 38 62 install libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0 mesa-vulkan-drivers libvulkan1 libasound2$novo libasound2-plugins libpulse0 libgtk-3-0$novo libnss3 libxss1 libxtst6 libxi6 libxrandr2 libxcursor1 libxxf86vm1 libopenal1 fonts-dejavu-core dbus-x11 xdg-utils locales || erro "as partes de vídeo e som do Linux não foram instaladas. Tente de novo."
+	rm -f $U/etc/apt/preferences.d/kairo; dentro locale-gen >>$LOG 2>&1
+	dentro apt-get clean >>$LOG 2>&1; date > $U/etc/kairo-pronto
+}
+# baixar VERSÃO SITE [opções]: a base nova em $U. As assinaturas são conferidas pelo próprio debootstrap
+baixar() {
+	VERSAO=$1; SITE=$2; shift 2; desmontar $U && [ -z "$(montados $U)" ] || return 1
+	rm -rf "${U:?}"; mkdir -p $U; echo "== $VERSAO" >> $LOG
+	debootstrap --arch=amd64 --variant=minbase --include=ca-certificates "$@" $VERSAO $U $SITE 2>&1 | tee -a $LOG | awk '/^I: (Retrieving|Validating)/ {n++; p = 8 + int(n / 12); if (p > 24) p = 24} /^I: (Unpacking|Configuring|Extracting)/ {m++; p = 24 + int(m / 14); if (p > 36) p = 36} p > u {printf "@%d Baixando o ambiente Linux\n", p; fflush(); u = p}'
+	[ -x $U/usr/bin/apt-get ] && [ ! -d $U/debootstrap ]
+}
+listas() { [ -n "$(find $U/var/lib/apt/lists -maxdepth 1 -name '*Packages*' -mtime -1 2>/dev/null)" ] || dentro apt-get -q update >>$LOG 2>&1; }
+todos() { dentro dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' 2>/dev/null | sed -n 's/^ii *//p' | sort -u; }
+arquivos() { dentro dpkg -L "$1" 2>/dev/null | sed 's|^/||'; }
+motivo() { grep -E '^E: |but it is not (installable|going)' $LOG | tail -3 | tr '\n' ' ' | cut -c1-300; }
+nome_ok() { printf '%s\n' "$1" | grep -Eqx '[a-z0-9][a-z0-9.+-]+' || erro "nome de programa inválido."; }
+# A primeira linha diz ao resto do Kairo que este programa mora aqui, e não na camada
+registrar() { { echo @completo; cat; } > "$REG/$1.nova" && mv "$REG/$1.nova" "$REG/$1.completa"; echo "@96 Criando o atalho"; }
+case "$1" in
+deb)
+	a=$(realpath "$2" 2>/dev/null); [ -f "$a" ] || erro "arquivo não encontrado."
+	base; n=$(cp "$a" $U/var/cache/kairo.deb && dentro dpkg-deb -f /var/cache/kairo.deb Package) || erro "o arquivo está corrompido ou não é um pacote .deb."
+	nome_ok "$n"
+	# Programa de 32 bits: as bibliotecas dele vêm junto, só a partir da primeira vez que algum pede
+	if [ "$(dentro dpkg-deb -f /var/cache/kairo.deb Architecture)" = i386 ] && ! dentro dpkg --print-foreign-architectures | grep -qx i386; then
+		dentro dpkg --add-architecture i386; dentro apt-get -q update >>$LOG 2>&1; apt 62 64 install libgl1:i386 libgl1-mesa-dri:i386 libglx-mesa0:i386 || true
+	fi
+	listas
+	echo "@64 Procurando o que ele usa"
+	: > $LOG	# só o desta instalação, para o motivo da falha ser o certo
+	if ! apt 64 94 install --reinstall --allow-downgrades /var/cache/kairo.deb; then
+		m=$(motivo)
+		dentro dpkg --purge --force-remove-reinstreq "$n" >>$LOG 2>&1; dentro apt-get -q -y -f install >>$LOG 2>&1; rm -f $U/var/cache/kairo.deb
+		erro "o programa pede algo que não existe para ele. ${m}"
+	fi
+	rm -f $U/var/cache/kairo.deb; dentro apt-get clean >>$LOG 2>&1
+	arquivos "$n" | registrar "$n" ;;
+instalar)
+	nome_ok "$2"; n=$2; base; listas; echo "@64 Procurando $n"; : > $LOG
+	dentro apt-cache show --no-all-versions "$n" 2>/dev/null | grep -q '^Package:' || erro "nenhum programa chamado $n foi encontrado."
+	antes=$(todos); apt 64 94 install "$n" || { m=$(motivo); erro "$n não pôde ser instalado. ${m}"; }
+	dentro apt-get clean >>$LOG 2>&1
+	# Às vezes o nome só reúne outros pacotes, e o atalho vem num deles
+	{ arquivos "$n"; arquivos "$n" | grep -q '^usr/share/applications/.*\.desktop$' || todos | while IFS= read -r p; do printf '%s\n' "$antes" | grep -qxF "$p" || arquivos "$p" | grep -E '^usr/share/(applications/.*\.desktop|(icons|pixmaps)/.*\.(png|svg|xpm))$'; done; } | registrar "$n" ;;
+tirar)
+	nome_ok "$2"
+	[ -e $U/etc/kairo-pronto ] || exit 0
+	montar; echo "@20 Removendo"; dentro apt-get -q -y --purge autoremove "$2" >>$LOG 2>&1 || erro "o programa não pôde ser removido agora. Feche-o e tente de novo." ;;
+atualizar)
+	[ -e $U/etc/kairo-pronto ] || exit 0
+	montar; dentro apt-get -q update >>$LOG 2>&1 && apt 10 90 upgrade && dentro apt-get clean >>$LOG 2>&1 ;;
+*)	echo "uso: kairo-linux-completo deb ARQUIVO|instalar NOME|tirar NOME|atualizar"; exit 1 ;;
+esac

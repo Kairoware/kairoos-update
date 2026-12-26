@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kairo Game Library
+Comment=Faz os jogos de Linux rodarem no Kairo OS
+Comment[en]=Makes Linux games run on Kairo OS
+Comment[es]=Hace que los juegos de Linux funcionen en Kairo OS
+Exec=kairo-jogos %f
+Icon=/usr/local/share/kairo/icones/jogos.png
+NoDisplay=true
+MimeType=application/x-love-game;

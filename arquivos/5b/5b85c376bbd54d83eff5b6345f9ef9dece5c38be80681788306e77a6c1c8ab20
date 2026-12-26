@@ -1,0 +1,271 @@
+"""Funções extras do gestor de arquivos: desfazer, ver sem abrir, painel de detalhes, renomear vários, compactar em outros formatos, enviar para e procurar dentro dos arquivos."""
+import fnmatch, hashlib, shutil, stat, time
+from kairo_comum import *
+from gi.repository import Pango
+TEXTO_MAX = 400_000
+FORMATOS = [("zip", "ZIP (abre em qualquer computador)"), ("7z", "7z (menor)"), ("tar.gz", "tar.gz (Unix)"), ("tar.xz", "tar.xz (menor, mais lento)")]
+def rot(t="", *cl, **k): return classe(Gtk.Label(label=t, xalign=k.pop("x", 0), **k), *cl)
+def ler_texto(p, maximo=TEXTO_MAX):
+    """O começo de um arquivo de texto, ou None se ele não for texto."""
+    try:
+        with open(p, "rb") as f: b = f.read(maximo)
+    except OSError: return None
+    if b[:2] in (b"\xff\xfe", b"\xfe\xff"): return b.decode("utf-16", "replace")
+    if b"\0" in b: return None
+    try: return b.decode("utf-8")
+    except UnicodeDecodeError as e: return b.decode("utf-8", "replace") if e.start > len(b) - 4 else b.decode("latin-1")
+def novos_nomes(nomes, modo, a, b, inicio=1):
+    """Os nomes que renomear vários daria. modo: numero (a = base), trocar (a por b), antes, depois, minusculas, maiusculas. A extensão nunca muda."""
+    r = []; casas = max(2, len(str(inicio + len(nomes) - 1)))
+    for i, n in enumerate(nomes):
+        base, ext = os.path.splitext(n)
+        if base.endswith(".tar"): base, ext = base[:-4], ".tar" + ext
+        r.append({"numero": lambda: f"{a} {inicio + i:0{casas}d}{ext}", "trocar": lambda: (base.replace(a, b) if a else base) + ext, "antes": lambda: a + n, "depois": lambda: base + a + ext, "minusculas": lambda: base.lower() + ext, "maiusculas": lambda: base.upper() + ext}[modo]())
+    return r
+def ler_cores(): c = ler_config()["pastas_cores"]; return c if isinstance(c, dict) else {}
+def avisar_mesa(): saida("pkill", "-HUP", "-f", "kairo_shell.py")
+class Mais:
+    """Somada à Janela de kairo_arquivos.py."""
+    # ---------- desfazer ----------
+    def lembrar(self, nome, volta):
+        """volta() desfaz e devolve a lista de erros. Guarda as vinte últimas."""
+        self.passado = (getattr(self, "passado", None) or [])[-19:] + [(nome, volta)]
+    def desfazer(self):
+        if self.op: avisar("Aguarde o fim da operação.", "", self); return
+        if not getattr(self, "passado", None): self.dizer("Nada para desfazer."); return
+        nome, volta = self.passado.pop()
+        class Volta:
+            erros, feitos, c = [], [], Gio.Cancellable()
+            def rodar(o): o.erros = volta(o.c) or []
+        self.trabalhar(Volta(), "Não foi possível desfazer tudo.", lambda op: (self.montar_lado(), op.erros or self.dizer(T("Desfeito") + ": " + T(nome))))
+    def dizer(self, t):
+        """Recado curto no rodapé, que some sozinho."""
+        self.pe.set_text(t); GLib.timeout_add(2600, lambda: (self.get_realized() and self.contar()) and False)
+    def levar_de_volta(self, pares):
+        """pares = [(onde estava, onde está)]. Nunca passa por cima de algo que apareceu no lugar antigo."""
+        def volta(c):
+            erros = []
+            for antes, agora in reversed(pares):
+                if c.is_cancelled(): break
+                n = os.path.basename(antes)
+                if not os.path.lexists(agora): erros.append(f"{n}: " + T("não está mais lá")); continue
+                if os.path.lexists(antes): erros.append(f"{n}: " + T("já existe outro no lugar")); continue
+                try: os.makedirs(os.path.dirname(antes), exist_ok=True); shutil.move(agora, antes)
+                except (OSError, shutil.Error) as e: erros.append(f"{n}: {getattr(e, 'strerror', None) or e}")
+            return erros
+        return volta
+    def tirar_copias(self, ps):
+        def volta(_c):
+            erros = []
+            for p in ps:
+                try: os.path.lexists(p) and Gio.File.new_for_path(p).trash(None)
+                except GLib.Error as e: erros.append(f"{os.path.basename(p)}: {e.message}")
+            return erros
+        return volta
+    def trazer_da_lixeira(self, ps):
+        from kairo_arquivos import na_lixeira
+        def volta(_c):
+            erros = []; la = {}
+            for a, f, v in na_lixeira():
+                if v in ps and (v not in la or os.path.getmtime(f) > os.path.getmtime(la[v][1])): la[v] = (a, f)
+            for p in ps:
+                if p not in la: erros.append(f"{os.path.basename(p)}: " + T("não está mais lá")); continue
+                if os.path.lexists(p): erros.append(f"{os.path.basename(p)}: " + T("já existe outro no lugar")); continue
+                try: os.makedirs(os.path.dirname(p), exist_ok=True); shutil.move(la[p][0], p); os.path.exists(la[p][1]) and os.unlink(la[p][1])
+                except (OSError, shutil.Error) as e: erros.append(f"{os.path.basename(p)}: {getattr(e, 'strerror', None) or e}")
+            return erros
+        return volta
+    # ---------- copiar, mover e enviar ----------
+    def duplicar(self): ps = self.escolhidos(); ps and self.local.startswith("/") and self.levar(ps, self.local, False)
+    def copiar_caminho(self): ps = self.escolhidos() or [self.local]; Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("\n".join(ps), -1); self.dizer("Caminho copiado.")
+    def para_pasta(self, mover):
+        ps = self.escolhidos(); w = Gtk.FileChooserNative.new(T("Mover para") if mover else T("Copiar para"), self, Gtk.FileChooserAction.SELECT_FOLDER, T("Mover") if mover else T("Copiar"), T("Cancelar")); w.set_current_folder(self.local if self.local.startswith("/") else GLib.get_home_dir())
+        d = w.get_filename() if w.run() == Gtk.ResponseType.ACCEPT else None; w.destroy(); d and ps and self.levar(ps, d, mover)
+    def itens_enviar(self):
+        from kairo_arquivos import montados
+        r = []; ps = self.escolhidos(); U = GLib.UserDirectory
+        for p, n in [(p, Cru(n)) for p, n in montados()] + [(GLib.get_user_special_dir(d), n) for d, n in ((U.DIRECTORY_DOCUMENTS, "Documentos"), (U.DIRECTORY_DESKTOP, "Área de Trabalho"), (U.DIRECTORY_DOWNLOAD, "Downloads"))]:
+            if p and p != self.local and os.path.isdir(p): i = Gtk.MenuItem(label=n); i.connect("activate", lambda _, p=p: self.levar(ps, p, False)); r.append(i)
+        return r
+    def atalho_aqui(self):
+        from kairo_arquivos import livre
+        fez = []
+        for p in self.escolhidos():
+            n, e = os.path.splitext(os.path.basename(p)); a = livre(os.path.join(self.local, f"{n} - {T('atalho')}{e}"))
+            try: os.symlink(p, a); fez.append(a)
+            except OSError as x: avisar("Não foi possível criar.", x.strerror or "", self); break
+        if fez: self.lembrar("criar atalho", self.tirar_copias(fez)); self.marcar = fez; self.recarregar()
+    # ---------- cor de uma pasta ----------
+    def pix_de(self, i, tam):
+        c = ler_cores().get(i.caminho) if i.pasta else None
+        if not c: return self.pix(i.icone, tam, i.pasta)
+        nomes = i.icone.get_names() if isinstance(i.icone, Gio.ThemedIcon) else []; k = (c, tuple(nomes), tam)
+        if k not in self.cache:
+            import kairo_icones as ki
+            s = next((x for x in map(ki.simbolo, nomes) if x), "")
+            try: l = GdkPixbuf.PixbufLoader.new_with_type("svg"); l.set_size(tam, tam); l.write(ki.tingir(ki.pasta(s, pequena=tam < 29), c).encode()); l.close(); self.cache[k] = l.get_pixbuf()
+            except GLib.Error: self.cache[k] = self.pix(i.icone, tam, True)
+        return self.cache[k]
+    def itens_cor(self, ps):
+        from kairo_cores import DESTAQUES
+        r = []; g = None; at = {ler_cores().get(p) for p in ps}
+        for n, v in [("Igual às outras", None), ("Azul do Kairo", "#4d95f7")] + DESTAQUES[1:]: i = Gtk.RadioMenuItem(label=T(n), group=g); g = g or i; i.set_active(at == {v}); i.connect("activate", lambda w, v=v: w.get_active() and at != {v} and self.pintar_pastas(ps, v)); r.append(i)
+        return r
+    def pintar_pastas(self, ps, cor):
+        c = {p: v for p, v in ler_cores().items() if p not in ps and os.path.isdir(p)}; c.update({p: cor for p in ps} if cor else {}); gravar_config(pastas_cores=c); s = self.escolhidos(); self.mostrar(); self.selecionar(s); avisar_mesa()
+    # ---------- seleção ----------
+    def inverter(self): s = set(self.escolhidos()); self.selecionar([l[2] for l in self.m if l[2] not in s])
+    def por_nome(self):
+        t = self.perguntar("Selecionar por nome", "*.jpg", "Selecionar")
+        if t: t = t if any(c in t for c in "*?[") else f"*{t}*"; self.selecionar([l[2] for l in self.m if fnmatch.fnmatch(os.path.basename(l[2]).casefold(), t.casefold())], True); self.escolhidos() or self.dizer("Nenhum item com este nome.")
+    # ---------- tamanho das pastas ----------
+    def medir_pastas(self):
+        from kairo_arquivos import tamanho
+        if self.modo != "lista": self.guardar(modo="lista"); self.mostrar()
+        vez = self.vez; ps = [l[2] for l in self.m if l[3]]; self.dizer("Calculando o tamanho das pastas...")
+        def por(p, t):
+            if vez == self.vez:
+                for l in self.m:
+                    if l[2] == p: l[4] = t
+                self.itens = [i._replace(tam=t) if i.caminho == p else i for i in self.itens]
+            return False
+        def fio():
+            for p in ps:
+                if vez != self.vez: return
+                t = tamanho(p, lambda: vez != self.vez); GLib.idle_add(por, p, max(1, t))
+            GLib.idle_add(lambda: vez == self.vez and self.contar() and False)
+        threading.Thread(target=fio, daemon=True).start()
+    # ---------- renomear vários ----------
+    def renomear_varios(self):
+        from kairo_arquivos import nome_bom
+        ps = [l[2] for l in self.m if l[2] in set(self.escolhidos())]; nomes = [os.path.basename(p) for p in ps]; d = Caixa(f"Renomear {len(ps)} itens", "", ("document-edit",), self, 560).botoes("Cancelar", "Renomear"); g = Gtk.Grid(column_spacing=12, row_spacing=10); d.corpo.add(g)
+        cb = Gtk.ComboBoxText(hexpand=True); [cb.append(k, T(n)) for k, n in (("numero", "Nome e número"), ("trocar", "Trocar um texto"), ("antes", "Pôr no começo"), ("depois", "Pôr no fim"), ("minusculas", "Tudo em minúsculas"), ("maiusculas", "Tudo em maiúsculas"))]; cb.set_active(0)
+        a, b = Gtk.Entry(text=os.path.basename(self.local) if self.local.startswith("/") else "", activates_default=True, hexpand=True), Gtk.Entry(placeholder_text=T("por este"), activates_default=True, hexpand=True); num = Gtk.SpinButton.new_with_range(0, 99999, 1); num.set_value(1); g.attach(cb, 0, 0, 2, 1); g.attach(a, 0, 1, 1, 1); g.attach(b, 1, 1, 1, 1); g.attach(num, 1, 1, 1, 1)
+        m = Gtk.ListStore(str, str); t = classe(Gtk.TreeView(model=m), "lista-tarefas"); r = Gtk.ScrolledWindow(); r.set_size_request(-1, 230); r.add(t); d.corpo.add(r); erro = rot("", "suave", wrap=True); d.corpo.add(erro); est = [[]]
+        for i, n in enumerate(("Agora", "Depois")): c = Gtk.TreeViewColumn(T(n), Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.MIDDLE, ypad=5, xpad=8), text=i); c.set_expand(True); t.append_column(c)
+        def ver(*_):
+            k = cb.get_active_id(); a.set_visible(k not in ("minusculas", "maiusculas")); b.set_visible(k == "trocar"); num.set_visible(k == "numero"); a.set_placeholder_text(T({"numero": "Nome", "trocar": "Este texto"}.get(k, "Texto"))); est[0] = ns = novos_nomes(nomes, k, a.get_text(), b.get_text(), int(num.get_value())); m.clear(); [m.append(x) for x in list(zip(nomes, ns))[:200]]
+            meus = {os.path.join(os.path.dirname(p)) + "/" + n for p, n in zip(ps, nomes)}; alvo = [os.path.join(os.path.dirname(p), n) for p, n in zip(ps, ns)]
+            ruim = "Há um nome vazio ou inválido." if not all(map(nome_bom, ns)) or k == "numero" and not a.get_text().strip() else "Dois itens ficariam com o mesmo nome." if len(set(alvo)) < len(alvo) else "Já existe outro item com um destes nomes." if any(os.path.lexists(x) and x not in meus for x in alvo) else ""
+            erro.set_text(ruim); d.set_response_sensitive(1, not ruim and ns != nomes)
+        for w, s in ((cb, "changed"), (a, "changed"), (b, "changed"), (num, "value-changed")): w.connect(s, ver)
+        d.show_all(); ver(); a.grab_focus(); ok = d.run() == 1; ns = est[0]; d.destroy(); ok and self.trocar_nomes([(p, os.path.join(os.path.dirname(p), n)) for p, n in zip(ps, ns) if n != os.path.basename(p)])
+    def trocar_nomes(self, pares):
+        """Passa por nomes provisórios, para uma troca como 1 por 2 e 2 por 1 dar certo."""
+        meio = []; fez = []
+        try:
+            for i, (p, n) in enumerate(pares): x = os.path.join(os.path.dirname(p), f".kairo-{os.getpid()}-{i}"); os.rename(p, x); meio.append((p, x, n))
+            for p, x, n in meio:
+                if os.path.lexists(n): raise FileExistsError(17, T("já existe outro no lugar"))
+                os.rename(x, n); fez.append((p, n))
+        except OSError as e:
+            for p, x, n in meio:
+                try: os.rename(x if os.path.lexists(x) else n, p) if not os.path.lexists(p) else None
+                except OSError: pass
+            avisar("Não foi possível renomear.", e.strerror or "", self); self.recarregar(); return
+        def volta(_c):
+            try: tmp = [(p, n, n + f".kairo-{os.getpid()}") for p, n in fez]; [os.rename(n, t) for _, n, t in tmp]; [os.rename(t, p) for p, _, t in tmp]
+            except OSError as e: return [e.strerror or str(e)]
+        self.lembrar("renomear", volta); self.marcar = [n for _, n in fez]; self.recarregar()
+    # ---------- compactar escolhendo o formato ----------
+    def compactar_como(self):
+        from kairo_arquivos import livre, nome_bom, Parou
+        ps = self.escolhidos(); base = os.path.splitext(os.path.basename(ps[0]))[0] if len(ps) == 1 else os.path.basename(self.local) or "kairo"
+        d = Caixa("Compactar", "", ("package-x-generic",), self).botoes("Cancelar", "Compactar"); e = Gtk.Entry(text=base, activates_default=True, width_chars=36); cb = Gtk.ComboBoxText(); [cb.append(k, T(n)) for k, n in FORMATOS]; cb.set_active(0); d.corpo.add(e); d.corpo.add(cb); d.show_all(); e.grab_focus(); r = d.run(); n, k = e.get_text().strip(), cb.get_active_id(); d.destroy()
+        if r != 1: return
+        if not nome_bom(n): avisar("Este nome não pode ser usado.", "Já existe um item com ele ou há um caractere inválido.", self); return
+        alvo = livre(os.path.join(self.local, f"{n}.{k}"), False)
+        if k == "zip": self.compactar(alvo); return
+        jan = self
+        class Pacote:
+            erros, feitos, c = [], [], Gio.Cancellable()
+            def rodar(o):
+                o.erros, o.feitos = [], []; tmp = os.path.join(os.path.dirname(alvo), f".kairo-{os.getpid()}.{k}"); raizes = {}
+                for p in ps: raizes.setdefault(os.path.dirname(p), []).append(os.path.basename(p))
+                cmd = [shutil.which("bsdtar") or "tar", *{"7z": ["--format=7zip"], "tar.gz": ["-z"], "tar.xz": ["-J"]}[k], "-cf", tmp]
+                for raiz, ns in raizes.items(): cmd += ["-C", raiz] + ["./" + x for x in ns]
+                try:
+                    x = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace"); l = []; threading.Thread(target=lambda: l.append(x.stderr.read()[-300:]), daemon=True).start()
+                    while x.poll() is None:
+                        if o.c.is_cancelled(): x.kill(); x.wait(); break
+                        GLib.idle_add(lambda: (jan.barra.pulse(), jan.t_anda.set_text(Cru(os.path.basename(alvo)))) and False); time.sleep(.15)
+                    if o.c.is_cancelled() or x.returncode: o.c.is_cancelled() or o.erros.append((l or [""])[0].strip().split("\n")[-1] or T("O formato não é aceito aqui."))
+                    else: os.rename(tmp, alvo); o.feitos = [alvo]
+                except OSError as e: o.erros.append(e.strerror or str(e))
+                finally: os.path.exists(tmp) and os.unlink(tmp)
+        self.trabalhar(Pacote(), "Não foi possível compactar.", lambda op: op.feitos and self.lembrar("compactar", self.tirar_copias(op.feitos)))
+    # ---------- ver sem abrir ----------
+    def montar_painel(self):
+        """O painel da direita. Fica guardado aberto ou fechado."""
+        self.pn = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_LEFT, transition_duration=140); r = classe(Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER), "conteudo", "detalhes"); r.set_size_request(px(270), -1); self.pn.add(r); v = self.pn_cx = Gtk.Box(orientation=1, spacing=px(12), margin=px(18)); r.add(v); self.pn_vez = 0; return self.pn
+    def alternar_painel(self): self.guardar(painel=not self.painel); self.pn.set_reveal_child(self.painel); self.encher_painel()
+    def encher_painel(self):
+        self.pn_vez += 1; vez = self.pn_vez
+        if not self.painel: return
+        for w in self.pn_cx.get_children(): w.destroy()
+        ps = self.escolhidos(); p = ps[0] if len(ps) == 1 else self.local if not ps and self.local.startswith("/") else None
+        if not p: self.pn_cx.add(rot(f"{len(ps)} selecionados" if ps else "Escolha um item para ver os detalhes.", "suave", wrap=True, max_width_chars=1, hexpand=True)); self.pn_cx.show_all(); return
+        fig = Gtk.Image(halign=Gtk.Align.CENTER); self.pn_cx.add(fig); self.pn_cx.add(rot(Cru(os.path.basename(p) or p), "nome", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True, max_width_chars=1, hexpand=True)); g = Gtk.Grid(column_spacing=12, row_spacing=6); self.pn_cx.add(g); tx = rot("", "previa-texto", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=1, hexpand=True); self.pn_cx.add(tx)
+        try: i = Gio.File.new_for_path(p).query_info("standard::content-type,standard::icon,standard::size,time::modified", 0, None)
+        except GLib.Error: self.pn_cx.show_all(); return
+        t = i.get_content_type() or ""; fig.set_from_pixbuf(self.pix(i.get_icon(), px(96), os.path.isdir(p)))
+        def linha(n, v): y = len(g.get_children())//2; g.attach(rot(n, "suave", valign=Gtk.Align.START), 0, y, 1, 1); w = rot(v, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=1, hexpand=True); g.attach(w, 1, y, 1, 1); g.show_all(); return w
+        from kairo_arquivos import medida, quando, tamanho
+        linha("Tipo", "Pasta" if os.path.isdir(p) else Cru(Gio.content_type_get_description(t))); w_t = linha("Tamanho", "calculando..." if os.path.isdir(p) else medida(i.get_size())); linha("Modificado", quando(i.get_attribute_uint64("time::modified"))); b = Gtk.Button(label="Propriedades", halign=Gtk.Align.START); b.connect("clicked", lambda *_: self.propriedades()); self.pn_cx.add(b); self.pn_cx.show_all()
+        def fio():
+            fora = lambda: vez != self.pn_vez; r = {}
+            if os.path.isdir(p):
+                try: r["itens"] = len(os.listdir(p))
+                except OSError: r["itens"] = 0
+                r["tam"] = medida(tamanho(p, fora))
+            elif t.startswith("image/"):
+                try: f, l, a = GdkPixbuf.Pixbuf.get_file_info(p); r["dim"] = f"{l} × {a}"; r["foto"] = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, px(234), px(234), True).apply_embedded_orientation()
+                except (GLib.Error, TypeError): pass
+            elif x := ler_texto(p, 1500): r["texto"] = "\n".join(l[:160] for l in x.splitlines()[:14])
+            GLib.idle_add(chegou, r)
+        def chegou(r):
+            if vez != self.pn_vez or not self.get_realized(): return False
+            if "tam" in r: w_t.set_text(r["tam"]); linha("Itens", str(r["itens"]))
+            if "dim" in r: linha("Dimensões", r["dim"])
+            if r.get("foto"): fig.set_from_pixbuf(r["foto"])
+            tx.set_text(Cru(r.get("texto", ""))); return False
+        threading.Thread(target=fio, daemon=True).start()
+    def espiar(self):
+        """Barra de espaço: mostra a imagem ou o texto grande, sem abrir programa nenhum. As setas passam para o próximo."""
+        ps = self.escolhidos()
+        if len(ps) != 1: return
+        w = classe(Gtk.Window(transient_for=self, modal=True, decorated=False, skip_taskbar_hint=True, type_hint=Gdk.WindowTypeHint.DIALOG), "espiar"); vidrar(w); cx = Gtk.Box(orientation=1, spacing=px(10), margin=px(16)); w.add(cx); m = self.get_display().get_monitor_at_window(self.get_window()).get_geometry()
+        nome = rot("", "nome", ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=60); topo = Gtk.Box(spacing=10); topo.pack_start(nome, True, True, 0); b = classe(Gtk.Button(label="Abrir"), "suggested-action"); topo.pack_end(b, False, False, 0); cx.pack_start(topo, False, False, 0); lugar = Gtk.Box(); cx.pack_start(lugar, True, True, 0); est = [None]
+        def por(p):
+            est[0] = p; nome.set_text(Cru(os.path.basename(p))); [x.destroy() for x in lugar.get_children()]; f = None
+            try: f = GdkPixbuf.Pixbuf.new_from_file(p).apply_embedded_orientation()
+            except (GLib.Error, TypeError, AttributeError): pass
+            if f and not os.path.isdir(p): k = min(m.width*.72/f.get_width(), m.height*.72/f.get_height(), 1); lugar.pack_start(Gtk.Image.new_from_pixbuf(f.scale_simple(max(1, round(f.get_width()*k)), max(1, round(f.get_height()*k)), GdkPixbuf.InterpType.BILINEAR)), True, True, 0)
+            elif not os.path.isdir(p) and (t := ler_texto(p)): v = classe(Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=12, right_margin=12, top_margin=10, bottom_margin=10), "previa-texto"); v.get_buffer().set_text(t); v.set_can_focus(False); r = classe(Gtk.ScrolledWindow(), "conteudo"); r.set_size_request(round(m.width*.55), round(m.height*.62)); r.add(v); lugar.pack_start(r, True, True, 0)
+            else:
+                try: ic = Gio.File.new_for_path(p).query_info("standard::icon", 0, None).get_icon()
+                except GLib.Error: ic = None
+                h = Gtk.Box(orientation=1, spacing=12, margin=30); h.add(Gtk.Image.new_from_pixbuf(self.pix(ic, px(128), os.path.isdir(p)))); h.add(rot("Não há prévia para este tipo de arquivo." if not os.path.isdir(p) else "Pasta", "suave", x=.5)); lugar.pack_start(h, True, True, 0)
+            lugar.show_all(); w.resize(1, 1)
+        def tecla(_, e):
+            k = Gdk.keyval_name(e.keyval)
+            if k in ("Escape", "space"): w.destroy()
+            elif k in ("Return", "KP_Enter"): w.destroy(); self.abrir_escolhidos()
+            elif k in ("Left", "Up", "Right", "Down"):
+                l = [x[2] for x in self.m]; i = (l.index(est[0]) + (1 if k in ("Right", "Down") else -1)) % len(l) if est[0] in l else 0; self.selecionar([l[i]], True); por(l[i])
+            return True
+        w.connect("key-press-event", tecla); b.connect("clicked", lambda *_: (w.destroy(), self.abrir_escolhidos())); w.connect("focus-out-event", lambda *_: GLib.idle_add(lambda: w.get_realized() and w.destroy() and False) and False); por(ps[0]); w.set_position(Gtk.WindowPosition.CENTER_ON_PARENT); w.show_all()
+    # ---------- propriedades a mais ----------
+    def soma(self, p, onde):
+        """SHA-256 do arquivo, para conferir com a do site de onde ele veio."""
+        onde.set_text("calculando...")
+        def fio():
+            h = hashlib.sha256()
+            try:
+                with open(p, "rb") as f:
+                    while b := f.read(1 << 20): h.update(b)
+                r = h.hexdigest()
+            except OSError as e: r = e.strerror or str(e)
+            GLib.idle_add(lambda: onde.get_realized() and onde.set_text(Cru(r)) and False)
+        threading.Thread(target=fio, daemon=True).start()
+    def executar_no_terminal(self, p): abrir("kairo-terminal", "--script=" + p) if p.lower().endswith(".ps1") else abrir("kairo-terminal", "--pasta=" + os.path.dirname(p), "--titulo=" + os.path.basename(p), "-x", "sh", "-c", 'if [ -x "$1" ]; then "$1"; else sh "$1"; fi; echo; printf "Pressione Enter para fechar. "; read x', "sh", p)

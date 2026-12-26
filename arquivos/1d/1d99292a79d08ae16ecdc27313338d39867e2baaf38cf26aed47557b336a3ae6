@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Kairo Game Library: a biblioteca que faz os jogos de Linux rodarem no Kairo OS. Não tem janela: o sistema a chama quando um jogo é aberto, e ela
+recebe a pasta, o pacote ou o programa, prepara o que falta e entrega ao Tradutor do Kairo (kairo_tradutor.py).
+Uso: kairo-jogos ARQUIVO-OU-PASTA | kairo-jogos --jogar JOGO | kairo-jogos --lista | kairo-jogos --tirar JOGO"""
+import signal, tarfile, zipfile
+from kairo_comum import *
+import kairo_tradutor as tr
+MOTOR = os.environ.get("KAIRO_LOJA_MOTOR", "/usr/local/libexec/kairo-loja-motor"); ICONE = os.path.join(AQUI, "icones", "jogos.png")
+def dizer(t, det=""): saida("notify-send", "-a", "Kairo OS", "-i", ICONE, str(T(t)), str(T(det)))
+def e_pacote(c):
+    l = c.lower(); return os.path.isfile(c) and (l.endswith((".7z", ".rar")) or l.endswith((".zip", ".sh")) and zipfile.is_zipfile(c) or bool(re.search(r"\.(tar(\.\w+)?|tgz|txz)$", l)) and tarfile.is_tarfile(c))
+def receber(c):
+    """Põe o jogo na lista e devolve o nome dele. ValueError, em português, se não der."""
+    c = os.path.realpath(c); novo = ""
+    if e_pacote(c):
+        dizer("Extraindo para a pasta Jogos", os.path.basename(c)); novo = tr.extrair(c)
+    a = tr.analisar(novo or c); m = a["motivo"]
+    if not m and not os.path.realpath(a["exe"]).startswith((os.path.realpath(GLib.get_home_dir()) + "/", "/tmp/")): m = "Copie o jogo para a sua pasta pessoal e abra de novo."
+    if m:
+        novo and shutil.rmtree(novo, ignore_errors=True); raise ValueError(m)
+    return tr.novo(a)
+def precisa(i, acao, seguir):
+    """Instala o que o jogo pede, com a permissão da pessoa. Os passos aparecem em Atividade do sistema."""
+    o = {"linux": "a camada Linux", "jogos": "o ambiente moderno dos jogos"}.get(acao[0]) or next((n for n, _, p in tr.MOTORES.values() if p == acao[-1]), acao[-1]); tam = {"linux": "São cerca de 500 MB.", "jogos": "São cerca de 700 MB."}.get(acao[0], "")
+    if not confirmar(None, "Falta uma parte para este jogo", f"{T('O Kairo vai instalar')} {T(o)}. {T('É só uma vez.')} {T(tam)}", "Instalar e jogar") or not autorizar(None, "Digite sua senha para instalar o que falta"): Gtk.main_quit(); return
+    abrir("kairo-atividade")
+    def fim(ok, log):
+        if ok: seguir()
+        else: erro("Não foi possível instalar.", motivo(log))
+        return False
+    executar(["sudo", "-n", MOTOR, *acao], lambda *_: False, fim)
+def erro(t, det): Caixa(t, det, ("dialog-warning", "dialog-information"), None).botoes("Fechar", "OK").run(); Gtk.main_quit()
+def jogar(i):
+    j = tr.ler()[i]; p = tr.primeiro(j); f = tr.falta(j, p) if p else []
+    if f: precisa(i, f, lambda: jogar(i)); return
+    dizer(T("Abrindo") + " " + j["nome"])
+    def fio():
+        subprocess.run(["kairo-python", os.path.join(AQUI, "kairo_tradutor.py"), "jogar", i], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); GLib.idle_add(fim)
+    def fim():
+        e = tr.ver(i)
+        if e.get("pede"): precisa(i, e["pede"], lambda: jogar(i))
+        else: Gtk.main_quit()          # o motivo de uma falha já apareceu no aviso do tradutor
+        return False
+    threading.Thread(target=fio, daemon=True).start()
+def principal(a):
+    if a == ["--lista"]: [print(f"{i:<32} {j['nome']}  ({T(tr.CAMINHOS[j['deu']]) if j.get('deu') in tr.CAMINHOS else T('Ainda não jogado')})") for i, j in tr.ler().items()]; return
+    if len(a) == 2 and a[0] == "--tirar": tr.tirar(a[1]); return
+    if len(a) == 2 and a[0] == "--jogar" and a[1] in tr.ler(): i = a[1]
+    elif len(a) == 1 and os.path.exists(a[0]):
+        try: i = receber(a[0])
+        except (ValueError, OSError) as e: i = ""; m = str(e) if isinstance(e, ValueError) else "Não foi possível ler o arquivo."
+    else: sys.exit(__doc__)
+    GLib.set_prgname("kairo-jogos"); estilo(); GLib.idle_add(lambda: (jogar(i) if i else erro("Não foi possível abrir este jogo.", m)) and False); GLib.unix_signal_add(0, signal.SIGHUP, lambda: estilo() or True); Gtk.main()
+if __name__ == "__main__": principal(sys.argv[1:])

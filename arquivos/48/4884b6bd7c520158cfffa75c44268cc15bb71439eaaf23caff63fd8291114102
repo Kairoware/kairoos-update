@@ -1,0 +1,25 @@
+#!/bin/sh
+# Vulkan nas placas da Intel de 3ª a 5ª geração (Ivy Bridge, Haswell, Broadwell), que o driver do servidor deixou de atender.
+# O driver vem pronto em share/kairo/vulkan-intel.tgz, feito por ferramentas/vulkan-intel.sh. Nas outras placas, não faz nada.
+# Uso, como administrador: kairo-vulkan [conferir | falta]
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH ASSUME_ALWAYS_YES=yes
+A=/usr/local/share/kairo/vulkan-intel.tgz; D=/usr/local/lib/kairo-vulkan; I=/usr/local/share/vulkan/icd.d/kairo_intel_antiga.json
+[ -s $A ] || exit 0
+kairo-python -c 'import sys; sys.path[0] = "/usr/local/share/kairo"; import kairo_analise; sys.exit(not kairo_analise.video_antigo())' || exit 0
+s=$(sha256 -q $A); v=$(cat $D/versao 2>/dev/null)
+[ "$1" != falta ] || { [ "$v" = "$s" ] && exit 0 || exit 9; }	# kairo_programas.py: só avisa se há o que fazer
+[ "$1" = conferir ] || [ "$v" != "$s" ] || exit 0
+{ pkg info -e vulkan-loader && pkg info -e vulkan-tools; } || /usr/local/libexec/kairo-instalar vulkan-loader vulkan-tools || exit 1
+if [ "$v" != "$s" ]; then
+	rm -rf /usr/local/lib/kairo-vulkan.novo; mkdir -p $D.novo
+	tar -xzf $A -C $D.novo && [ -s $D.novo/libvulkan_intel_hasvk.so ] || { rm -rf /usr/local/lib/kairo-vulkan.novo; echo "ERRO: o driver Vulkan veio danificado."; exit 1; }
+	rm -rf /usr/local/lib/kairo-vulkan; mv $D.novo $D; echo "$s" > $D/versao
+fi
+# Só vale se a placa responder de verdade: sem o arquivo "pronto", os jogos continuam no OpenGL
+rm -f $D/pronto $I
+VK_DRIVER_FILES=$D/icd.json timeout 60 vulkaninfo --summary > $D/resposta 2>&1
+if grep -q 'deviceName.*Intel' $D/resposta; then
+	mkdir -p /usr/local/share/vulkan/icd.d; cp $D/icd.json $I; touch $D/pronto
+	echo "Vulkan ligado:"; grep -E 'deviceName|apiVersion|driverInfo' $D/resposta | sed 's/^[[:space:]]*/  /'; exit 0
+fi
+echo "A placa não respondeu ao Vulkan:"; tail -15 $D/resposta; exit 1

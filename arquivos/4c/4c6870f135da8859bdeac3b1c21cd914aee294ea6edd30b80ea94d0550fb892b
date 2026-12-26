@@ -1,0 +1,105 @@
+"""Desenha os ponteiros do mouse do Kairo OS, com os de carregamento animados, e grava no formato que o vídeo entende (Xcursor).
+Obra original da Kairoware. libexec/kairo-identidade chama ao instalar e atualizar. Uso: kairo_ponteiro.py PASTA-DE-ICONES"""
+import cairo, math, os, shutil, struct, sys
+sys.dont_write_bytecode = True
+from kairo_marca import CORES, marca
+TAM = (24, 32, 40, 48, 64); QUADROS, DEMORA = 24, 42          # um giro completo por segundo
+TEMAS = {"Kairo": ((.055, .075, .15), (1, 1, 1)), "Kairo-Claro": ((1, 1, 1), (.055, .075, .15))}          # miolo e contorno
+VERSAO = "1"          # mudar aqui refaz os ponteiros de quem já tem
+rgb = lambda h: tuple(int(h[i:i+2], 16)/255 for i in (1, 3, 5))
+# ---------- traços. Tudo numa folha de 32 x 32 ----------
+def rr(c, x, y, w, h, r): c.new_sub_path(); [c.arc(px, py, r, a*math.pi/2, (a + 1)*math.pi/2) for px, py, a in ((x + w - r, y + h - r, 0), (x + r, y + h - r, 1), (x + r, y + r, 2), (x + w - r, y + r, 3))]; c.close_path()
+def poli(*ps): return lambda c: (c.move_to(*ps[0]), [c.line_to(*p) for p in ps[1:]], c.close_path())
+def corpo(c, t, partes, borda=1.35):
+    """Várias formas viram uma só: sombra, contorno em volta de todas e o miolo por cima."""
+    miolo, fora = t; c.set_line_join(cairo.LINE_JOIN_ROUND); c.set_line_cap(cairo.LINE_CAP_ROUND)
+    for d, a in ((2.6, .07), (1.7, .10), (.8, .13)): c.push_group(); c.translate(.3, .9); c.set_source_rgb(0, 0, 0); [(p(c), c.set_line_width(2*borda + d), c.stroke_preserve(), c.fill()) for p in partes]; c.pop_group_to_source(); c.paint_with_alpha(a)
+    c.set_source_rgb(*fora); [(p(c), c.set_line_width(2*borda + 1), c.stroke_preserve(), c.fill()) for p in partes]
+    c.set_source_rgb(*miolo); [(p(c), c.set_line_width(1), c.stroke_preserve(), c.fill()) for p in partes]
+def traco(c, t, *riscos, larg=2.2, borda=1.5):
+    """Linhas soltas (cruz, texto, setas finas), com contorno."""
+    miolo, fora = t; c.set_line_join(cairo.LINE_JOIN_ROUND); c.set_line_cap(cairo.LINE_CAP_ROUND)
+    for cor, l, a in (((0, 0, 0), larg + 2*borda + 1.6, .12), (fora, larg + 2*borda, 1), (miolo, larg, 1)):
+        c.push_group(); c.set_source_rgb(*cor); c.set_line_width(l); [r(c) for r in riscos]; c.stroke(); c.pop_group_to_source(); c.paint_with_alpha(a)
+def risco(*ps): return lambda c: (c.move_to(*ps[0]), [c.line_to(*p) for p in ps[1:]])
+SETA = poli((5, 4), (5, 24), (10.6, 18.9), (18.9, 18.3))
+def seta(c, t): corpo(c, t, [SETA])
+def selo(c, cor, desenho):
+    """Bolinha no canto da seta: copiar, atalho, proibido."""
+    c.arc(23, 23, 7.2, 0, 7); c.set_source_rgb(1, 1, 1); c.fill(); c.arc(23, 23, 6, 0, 7); c.set_source_rgb(*cor); c.fill(); c.set_source_rgb(1, 1, 1); c.set_line_width(1.9); c.set_line_cap(cairo.LINE_CAP_ROUND); desenho(c); c.stroke()
+def anel(c, x, y, r, larg, f, fundo):
+    """Anel que gira nas cores da logo, com um rastro que se apaga."""
+    cs = [rgb(h) for h in (CORES[4], CORES[0], CORES[1], CORES[2], CORES[3])]; n = 40; c.set_line_width(larg); c.set_line_cap(cairo.LINE_CAP_BUTT)
+    if fundo: c.arc(x, y, r, 0, 7); c.set_source_rgba(*fundo, .35); c.stroke()
+    volta = 1.45*math.pi; ini = 2*math.pi*f + .5*math.sin(2*math.pi*f)
+    for i in range(n):
+        k = (i + .5)/n; j = k*(len(cs) - 1); a, b = cs[int(j)], cs[min(len(cs) - 1, int(j) + 1)]; m = j - int(j); c.set_source_rgba(*(p + (q - p)*m for p, q in zip(a, b)), min(1, k*1.5)); c.arc(x, y, r, ini + volta*i/n, ini + volta*(i + 1.25)/n); c.stroke()
+    a = ini + volta; c.arc(x + r*math.cos(a), y + r*math.sin(a), larg/2, 0, 7); c.set_source_rgb(*cs[-1]); c.fill()
+def espera(c, t, f):
+    miolo, fora = t; [(c.arc(16, 16.6, 13.2 + d, 0, 7), c.set_source_rgba(0, 0, 0, a), c.fill()) for d, a in ((1.6, .07), (.9, .10))]
+    c.arc(16, 16, 13.2, 0, 7); c.set_source_rgb(*fora); c.fill(); c.arc(16, 16, 12.2, 0, 7); c.set_source_rgb(*miolo); c.fill()
+    anel(c, 16, 16, 9.7, 2.7, f, fora if fora == (1, 1, 1) else None); marca(c, 16.4, 16, 10.6 + .9*math.sin(2*math.pi*f), 1)
+def ocupado(c, t, f):
+    seta(c, t); c.arc(23.4, 23.4, 7, 0, 7); c.set_source_rgba(*t[0], .92); c.fill_preserve(); c.set_source_rgb(*t[1]); c.set_line_width(1.1); c.stroke(); anel(c, 23.4, 23.4, 4.4, 2.1, f, None)
+def dedo(x, y, l, h): return lambda c: rr(c, x, y, l, h, l/2)
+def mao(c, t):
+    corpo(c, t, [dedo(12.2, 5, 3.4, 15), dedo(15.8, 11, 3.4, 9), dedo(19.3, 12, 3.3, 9), dedo(22.6, 13.4, 3, 9), lambda c: rr(c, 12.2, 16, 13.4, 11, 4.6), poli((12.6, 23.4), (8, 17.8), (9.6, 16.4), (13.6, 19.6))]); c.set_source_rgba(*t[1], .55); c.set_line_width(.8); [(c.move_to(x, 14.6), c.line_to(x, 18.4), c.stroke()) for x in (15.7, 19.25, 22.6)]
+def aberta(c, t): corpo(c, t, [dedo(9.6, 9, 3.3, 11), dedo(13, 6.4, 3.3, 13), dedo(16.4, 6.8, 3.3, 13), dedo(19.8, 9, 3.2, 11), lambda c: rr(c, 9.6, 15, 13.4, 11.6, 5), poli((10.4, 23), (5.6, 17.6), (7.4, 16), (11.4, 19))])
+def fechada(c, t): corpo(c, t, [dedo(9.4, 12.4, 3.4, 7), dedo(12.9, 11.4, 3.4, 8), dedo(16.4, 11.6, 3.4, 8), dedo(19.8, 12.6, 3.3, 7), lambda c: rr(c, 9.4, 15, 13.7, 11, 5), poli((10.2, 22.4), (7.2, 18.6), (8.8, 16.8), (11.4, 19))])
+def texto(c, t): traco(c, t, risco((12.6, 6), (15, 6.8), (16, 8), (16, 24), (15, 25.2), (12.6, 26)), risco((19.4, 6), (17, 6.8), (16, 8)), risco((16, 24), (17, 25.2), (19.4, 26)), larg=1.7, borda=1.3)
+def girar(f, a): return lambda c, t: (c.save(), c.translate(16, 16), c.rotate(math.radians(a)), c.translate(-16, -16), f(c, t), c.restore())
+def dupla(c, t): traco(c, t, risco((6, 16), (26, 16)), risco((10.4, 11.4), (5.8, 16), (10.4, 20.6)), risco((21.6, 11.4), (26.2, 16), (21.6, 20.6)))
+def divisa(c, t): traco(c, t, risco((14.2, 8), (14.2, 24)), risco((17.8, 8), (17.8, 24)), risco((9.4, 16), (5, 16)), risco((22.6, 16), (27, 16)), risco((8, 12.8), (4.8, 16), (8, 19.2)), risco((24, 12.8), (27.2, 16), (24, 19.2)), larg=1.9, borda=1.3)
+def mover(c, t): traco(c, t, risco((5.4, 16), (26.6, 16)), risco((16, 5.4), (16, 26.6)), *(risco(*[(16 + x*math.cos(a) - y*math.sin(a), 16 + x*math.sin(a) + y*math.cos(a)) for x, y in ((7.4, -3.4), (10.8, 0), (7.4, 3.4))]) for a in (0, math.pi/2, math.pi, -math.pi/2)), larg=2)
+def cruz(c, t): traco(c, t, risco((16, 5), (16, 13)), risco((16, 19), (16, 27)), risco((5, 16), (13, 16)), risco((19, 16), (27, 16)), larg=1.8, borda=1.2); c.arc(16, 16, 1.1, 0, 7); c.set_source_rgb(*t[0]); c.fill()
+def proibido(c, t):
+    c.arc(16, 16.6, 12, 0, 7); c.set_source_rgba(0, 0, 0, .14); c.fill(); c.arc(16, 16, 11.6, 0, 7); c.set_source_rgb(1, 1, 1); c.fill(); c.set_source_rgb(.90, .24, .32); c.set_line_width(3.4); c.arc(16, 16, 8.6, 0, 7); c.stroke(); c.move_to(9.9, 9.9); c.line_to(22.1, 22.1); c.stroke()
+def lupa(sinal): return lambda c, t: (traco(c, t, risco((19.6, 19.6), (26, 26)), larg=3.4), traco(c, t, lambda c: (c.new_sub_path(), c.arc(14, 14, 7.6, 0, 2*math.pi)), larg=2.2), traco(c, t, risco((10.8, 14), (17.2, 14)), *([risco((14, 10.8), (14, 17.2))] if sinal else []), larg=1.8, borda=.7))
+def lapis(c, t): corpo(c, t, [poli((5.4, 26.6), (7.2, 20.4), (20.6, 7), (25, 11.4), (11.6, 24.8))]); c.set_source_rgba(*t[1], .8); c.set_line_width(1); c.move_to(7.2, 20.4); c.line_to(11.6, 24.8); c.move_to(18, 9.6); c.line_to(22.4, 14); c.stroke()
+def com(cor, d): return lambda c, t: (seta(c, t), selo(c, cor, d))
+def ajuda(c, t):
+    seta(c, t); c.arc(23, 23, 7.2, 0, 7); c.set_source_rgb(1, 1, 1); c.fill(); c.arc(23, 23, 6, 0, 7); c.set_source_rgb(.23, .48, .92); c.fill(); c.set_source_rgb(1, 1, 1); c.set_line_width(1.7); c.set_line_cap(cairo.LINE_CAP_ROUND); c.new_path(); c.arc(23, 21.3, 2, math.pi, .45*math.pi); c.line_to(23, 24.2); c.stroke(); c.arc(23, 26.4, 1, 0, 7); c.fill()
+def menu(c, t): seta(c, t); rr(c, 17.4, 17.4, 11, 11.6, 2.6); c.set_source_rgb(*t[1]); c.fill(); rr(c, 18.5, 18.5, 8.8, 9.4, 1.8); c.set_source_rgb(*t[0]); c.fill(); c.set_source_rgb(*t[1]); c.set_line_width(1.1); [(c.move_to(20.2, y), c.line_to(25.6, y), c.stroke()) for y in (20.9, 23.2, 25.5)]
+AZUL, VERDE = (.23, .48, .92), (.16, .66, .40)
+# nome: (desenho, ponto que clica, outros nomes do mesmo ponteiro — os compridos são os que programas antigos pedem)
+P = {"default": (seta, (4.4, 3.2), "left_ptr arrow top_left_arrow normal"),
+     "progress": (ocupado, (4.4, 3.2), "left_ptr_watch half-busy 08e8e1c95fe2fc01f976f1e063a24ccd 3ecb610c1bf2410f44200f48c40d3599 00000000000000020006000e7e9ffc3f"), "wait": (espera, (16, 16), "watch clock"),
+     "pointer": (mao, (13.9, 5), "hand hand1 hand2 pointing_hand 9d800788f1b08800ae810202380a0822 e29285e634086352946a0e7090d73106"), "text": (texto, (16, 16), "xterm ibeam"), "vertical-text": (girar(texto, 90), (16, 16), ""),
+     "crosshair": (cruz, (16, 16), "cross tcross cross_reverse diamond_cross cell plus"), "move": (mover, (16, 16), "fleur size_all all-scroll 4498f0e0c1937ffe01fd06f973665830 9081237383d90e509aa00f00170e968f"),
+     "grab": (aberta, (16, 15), "openhand 5aca4d189052212118709018842178c0"), "grabbing": (fechada, (16, 15), "closedhand dnd-move dnd-none 208530c400c041818281048008011002 fcf21c00b30f7e3f83fe0dfd12e71cff"),
+     "not-allowed": (proibido, (16, 16), "crossed_circle forbidden no-drop dnd-no-drop circle X_cursor pirate 03b6e0fcb3499374a867c041f52298f0"), "help": (ajuda, (4.4, 3.2), "question_arrow whats_this left_ptr_help d9ce0ab605698f320427677b458ad60b 5c6cd98b3f3ebcb1f9c7f1c204630408"),
+     "ew-resize": (dupla, (16, 16), "e-resize w-resize sb_h_double_arrow size_hor left_side right_side h_double_arrow 028006030e0e7ebffc7f7070c0600140"), "ns-resize": (girar(dupla, 90), (16, 16), "n-resize s-resize sb_v_double_arrow size_ver top_side bottom_side v_double_arrow double_arrow 00008160000006810000408080010102"),
+     "nwse-resize": (girar(dupla, 45), (16, 16), "nw-resize se-resize size_fdiag top_left_corner bottom_right_corner bd_double_arrow ul_angle lr_angle c7088f0f3e6c8088236ef8e1e3e70000"), "nesw-resize": (girar(dupla, -45), (16, 16), "ne-resize sw-resize size_bdiag top_right_corner bottom_left_corner fd_double_arrow ur_angle ll_angle fcf1c3c7cd4491d801f1e1c78f100000"),
+     "col-resize": (divisa, (16, 16), "split_h 14fef782d02440884392942c11205230"), "row-resize": (girar(divisa, 90), (16, 16), "split_v 2870a09082c103050810ffdffffe0204"),
+     "copy": (com(VERDE, lambda c: (c.move_to(20, 23), c.line_to(26, 23), c.move_to(23, 20), c.line_to(23, 26))), (4.4, 3.2), "dnd-copy 1081e37283d90000800003c07f3ef6bf 6407b0e94181790501fd1e167b474872 b66166c04f8c3109214a4fbd64a50fc8"),
+     "alias": (com(AZUL, lambda c: (c.move_to(20.6, 25.4), c.line_to(25.2, 20.8), c.move_to(21.8, 20.6), c.line_to(25.4, 20.6), c.line_to(25.4, 24.2))), (4.4, 3.2), "link dnd-link dnd-ask 3085a0e285430894940527032f8b26df 640fb0e74195791501fd1ed57b41487f a2a266d0498c3104214a47bd64ab0fc8"),
+     "context-menu": (menu, (4.4, 3.2), ""), "zoom-in": (lupa(True), (14, 14), ""), "zoom-out": (lupa(False), (14, 14), ""), "pencil": (lapis, (5.4, 26.6), "draft_large draft_small"), "up-arrow": (girar(lambda c, t: traco(c, t, risco((26, 16), (6, 16)), risco((11.6, 10.4), (6, 16), (11.6, 21.6))), 90), (16, 6), "sb_up_arrow center_ptr")}
+ANIMADOS = {"progress", "wait"}
+def figura(nome, tema, lado, f=0):
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, lado, lado); c = cairo.Context(s); c.scale(lado/32, lado/32); d = P[nome][0]; d(c, TEMAS[tema], f) if nome in ANIMADOS else d(c, TEMAS[tema]); s.flush(); return s
+def arquivo(nome, tema):
+    """Todos os tamanhos (e quadros) de um ponteiro num arquivo só."""
+    imgs = []; hx, hy = P[nome][1]
+    for t in TAM:
+        l = round(t*4/3)
+        for q in range(QUADROS if nome in ANIMADOS else 1): s = figura(nome, tema, l, q/QUADROS); imgs.append((t, struct.pack("<9I", 36, 0xfffd0002, t, 1, l, l, round(hx*l/32), round(hy*l/32), DEMORA if nome in ANIMADOS else 0) + bytes(s.get_data())))
+    pos = 16 + 12*len(imgs); toc = b""
+    for t, d in imgs: toc += struct.pack("<3I", 0xfffd0002, t, pos); pos += len(d)
+    return b"Xcur" + struct.pack("<3I", 16, 0x10000, len(imgs)) + toc + b"".join(d for _, d in imgs)
+def gerar(pasta):
+    for tema in TEMAS:
+        d = os.path.join(pasta, tema); marcado = os.path.join(d, ".versao")
+        try:
+            if open(marcado).read() == VERSAO: continue
+        except OSError: pass
+        n = d + ".novo"; shutil.rmtree(n, ignore_errors=True); os.makedirs(n + "/cursors")
+        for nome, (_, _, outros) in P.items():
+            with open(f"{n}/cursors/{nome}", "wb") as f: f.write(arquivo(nome, tema))
+            for o in outros.split(): os.symlink(nome, f"{n}/cursors/{o}")
+        with open(n + "/index.theme", "w") as f: f.write(f"[Icon Theme]\nName={tema}\nComment=Ponteiros do Kairo OS\n")
+        with open(n + "/.versao", "w") as f: f.write(VERSAO)
+        shutil.rmtree(d, ignore_errors=True); os.rename(n, d)
+    # Quem não pergunta o tema usa o "default"
+    d = os.path.join(pasta, "default"); os.makedirs(d, exist_ok=True)
+    with open(d + "/index.theme", "w") as f: f.write("[Icon Theme]\nName=Default\nInherits=Kairo\n")
+if __name__ == "__main__": gerar(sys.argv[1] if len(sys.argv) > 1 else "/usr/local/share/icons")

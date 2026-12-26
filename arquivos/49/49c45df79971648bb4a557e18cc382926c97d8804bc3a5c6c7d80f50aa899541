@@ -1,0 +1,216 @@
+"""Cérebro do Assistente de Compatibilidade, sem interface: diz o que é um arquivo e qual a melhor forma de abri-lo, entende o registro de um programa
+que falhou e procura jogos na Steam. Só lê: nada é executado aqui."""
+import json, os, re, struct, subprocess, unicodedata, urllib.parse, urllib.request, zipfile
+from concurrent.futures import ThreadPoolExecutor
+AQUI = os.path.dirname(os.path.abspath(__file__))
+SIM, TALVEZ, DIFICIL, NAO = 3, 2, 1, 0
+
+def simples(t): return re.sub(r"[^a-z0-9]+", " ", unicodedata.normalize("NFKD", t.casefold()).encode("ascii", "ignore").decode()).strip()
+
+# ---------- o que já existe para o Kairo ----------
+# nome procurado: (pacotes da App Store, apps da web, observação)
+IGUAIS = {
+    "photoshop": (["gimp", "krita"], [], "O Photoshop atual não funciona no Wine."), "illustrator": (["inkscape"], [], ""), "coreldraw": (["inkscape"], [], ""), "indesign": (["scribus"], [], ""), "lightroom": (["darktable"], [], ""),
+    "premiere": (["kdenlive"], [], ""), "after effects": (["blender"], [], ""), "sony vegas": (["kdenlive"], [], ""), "capcut": (["kdenlive", "openshot"], [], ""), "davinci resolve": (["kdenlive"], [], ""),
+    "word": (["libreoffice"], ["word"], ""), "excel": (["libreoffice"], ["excel"], ""), "powerpoint": (["libreoffice"], ["powerpoint"], ""), "office": (["libreoffice"], ["office"], ""), "outlook": (["thunderbird"], ["outlook"], ""), "onenote": (["joplin-desktop", "xournalpp"], [], ""),
+    "whatsapp": ([], ["whatsapp"], ""), "chrome": (["chromium"], [], ""), "edge": (["chromium"], [], ""), "opera": (["chromium"], [], ""), "winrar": ([], [], "O Arquivos do Kairo já abre .rar, .zip e .7z: clique com o botão direito em Extrair aqui."), "7 zip": ([], [], "O Arquivos do Kairo já abre .rar, .zip e .7z: clique com o botão direito em Extrair aqui."),
+    "notepad": (["geany"], [], ""), "bloco de notas": (["geany"], [], ""), "visual studio": (["vscode"], [], ""), "autocad": (["FreeCAD"], [], "O AutoCAD atual não funciona no Wine."), "sketchup": (["FreeCAD", "blender"], [], ""), "acrobat": (["evince"], [], ""), "adobe reader": (["evince"], [], ""), "foxit": (["evince"], [], ""),
+    "spotify": (["spotify-qt"], [], ""), "utorrent": (["qbittorrent"], [], ""), "bittorrent": (["qbittorrent"], [], ""), "winamp": (["strawberry"], [], ""), "itunes": (["strawberry"], [], ""), "media player": (["vlc", "mpv"], [], ""), "netflix": ([], [], "Abra netflix.com no Kairo Internet."),
+    "teamviewer": (["remmina"], [], ""), "anydesk": (["remmina"], [], ""), "putty": ([], [], "O Terminal do Kairo já tem o comando ssh."), "winscp": (["filezilla"], [], ""), "minecraft": (["prismlauncher"], [], "Use o Prism Launcher com a sua conta da Microsoft."), "teams": ([], [], "Abra teams.microsoft.com no Kairo Internet."), "zoom": ([], [], "Abra zoom.us/join no Kairo Internet."),
+    "ccleaner": ([], [], "O Kairo não tem registro, então não precisa de limpador."), "antivirus": ([], [], "Os vírus do Windows não atingem o Kairo OS."),
+}
+# Jogos que exigem um antitrapaça dentro do núcleo do Windows, ou que bloqueiam quem usa outro sistema
+BLOQUEADOS = {"valorant": "Vanguard", "league of legends": "Vanguard", "fortnite": "Easy Anti-Cheat e BattlEye", "pubg": "BattlEye", "playerunknown": "BattlEye", "rainbow six siege": "BattlEye", "call of duty": "Ricochet", "warzone": "Ricochet", "destiny 2": "BattlEye", "apex legends": "Easy Anti-Cheat", "battlefield 2042": "EA AntiCheat", "battlefield 6": "EA AntiCheat", "ea sports fc": "EA AntiCheat", "fifa 23": "EA AntiCheat", "escape from tarkov": "BattlEye", "roblox": "Hyperion", "faceit": "FACEIT"}
+def catalogo():
+    try:
+        with open(os.path.join(AQUI, "catalogo.json"), encoding="utf-8") as f: return {a[1]: a for g in json.load(f) for a in g[1]}
+    except (OSError, ValueError): return {}
+def contem(q, n):
+    """Todas as palavras de n aparecem em q, na ordem."""
+    return re.search(r"\b" + r"\b.*\b".join(map(re.escape, n.split())) + r"\b", q) is not None
+def parecidos(nome):
+    """O que a App Store já tem com este nome ou para a mesma tarefa: (pacotes, apps da web, observação)."""
+    q = simples(nome)
+    if not q: return [], [], ""
+    for n, r in sorted(IGUAIS.items(), key=lambda x: -len(x[0])):
+        if contem(q, n): return r
+    c = catalogo(); r = [p for p, a in c.items() if len(simples(a[0])) > 2 and (contem(q, simples(a[0])) or len(q) > 3 and contem(simples(a[0]), q))]
+    return r[:4], [], ""
+def bloqueado(nome):
+    q = simples(nome); return next((a for n, a in BLOQUEADOS.items() if contem(q, n)), "")
+
+# ---------- programas do Windows ----------
+MAQ = {0x14c: "32 bits", 0x8664: "64 bits", 0xaa64: "ARM"}
+def pe(caminho):
+    """Lê o cabeçalho de um .exe: arquitetura, bibliotecas que usa, nome e empresa. None se não for um programa do Windows."""
+    with open(caminho, "rb") as f:
+        cab = f.read(64)
+        if cab[:2] != b"MZ" or len(cab) < 64: return None
+        o = struct.unpack_from("<I", cab, 60)[0]; f.seek(o); h = f.read(24 + 240 + 96*40)
+        if h[:4] != b"PE\0\0": return {"maq": "16 bits", "dlls": [], "sub": 0, "net": False, "info": {}, "texto": b"", "biblioteca": False}
+        maq, nsec, tam, car = struct.unpack_from("<HH12xHH", h, 4); mais = struct.unpack_from("<H", h, 24)[0] == 0x20b; sub = struct.unpack_from("<H", h, 24 + 68)[0]; d = 24 + (112 if mais else 96)
+        dirs = [struct.unpack_from("<II", h, d + 8*i) for i in range(16) if d + 8*i + 8 <= 24 + tam]; dirs += [(0, 0)]*(16 - len(dirs)); sec = [struct.unpack_from("<8sIIII", h, 24 + tam + 40*i) for i in range(min(nsec, 96)) if 24 + tam + 40*i + 24 <= len(h)]
+        def pos(rva): return next((rva - v + p for _, vt, v, r, p in sec if v <= rva < v + max(vt, r)), None)
+        def ler(rva, n):
+            p = pos(rva)
+            if p is None: return b""
+            f.seek(p); return f.read(n)
+        def nome(rva): return ler(rva, 128).split(b"\0")[0].decode("ascii", "replace").lower()
+        dlls = []
+        for i, passo in ((1, 20), (13, 32)):          # importadas e as de carga tardia
+            if not dirs[i][0]: continue
+            t = ler(dirs[i][0], min(dirs[i][1] or 4096, 16384))
+            for k in range(0, len(t) - passo + 1, passo):
+                rva = struct.unpack_from("<I", t, k + (12 if i == 1 else 4))[0]
+                if not rva: break
+                n = nome(rva); n and n not in dlls and dlls.append(n)
+        info = {}
+        if dirs[2][0]:
+            r = next((s for s in sec if s[0].rstrip(b"\0") == b".rsrc"), None)
+            if r: f.seek(r[4]); t = f.read(min(r[3], 24 << 20)); info = versao(t)
+        f.seek(0); texto = f.read(4 << 20)
+    return {"maq": MAQ.get(maq, "outra"), "dlls": dlls, "sub": sub, "net": bool(dirs[14][0]), "info": info, "texto": texto, "biblioteca": bool(car & 0x2000)}
+def versao(t):
+    """Nome, empresa e versão que o próprio programa declara."""
+    r = {}; i = t.find("VS_VERSION_INFO".encode("utf-16-le"))
+    if i < 0: return r
+    b = t[i:i + 16384]
+    for c in ("ProductName", "FileDescription", "CompanyName", "ProductVersion"):
+        j = b.find(c.encode("utf-16-le"))
+        if j < 0: continue
+        j += 2*len(c) + 2; j += 2 if b[j:j + 2] == b"\0\0" else 0; k = j
+        while k + 1 < len(b) and b[k:k + 2] != b"\0\0": k += 2
+        v = b[j:k].decode("utf-16-le", "replace").strip()
+        if v and v.isprintable(): r[c] = v[:80]
+    return r
+INSTALADORES = ((b"Inno Setup", "Inno Setup"), (b"Nullsoft", "NSIS"), (b"NullsoftInst", "NSIS"), (b"InstallShield", "InstallShield"), (b"WixBurn", "WiX"), (b".wixburn", "WiX"), (b"Squirrel", "Squirrel"))
+TRES_D = {"d3d8.dll": "DirectX 8", "d3d9.dll": "DirectX 9", "d3d10.dll": "DirectX 10", "d3d10_1.dll": "DirectX 10", "d3d11.dll": "DirectX 11", "d3d12.dll": "DirectX 12", "vulkan-1.dll": "Vulkan", "opengl32.dll": "OpenGL", "ddraw.dll": "DirectDraw"}
+def vizinhos(caminho):
+    try: return {n.lower() for n in os.listdir(os.path.dirname(caminho) or ".")}
+    except OSError: return set()
+
+def resposta(tipo, rota, nome, nivel, titulo, motivos, **k):
+    return {"tipo": tipo, "rota": rota, "nome": nome, "nivel": nivel, "titulo": titulo, "motivos": motivos, "empresa": "", "faltam": [], "receita": "normal", "jogo": False, "instalador": False, **k}
+def do_windows(c, base):
+    p = pe(c)
+    if not p: return resposta("Arquivo danificado", "nenhuma", base, NAO, "Este arquivo não é um programa válido", [(False, "O download pode ter vindo pela metade. Baixe de novo.")])
+    i = p["info"]; nome = i.get("ProductName") or i.get("FileDescription") or re.sub(r"\.exe$", "", base, flags=re.I); emp = i.get("CompanyName", ""); d = set(p["dlls"]); v = vizinhos(c); t = p["texto"]; q = f"{nome} {base}"
+    inst = next((n for m, n in INSTALADORES if m in t), "") or ("instalador" if re.search(r"set-?up|instal", base, re.I) else "")
+    if p["biblioteca"]: return resposta("Biblioteca do Windows", "nenhuma", nome, NAO, "Este arquivo não abre sozinho", [(False, "É uma parte de outro programa. Procure o .exe principal na mesma pasta.")])
+    if p["sub"] == 1: return resposta("Driver do Windows", "nenhuma", nome, NAO, "Drivers do Windows não funcionam no Kairo OS", [(False, "Ele fala direto com o núcleo do Windows."), (True, "O Assistente de Drivers procura o driver certo para as suas peças.")])
+    if p["maq"] in ("ARM", "outra"): return resposta("Programa do Windows", "nenhuma", nome, NAO, "Feito para outro tipo de processador", [(False, "Baixe a versão para x64, ou 64 bits, do mesmo programa.")])
+    m = [(True, f"Programa do Windows de {p['maq']}")]; n = SIM; rec = "normal"; g3 = [TRES_D[x] for x in p["dlls"] if x in TRES_D]
+    trapaca = bloqueado(q) or ("Easy Anti-Cheat" if v & {"easyanticheat", "easyanticheat_eos", "easyanticheat_launcher.exe", "start_protected_game.exe"} else "BattlEye" if v & {"battleye", "beservice.exe", "beclient.dll"} else "")
+    if p["maq"] == "16 bits": n = DIFICIL; m = [(False, "É um programa de 16 bits, da época do Windows 3.1 ou do DOS")]
+    motor = "Unity" if "unityplayer.dll" in v or "unityplayer.dll" in d else "Unreal Engine" if "engine" in v and any(x.endswith("-win64-shipping.exe") or x in ("binaries", "content") for x in v) else ""
+    steam = bool(v & {"steam_api.dll", "steam_api64.dll", "steam_appid.txt"} or d & {"steam_api.dll", "steam_api64.dll"}); gog = any(x.startswith("goggame-") for x in v)
+    jogo = bool(motor or steam or gog or trapaca or (g3 and d & {"xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll", "dinput8.dll"}))
+    if inst: m.append((True, "É um instalador: depois dele, o programa aparece no menu Iniciar"))
+    if motor: m.append((True, f"Jogo feito com {motor}, que costuma ir bem"))
+    if p["net"]:
+        m.append((True, "Usa o .NET, que o Kairo troca por uma versão livre")); n = min(n, TALVEZ)
+        if d & {"presentationframework.dll"} or b"PresentationFramework" in t: m.append((False, "Usa janelas do tipo WPF, que nem sempre aparecem direito"))
+    if "DirectX 12" in g3 and len(g3) == 1: n = min(n, DIFICIL); m.append((False, "Exige DirectX 12 e uma placa de vídeo recente"))
+    elif g3: m.append((True, "Gráficos: " + ", ".join(dict.fromkeys(g3)))); n = min(n, TALVEZ) if {"DirectX 11", "DirectX 10", "Vulkan"} & set(g3) else n
+    if g3 and set(g3) <= {"DirectDraw", "DirectX 8"}: rec = "janela"; m.append((True, "Jogo antigo: abre melhor numa janela própria, e o Kairo já faz isso"))
+    if steam: m.append((True, "É um jogo da Steam: pela Steam do Kairo as chances são maiores"))
+    if b"webview2" in t.lower(): n = min(n, DIFICIL); m.append((False, "Depende do Edge WebView2, que costuma falhar"))
+    if d & {"wdfldr.sys", "fltlib.dll"} or b"ntoskrnl.exe" in t[:1 << 20]: n = min(n, DIFICIL); m.append((False, "Instala partes no núcleo do Windows, que não existe aqui"))
+    if trapaca: n = NAO; m.append((False, f"Usa o antitrapaça {trapaca}, que não aceita outros sistemas"))
+    tit = {SIM: "Boas chances de funcionar", TALVEZ: "Deve funcionar, com possíveis falhas", DIFICIL: "Pode não funcionar", NAO: "Não funciona no Kairo OS"}[n]
+    return resposta("Instalador do Windows" if inst else "Jogo do Windows" if jogo else "Programa do Windows", "windows", nome, n, tit, m, empresa=emp, faltam=["wine"], receita=rec, jogo=jogo, instalador=bool(inst), steam=steam)
+
+# ---------- os outros formatos ----------
+def do_linux(c, base, b):
+    maq = struct.unpack_from("<H", b, 18)[0]; os_abi = b[7]
+    if b[8:10] == b"AI": return resposta("AppImage", "linux", re.sub(r"\.appimage$", "", base, flags=re.I), TALVEZ, "Deve funcionar", [(True, "Programa Linux num arquivo só"), (True, "O Kairo cria um atalho dele no menu Iniciar")] if maq == 62 else [(False, "Feito para outro tipo de processador")], faltam=["linux"]) if maq == 62 else resposta("AppImage", "nenhuma", base, NAO, "Feito para outro tipo de processador", [(False, "Baixe a versão x86_64.")])
+    if maq not in (62, 3): return resposta("Programa", "nenhuma", base, NAO, "Feito para outro tipo de processador", [(False, "Baixe a versão x86_64.")])
+    if os_abi == 9: return resposta("Programa do Kairo OS", "nativo", base, SIM, "Funciona direto", [(True, "Foi feito para este sistema")])
+    with open(c, "rb") as f: t = f.read(48 << 20)
+    vs = [tuple(map(int, x.split(b"."))) for x in set(re.findall(rb"GLIBC_(\d+\.\d+)", t))]; alta = max(vs, default=(2, 0)); m = [(True, f"Programa Linux de {'64' if maq == 62 else '32'} bits")]; n = TALVEZ
+    if alta > (2, 34): n = DIFICIL; m.append((False, f"Pede uma versão mais nova das bibliotecas do Linux ({alta[0]}.{alta[1]}); a do Kairo é 2.34"))
+    if maq == 3: n = DIFICIL; m.append((False, "Faltam bibliotecas de 32 bits na camada Linux"))
+    return resposta("Programa Linux", "linux", base, n, {TALVEZ: "Deve funcionar", DIFICIL: "Pode não funcionar"}[n], m, faltam=["linux"])
+NAO_DA = {".dmg": ("Programa do Mac", "Programas do Mac não funcionam no Kairo OS"), ".pkg.mac": ("", ""), ".apk": ("App do Android", "Apps do Android não funcionam no Kairo OS"), ".xapk": ("App do Android", "Apps do Android não funcionam no Kairo OS"), ".ipa": ("App do iPhone", "Apps do iPhone não funcionam no Kairo OS"),
+          ".msix": ("App da loja da Microsoft", "Este formato só abre no Windows"), ".appx": ("App da loja da Microsoft", "Este formato só abre no Windows"), ".msixbundle": ("App da loja da Microsoft", "Este formato só abre no Windows"), ".sys": ("Driver do Windows", "Drivers do Windows não funcionam no Kairo OS"), ".inf": ("Driver do Windows", "Drivers do Windows não funcionam no Kairo OS")}
+def analisar(c):
+    """O que é este arquivo e qual a melhor forma de abri-lo."""
+    base = os.path.basename(c); ext = os.path.splitext(base)[1].lower(); nome = re.sub(r"[_-]+", " ", os.path.splitext(base)[0])
+    try:
+        with open(c, "rb") as f: b = f.read(64)
+    except OSError as e: return {**resposta("Arquivo", "nenhuma", base, NAO, "Não foi possível ler o arquivo", [(False, str(e.strerror or e))]), "caminho": c, "parecidos": ([], [], "")}
+    if len(b) < 20: r = resposta("Arquivo vazio", "nenhuma", base, NAO, "O arquivo está vazio ou incompleto", [(False, "Baixe de novo.")])
+    elif b[:2] == b"MZ": r = do_windows(c, base)
+    elif b[:4] == b"\x7fELF": r = do_linux(c, base, b)
+    elif ext == ".msi" and b[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1": r = resposta("Instalador do Windows", "windows", nome, SIM, "Boas chances de funcionar", [(True, "Instalador do tipo MSI: depois dele, o programa aparece no menu Iniciar")], faltam=["wine"], instalador=True)
+    elif b[:8] == b"!<arch>\n" and ext in (".deb", ""): r = resposta("Pacote do Debian e Ubuntu", "deb", nome.split(" ")[0], TALVEZ, "Deve funcionar", [(True, "É instalado na camada Linux e aparece no menu Iniciar")], faltam=["linux"])
+    elif b[:4] == b"\xed\xab\xee\xdb": r = resposta("Pacote do Fedora", "nenhuma", nome, NAO, "Pacotes .rpm não são aceitos", [(True, "Procure a versão .deb, AppImage ou Flatpak do mesmo programa.")])
+    elif ext in (".flatpakref", ".flatpak"): r = resposta("Flatpak", "flatpak" if ext == ".flatpakref" else "nenhuma", nome, TALVEZ if ext == ".flatpakref" else NAO, "Deve funcionar" if ext == ".flatpakref" else "Use o arquivo .flatpakref", [(True, "Vem com as próprias bibliotecas")] if ext == ".flatpakref" else [(False, "O arquivo .flatpak solto não é aceito. Procure o programa no Flathub, pela App Store.")])
+    elif ext == ".snap": r = resposta("Snap", "snap", nome, TALVEZ, "Deve funcionar", [(True, "Vem com as próprias bibliotecas")], faltam=["linux"])
+    elif ext == ".bat" or ext == ".cmd": r = resposta("Comandos do Windows", "windows", nome, DIFICIL, "Pode não funcionar", [(False, "É uma lista de comandos do Windows. Só abra se confiar em quem fez.")], faltam=["wine"])
+    elif ext in NAO_DA: r = resposta(NAO_DA[ext][0], "nenhuma", nome, NAO, NAO_DA[ext][1], [(True, "Veja abaixo se há algo igual para o Kairo, ou use a versão da web.")])
+    elif b[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(c) as z: ns = z.namelist()
+        except (zipfile.BadZipFile, OSError): ns = []
+        if "META-INF/MANIFEST.MF" in ns and ext == ".jar": r = resposta("Programa em Java", "java", nome, TALVEZ, "Deve funcionar", [(True, "Java funciona direto no Kairo OS")], faltam=["java"])
+        else: e = [n for n in ns if n.lower().endswith((".exe", ".msi"))]; r = resposta("Arquivo compactado", "extrair", nome, TALVEZ if e else NAO, "Extraia antes de abrir", [(True, f"Tem {len(e)} programa(s) do Windows dentro" if e else "Não encontrei um programa dentro dele"), (True, "Depois de extrair, abra o programa principal pelo assistente.")])
+    elif b[:6] in (b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c"): r = resposta("Arquivo compactado", "extrair", nome, TALVEZ, "Extraia antes de abrir", [(True, "Depois de extrair, abra o programa principal pelo assistente.")])
+    elif ext == ".iso": r = resposta("Imagem de disco", "extrair", nome, TALVEZ, "Extraia antes de abrir", [(True, "Depois de extrair, abra o programa principal pelo assistente.")])
+    elif b[:2] == b"#!": r = resposta("Script", "linux" if ext == ".run" else "nenhuma", nome, DIFICIL, "Pode não funcionar", [(False, "É uma lista de comandos. Só abra se confiar em quem fez.")] + ([] if ext == ".run" else [(True, "Abra pelo Terminal, para ver as mensagens.")]), faltam=["linux"] if ext == ".run" else [])
+    else: r = resposta("Arquivo", "nenhuma", nome, NAO, "Este arquivo não é um programa", [(False, "O assistente abre programas do Windows (.exe, .msi), do Linux (AppImage, .deb, Flatpak, Snap) e em Java (.jar).")])
+    return {**r, "caminho": c, "parecidos": parecidos(r["nome"]) if r["tipo"] not in ("Arquivo", "Arquivo vazio") else ([], [], "")}
+
+# ---------- por que falhou ----------
+DLLS = ((r"(vcruntime140|msvcp140|concrt140|vcomp140|vccorlib140|ucrtbase|api-ms-win-crt)", "vcrun2022", "Visual C++ 2022"), (r"msvc[pr]120", "vcrun2013", "Visual C++ 2013"), (r"msvc[pr]110", "vcrun2012", "Visual C++ 2012"), (r"(msvc[pr]100|mfc100)", "vcrun2010", "Visual C++ 2010"), (r"(msvc[pr]90|mfc90)", "vcrun2008", "Visual C++ 2008"),
+        (r"(msvc[pr]80|mfc80)", "vcrun2005", "Visual C++ 2005"), (r"msvbvm60", "vb6run", "Visual Basic 6"), (r"(mfc42|msvcp60)", "vcrun6", "Visual C++ 6"), (r"d3dx9_", "d3dx9", "DirectX 9"), (r"d3dx10_", "d3dx10", "DirectX 10"), (r"d3dx11_", "d3dx11_43", "DirectX 11"), (r"d3dcompiler_47", "d3dcompiler_47", "DirectX"), (r"d3dcompiler_43", "d3dcompiler_43", "DirectX"),
+        (r"xinput", "xinput", "controles de jogo"), (r"(xaudio2|x3daudio|xactengine)", "xact", "som do DirectX"), (r"physx", "physx", "PhysX"), (r"openal32", "openal", "OpenAL"), (r"(mscoree|mscorlib)", "dotnet48", ".NET 4.8"), (r"gdiplus", "gdiplus", "GDI+"), (r"msxml", "msxml6", "MSXML"))
+NOME_PARTE = {v: n for _, v, n in DLLS}
+VIDEO = r"err:(d3d|wgl|vulkan|winediag:.*(OpenGL|3D))|GLXBad|No OpenGL|Failed to create.{0,20}(D3D|Direct3D|device)"
+def diagnostico(log, codigo, segundos, viu, usadas=("normal",)):
+    """Por que um programa do Windows fechou: (abriu, motivo, partes a instalar, próxima receita). viu = mostrou janela; usadas = receitas já tentadas."""
+    caiu = re.search(r"Unhandled (exception|page fault)|EXCEPTION_|page fault on|c0000005", log)          # a moldura da janela própria aparece, e sai com 0, mesmo quando o programa cai
+    if viu and (codigo == 0 and not (caiu and "janela" in usadas[-1:]) or segundos >= 30): return True, "", [], ""
+    verbos = []; outras = []
+    for d in dict.fromkeys(re.findall(r"Library (\S+?) \(which is needed by", log)):
+        x = next((v for er, v, _ in DLLS if re.match(er, d.lower())), None); (verbos if x else outras).append(x or d)
+    if re.search(r"Wine Mono is not installed|mono.*not (found|installed)", log, re.I): verbos.append("dotnet48")
+    verbos = list(dict.fromkeys(verbos)); prox = lambda *l: next((r for r in l if r not in usadas), "")
+    if outras: return False, "Falta o arquivo " + ", ".join(outras[:3]) + ", que vem com o próprio programa. Reinstale o programa ou copie a pasta inteira dele.", [], ""
+    if verbos: return False, "Faltam partes que ele usa: " + ", ".join(NOME_PARTE[v] for v in verbos) + ".", verbos, ""
+    if re.search(r"Bad EXE format|wow64|not supported on this", log): return False, "Esta versão do programa não combina com este computador. Procure a de 64 bits.", [], ""
+    if re.search(VIDEO, log): return False, "Ele não conseguiu usar a placa de vídeo.", [], prox("video", "janela", "win7")
+    if caiu: return False, "Ele caiu logo ao abrir.", [], prox("win7", "janela", "video")
+    if codigo == 0: return False, "Ele terminou sem mostrar nenhuma janela.", [], ""          # pode ter feito o que devia: repetir sozinho seria errado
+    return False, "Ele fechou logo ao abrir, sem dizer o motivo.", [], prox("win7", "janela", "video")
+def diagnostico_linux(log, codigo, segundos, viu):
+    if viu and (codigo == 0 or segundos >= 20): return True, ""
+    if m := re.search(r"version `GLIBC_([\d.]+)' not found", log): return False, f"Ele pede uma versão mais nova das bibliotecas do Linux ({m[1]}). Procure a versão Flatpak dele."
+    if m := re.search(r"([\w.+-]+\.so[\w.]*): cannot open shared object", log): return False, f"Falta a biblioteca {m[1]} na camada Linux. A versão Flatpak do programa traz as próprias bibliotecas."
+    if re.search(r"GLXBad|libGL error|EGL|failed to create.*context", log, re.I): return False, "Ele não conseguiu usar a placa de vídeo."
+    if "Não foi possível abrir este AppImage" in log: return False, "O arquivo está incompleto ou não é aceito. Baixe de novo."
+    if codigo == 0: return False, "Ele terminou sem mostrar nenhuma janela. Se for um programa de texto, abra pelo Terminal."
+    return False, "Ele fechou logo ao abrir, sem dizer o motivo."
+def video_antigo():
+    """Placas da Intel sem o Vulkan que os jogos novos exigem (até a 5ª geração dos processadores): o driver daqui atende da 9ª geração gráfica em diante."""
+    try: t = subprocess.run(["pciconf", "-l"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError): return False
+    ids = re.findall(r"^vgapci\d+@.*?vendor=0x(\w+) device=0x(\w+)", t, re.M)
+    return bool(ids) and all(v == "8086" and int(d, 16) >> 8 in (0x00, 0x01, 0x04, 0x0a, 0x0d, 0x0f, 0x16, 0x22, 0x27, 0x29, 0x2a, 0x2e) for v, d in ids)
+RECEITAS = {"normal": "Padrão", "win7": "Como no Windows 7", "winxp": "Como no Windows XP", "janela": "Numa janela própria", "video": "Vídeo por programa, mais lento"}
+
+# ---------- jogos da Steam ----------
+NOTAS = {"platinum": (SIM, "Ótima avaliação"), "gold": (SIM, "Boa avaliação"), "silver": (TALVEZ, "Funciona com problemas"), "bronze": (DIFICIL, "Muitos problemas"), "borked": (NAO, "Não abre"), "pending": (TALVEZ, "Poucos relatos")}
+def pegar(u):
+    with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "KairoOS"}), timeout=12) as r: return json.loads(r.read(2 << 20))
+def jogos(nome):
+    """[(número, nome, nível, texto)] dos jogos da Steam com este nome. A nota é de quem joga no Linux com o Proton; no Kairo pode variar. OSError sem internet."""
+    itens = [i for i in pegar("https://store.steampowered.com/api/storesearch/?l=portuguese&cc=BR&term=" + urllib.parse.quote(nome)).get("items", []) if i.get("type") == "app"][:6]
+    def nota(i):
+        try: n, t = NOTAS.get(pegar(f"https://www.protondb.com/api/v1/reports/summaries/{int(i['id'])}.json").get("tier"), (TALVEZ, "Sem avaliação"))
+        except (OSError, ValueError, KeyError): n, t = TALVEZ, "Sem avaliação"
+        if (i.get("platforms") or {}).get("linux") and n < SIM: n, t = max(n, TALVEZ), "Tem versão para Linux"
+        a = bloqueado(i["name"])
+        if a: n, t = NAO, f"Usa o antitrapaça {a}, que não aceita outros sistemas"
+        return int(i["id"]), str(i["name"])[:80], n, t
+    with ThreadPoolExecutor(6) as ex: return list(ex.map(nota, itens))

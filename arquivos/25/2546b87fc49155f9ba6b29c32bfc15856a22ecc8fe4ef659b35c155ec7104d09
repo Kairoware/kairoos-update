@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""A janela do Kairo em todos os programas. Muitos desenham a própria barra e pedem uma janela sem moldura: Chrome, Firefox, programas do GNOME, Electron, Steam.
+Aqui o pedido é trocado, e o gerenciador de janelas põe a moldura do sistema. Os botões e a sombra que eles desenhariam somem por outros dois caminhos:
+o tema (tema.css.modelo) e a lista _NET_SUPPORTED sem _GTK_FRAME_EXTENTS, que faz GTK, Chromium e Electron desistirem da sombra própria.
+Ficam como pediram: jogos, tela cheia, telas de abertura, menus, avisos, janelas "sempre à frente" e as do próprio Kairo.
+Uso: kairo_molduras.py (roda enquanto a sessão durar) ou --navegador PREFERENCIAS (perfil novo do Chromium) ou --lista (diz como está cada janela aberta)"""
+import ctypes as C, glob, json, math, os, re, sys
+P, W = C.c_void_p, C.c_ulong
+class Evento(C.Union):
+    class _J(C.Structure): _fields_ = [("type", C.c_int), ("serial", W), ("send_event", C.c_int), ("display", P), ("window", W), ("alvo", W)]          # alvo: a janela, ou a propriedade que mudou
+    _fields_ = [("j", _J), ("folga", C.c_long*24)]
+class Tamanho(C.Structure): _fields_ = [("flags", C.c_long), *((n, C.c_int) for n in "x y w h minw minh maxw maxh iw ih a1 a2 b1 b2 bw bh g".split())]
+class Tela(C.Structure): _fields_ = [("n", C.c_int), *((n, C.c_short) for n in "x y w h".split())]
+class Atributos(C.Structure): _fields_ = [*((n, C.c_int) for n in "x y w h borda prof".split()), ("visual", P), ("root", W), *((n, C.c_int) for n in "classe bg wg bs".split()), ("bp", W), ("bpx", W), ("su", C.c_int), ("cor", W), ("mi", C.c_int), ("mapa", C.c_int), *((n, C.c_long) for n in ("todos", "seus", "nao")), ("solta", C.c_int), ("tela", P)]
+CRIOU, SUMIU, SAIU, APARECEU, MUDOU_LUGAR, MUDOU = 16, 17, 18, 19, 22, 28
+JOGO = re.compile(r"steam_app_|steam_proton|.*\.exe$|minecraft|gamescope|love$|unityplayer|unreal", re.I)
+CASA = os.path.expanduser("~"); PASTAS = [CASA + "/.config", *glob.glob(CASA + "/.var/app/*/config"), *glob.glob(CASA + "/snap/*/current/.config")]
+def trocar(arq, muda, novo=False):
+    """Muda um arquivo JSON de outro programa. Se ele não abrir como JSON, fica como está."""
+    try:
+        d = {} if novo and not os.path.exists(arq) else json.load(open(arq, encoding="utf-8"))
+        if not isinstance(d, dict) or not muda(d): return
+        os.makedirs(os.path.dirname(arq), 0o700, exist_ok=True); m = os.stat(arq).st_mode & 0o777 if os.path.exists(arq) else 0o600
+        with open(arq + ".kairo", "w", encoding="utf-8") as f: json.dump(d, f, ensure_ascii=False)
+        os.chmod(arq + ".kairo", m); os.replace(arq + ".kairo", arq)
+    except (OSError, ValueError): pass
+def navegador(d):
+    """Abas dentro da barra da janela, com as cores e os botões do tema do Kairo. Um tema escolhido pela pessoa fica."""
+    n = d.setdefault("browser", {}); e = d.setdefault("extensions", {}).setdefault("theme", {}); mudou = n.get("custom_chrome_frame") is not True; n["custom_chrome_frame"] = True
+    if not e.get("id") and "system_theme" not in e and not n.get("theme"): e["system_theme"] = 1; mudou = True
+    return mudou
+def editor(d): return "window.titleBarStyle" not in d and not d.update({"window.titleBarStyle": "native"})
+def aberto(perfil):
+    try: os.kill(int(os.readlink(os.path.join(perfil, "SingletonLock")).rsplit("-", 1)[1]), 0); return True
+    except (OSError, ValueError, IndexError): return False
+def programas():
+    """Os que têm uma opção própria para a barra do sistema: melhor do que trocar a moldura por fora."""
+    for p in PASTAS:
+        for n in ("chromium", "google-chrome*", "BraveSoftware/*", "microsoft-edge*", "vivaldi*", "thorium*"):
+            for b in glob.glob(f"{p}/{n}"):
+                if not aberto(b): [trocar(a, navegador) for a in glob.glob(b + "/Default/Preferences") + glob.glob(b + "/Profile */Preferences")]
+        for n in ("Code", "Code - OSS", "VSCodium", "Cursor"):
+            if os.path.isdir(f"{p}/{n}"): trocar(f"{p}/{n}/User/settings.json", editor, True)
+# Navegadores com as abas dentro da barra: eles mesmos a desenham, com o tema do Kairo (tema.css.modelo, classe header-bar)
+ABAS = re.compile(r"kairo-internet|chromium|google-chrome|brave|microsoft-edge|vivaldi|thorium|firefox|navigator$|librewolf|thunderbird", re.I)
+CANTO = (9, 6, 5, 4, 3, 2, 1, 1, 1)          # pontos cortados em cada linha, como o canto da moldura
+class EventoForma(C.Structure): _fields_ = [("type", C.c_int), ("serial", W), ("send_event", C.c_int), ("display", P), ("window", W), ("parte", C.c_int), ("x", C.c_int), ("y", C.c_int), ("w", C.c_uint), ("h", C.c_uint), ("time", W), ("cortada", C.c_int)]
+class Faixa(C.Structure): _fields_ = [("x", C.c_short), ("y", C.c_short), ("w", C.c_ushort), ("h", C.c_ushort)]
+class Molduras:
+    def __init__(self):
+        X = self.X = C.CDLL("libX11.so.6"); X.XOpenDisplay.restype = P; X.XOpenDisplay.argtypes = [C.c_char_p]; self.d = X.XOpenDisplay(None)
+        if not self.d: raise SystemExit("sem servidor gráfico")
+        X.XInternAtom.restype = W; X.XInternAtom.argtypes = [P, C.c_char_p, C.c_int]; X.XDefaultRootWindow.restype = W; X.XDefaultRootWindow.argtypes = [P]; X.XSelectInput.argtypes = [P, W, C.c_long]; X.XNextEvent.argtypes = [P, P]; X.XFlush.argtypes = X.XFree.argtypes = [P]
+        X.XGetWindowProperty.argtypes = [P, W, W, C.c_long, C.c_long, C.c_int, W, P, P, P, P, P]; X.XChangeProperty.argtypes = [P, W, W, W, C.c_int, C.c_int, P, C.c_int]; X.XGetWindowAttributes.argtypes = [P, W, P]
+        self.Erro = C.CFUNCTYPE(C.c_int, P, P); self.erro = self.Erro(lambda *_: 0); X.XSetErrorHandler.argtypes = [self.Erro]; X.XSetErrorHandler(self.erro)          # a janela pode fechar enquanto é olhada
+        self.at = {}; self.raiz = X.XDefaultRootWindow(self.d); self.minhas = {}; self.abertas = set()
+        try: self.Xin = C.CDLL("libXinerama.so.1"); self.Xin.XineramaQueryScreens.restype = C.POINTER(Tela); self.Xin.XineramaQueryScreens.argtypes = [P, P]
+        except (OSError, AttributeError): self.Xin = None
+        try: self.Xe = C.CDLL("libXext.so.6"); self.Xe.XShapeCombineRectangles.argtypes = [P, W, C.c_int, C.c_int, C.c_int, P, C.c_int, C.c_int, C.c_int]; self.Xe.XShapeCombineMask.argtypes = [P, W, C.c_int, C.c_int, C.c_int, W, C.c_int]; b = C.c_int(); self.Xe.XShapeQueryExtension.argtypes = [P, P, P]; self.Xe.XShapeSelectInput.argtypes = [P, W, W]; self.forma = -1 if not self.Xe.XShapeQueryExtension(self.d, C.byref(b), C.byref(C.c_int())) else b.value
+        except (OSError, AttributeError): self.Xe = None; self.forma = -1
+        self.redondas = {}; self.popups = {}; self.zoom = 1
+        try: self.zoom = max(.6, min(1, json.load(open(CASA + "/.config/kairo/config.json", encoding="utf-8")).get("escala", 100)/100))
+        except (OSError, ValueError, TypeError, AttributeError): pass
+    def menu(self, w):
+        """Menus, listas e dicas do GTK sem transparência ficariam com os cantos pretos: corta na curva do tema (tema.css.modelo)."""
+        x = self.tamanho(w); t = self.ler(w, "_NET_WM_WINDOW_TYPE")
+        if not self.Xe or not x or not t or x.prof == 32 or x.w < 24 or x.h < 20 or self.popups.get(w) == (x.w, x.h): return
+        raio = next((r for r, ns in ((12, ("POPUP_MENU", "DROPDOWN_MENU", "COMBO")), (9, ("TOOLTIP",))) if set(t) & {self.a("_NET_WM_WINDOW_TYPE_" + n) for n in ns}), 0)*self.zoom
+        if not raio or self.ler(w, "WM_CLIENT_LEADER") is None and not self.gtk(w): return
+        raio = min(raio, x.h/2)
+        # Um ponto a mais: na curva o tema mistura a borda com preto
+        self.popups[w] = x.w, x.h; c = [math.ceil(raio - math.sqrt(max(0, raio*raio - (raio - y - .5)**2)) + .7) if y < raio*.75 else 0 for y in range(int(raio))]; n = len(c)
+        r = (Faixa*(2*n + 1))(*((k, y, x.w - 2*k, 1) for y, k in enumerate(c)), (0, n, x.w, x.h - 2*n), *((k, x.h - 1 - y, x.w - 2*k, 1) for y, k in enumerate(c))); self.Xe.XShapeCombineRectangles(self.d, w, 0, 0, 0, C.byref(r), 2*n + 1, 0, 0)
+    def arredondar(self, w):
+        """Navegador com as abas na barra: corta os cantos de cima como os da moldura. Em tela cheia ou maximizado, não."""
+        if not self.Xe or self.motivo(w) not in ("abas na barra",): return
+        m = self.ler(w, "_MOTIF_WM_HINTS"); x = self.tamanho(w); sem = m and len(m) > 2 and m[0] & 2 and not m[2]; e = set(self.ler(w, "_NET_WM_STATE") or [])
+        reta = not sem or bool(e & {self.a("_NET_WM_STATE_MAXIMIZED_VERT"), self.a("_NET_WM_STATE_MAXIMIZED_HORZ"), self.a("_NET_WM_STATE_FULLSCREEN")}) or x.w < 60 or x.h < 60; novo = None if reta else (x.w, x.h)
+        if self.redondas.get(w) == novo: return
+        if w not in self.redondas: self.Xe.XShapeSelectInput(self.d, w, 1)
+        self.redondas[w] = novo
+        if reta: self.Xe.XShapeCombineMask(self.d, w, 0, 0, 0, 0, 0); return
+        n = len(CANTO); r = (Faixa*(n + 1))(*((c, y, x.w - 2*c, 1) for y, c in enumerate(CANTO)), (0, n, x.w, x.h - n)); self.Xe.XShapeCombineRectangles(self.d, w, 0, 0, 0, C.byref(r), n + 1, 0, 0)
+    def a(self, n):
+        if n not in self.at: self.at[n] = self.X.XInternAtom(self.d, n.encode(), 0)
+        return self.at[n]
+    def ler(self, w, nome, quantos=1024):
+        """Valor de uma propriedade: lista de números, ou bytes quando é texto. None = não existe."""
+        t, f, n, s, p = W(), C.c_int(), W(), W(), P()
+        if self.X.XGetWindowProperty(self.d, w, self.a(nome), 0, quantos, 0, 0, C.byref(t), C.byref(f), C.byref(n), C.byref(s), C.byref(p)) or not t.value: return None
+        r = C.string_at(p, n.value) if f.value == 8 else list(C.cast(p, C.POINTER(W))[:n.value]) if f.value == 32 else []; self.X.XFree(p); return r
+    def por(self, w, nome, tipo, v): b = (W*len(v))(*v); self.X.XChangeProperty(self.d, w, self.a(nome), self.a(tipo), 32, 0, C.byref(b), len(v))
+    def tamanho(self, w): x = Atributos(); return x if self.X.XGetWindowAttributes(self.d, w, C.byref(x)) else None
+    def telas(self):
+        if self.Xin:
+            n = C.c_int(); t = self.Xin.XineramaQueryScreens(self.d, C.byref(n))
+            if t: r = [(t[i].w, t[i].h) for i in range(n.value)]; self.X.XFree(t); return r
+        x = self.tamanho(self.raiz); return [(x.w, x.h)] if x else []
+    def motivo(self, w):
+        """"" = a janela deve ter a moldura do Kairo; senão, por que fica como está."""
+        x = self.tamanho(w); tem = lambda nome, *vs: set(self.ler(w, nome) or []) & {self.a(v) for v in vs}
+        if not x or x.solta: return "menu ou aviso"
+        cl = [s.decode("utf-8", "replace") for s in (self.ler(w, "WM_CLASS") or b"").split(b"\0") if s]
+        if not cl: return "sem nome"
+        if any(re.match("kairo", c, re.I) and c != "kairo-internet" for c in cl): return "do Kairo"
+        if any(JOGO.match(c) for c in cl): return "jogo"
+        if any(ABAS.match(c) for c in cl): return "abas na barra"
+        tipo = self.ler(w, "_NET_WM_WINDOW_TYPE")
+        if tipo and not set(tipo) & {self.a("_NET_WM_WINDOW_TYPE_NORMAL"), self.a("_NET_WM_WINDOW_TYPE_DIALOG")}: return "tipo especial"
+        # Só vale o que o programa pediu ao nascer: se a pessoa liga "sempre à frente" depois, a moldura fica
+        if w not in self.abertas and (tem("_NET_WM_STATE", "_NET_WM_STATE_ABOVE") or tem("_NET_WM_STATE", "_NET_WM_STATE_SKIP_TASKBAR") and not self.ler(w, "WM_TRANSIENT_FOR")): return "sempre à frente"
+        if any(x.w >= l and x.h >= a for l, a in self.telas()): return "tela cheia"
+        g = self.ler(w, "WM_NORMAL_HINTS"); fixa = bool(g and len(g) > 8 and g[0] & 0x30 == 0x30 and g[5:7] == g[7:9])
+        if x.w < 200 or x.h < 100 or fixa and not self.gtk(w): return "tela de abertura"
+        return ""
+    def gtk(self, w): return self.ler(w, "_GTK_THEME_VARIANT") is not None or self.ler(w, "_GTK_APPLICATION_ID") is not None or self.ler(w, "_NET_WM_SYNC_REQUEST_COUNTER") is not None and len(self.ler(w, "_NET_WM_SYNC_REQUEST_COUNTER")) == 2          # caixas de diálogo do GTK têm tamanho fixo e barra própria
+    def ver(self, w):
+        m = self.ler(w, "_MOTIF_WM_HINTS")
+        if w in self.minhas:          # já trocada: desfaz se virou jogo em tela cheia, por exemplo
+            if m and len(m) > 2 and m[2] & 1 and self.motivo(w): self.por(w, "_MOTIF_WM_HINTS", "_MOTIF_WM_HINTS", self.minhas.pop(w))
+            elif m and len(m) > 2 and not m[2]: self.minhas.pop(w)          # o programa pediu de novo
+            else: return
+            if self.motivo(w): return
+            m = self.ler(w, "_MOTIF_WM_HINTS")
+        if not m or len(m) < 3 or not m[0] & 2 or m[2] or self.motivo(w): return          # bit 2 = o programa escolheu a moldura; 0 = nenhuma
+        self.minhas[w] = list(m); self.por(w, "_MOTIF_WM_HINTS", "_MOTIF_WM_HINTS", [m[0], m[1], 1, *m[3:]])
+    def sem_sombra(self):
+        s = self.ler(self.raiz, "_NET_SUPPORTED"); x = self.a("_GTK_FRAME_EXTENTS")
+        if s and x in s: self.por(self.raiz, "_NET_SUPPORTED", "ATOM", [v for v in s if v != x])
+    def rodar(self):
+        X, d = self.X, self.d; X.XSelectInput(d, self.raiz, 1 << 19 | 1 << 22); self.sem_sombra()
+        for w in self.ler(self.raiz, "_NET_CLIENT_LIST") or []: X.XSelectInput(d, w, 1 << 22 | 1 << 17); self.ver(w); self.arredondar(w)
+        olhar = {self.a(n) for n in ("_MOTIF_WM_HINTS", "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "WM_NORMAL_HINTS")}; ev = Evento()
+        while True:
+            X.XNextEvent(d, C.byref(ev)); j = ev.j
+            if j.type == CRIOU:
+                x = self.tamanho(j.alvo)
+                if x and x.solta: X.XSelectInput(d, j.alvo, 1 << 22 | 1 << 17); self.popups[j.alvo] = None; self.menu(j.alvo)
+                elif x: X.XSelectInput(d, j.alvo, 1 << 22 | 1 << 17); self.ver(j.alvo)
+            elif j.type == MUDOU and j.window == self.raiz: j.alvo == self.a("_NET_SUPPORTED") and self.sem_sombra()
+            elif j.type in (MUDOU, APARECEU, MUDOU_LUGAR) and (j.window if j.type == MUDOU else j.alvo) in self.popups: self.menu(j.window if j.type == MUDOU else j.alvo)
+            elif j.type == MUDOU and j.alvo in olhar: self.ver(j.window); self.arredondar(j.window)
+            elif j.type == APARECEU: self.ver(j.alvo); self.arredondar(j.alvo); self.abertas.add(j.alvo)
+            elif j.type == MUDOU_LUGAR:
+                if j.alvo in self.minhas: self.ver(j.alvo)
+                elif j.alvo in self.redondas: self.arredondar(j.alvo)
+            elif j.type == self.forma:          # o navegador tirou o corte ao mudar de tamanho: põe de novo
+                f = C.cast(C.byref(ev), C.POINTER(EventoForma)).contents
+                if not f.parte and not f.cortada and self.redondas.get(f.window): self.redondas[f.window] = 0; self.arredondar(f.window)
+            elif j.type == SUMIU: self.popups.pop(j.alvo, None); self.abertas.discard(j.alvo); self.minhas.pop(j.alvo, None); self.redondas.pop(j.alvo, None)
+    def lista(self):
+        for w in self.ler(self.raiz, "_NET_CLIENT_LIST") or []:
+            m = self.ler(w, "_MOTIF_WM_HINTS"); sem = bool(m and len(m) > 2 and m[0] & 2 and not m[2]); q = self.motivo(w) if sem else ""; s = self.ler(w, "_GTK_FRAME_EXTENTS")
+            print(f"  {(self.ler(w, 'WM_CLASS') or b'?').split(b'\0')[-2 if b'\0' in (self.ler(w, 'WM_CLASS') or b'') else 0].decode('utf-8', 'replace')}: " + (f"sem moldura ({q or 'devia ter'})" if sem else "moldura do Kairo") + (", com sombra própria" if s and any(s) else ""))
+if __name__ == "__main__":
+    try: Molduras().lista() if "--lista" in sys.argv else trocar(sys.argv[2], navegador, True) if sys.argv[1:2] == ["--navegador"] else (programas(), Molduras().rodar())
+    except KeyboardInterrupt: pass

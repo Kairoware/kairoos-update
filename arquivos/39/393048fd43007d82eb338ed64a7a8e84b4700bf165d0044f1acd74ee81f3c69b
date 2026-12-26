@@ -1,0 +1,4 @@
+# Programas padrão para quem pergunta ao exo-open (xfce4-settings)
+FileManager=kairo-arquivos
+WebBrowser=kairo-internet
+TerminalEmulator=kairo-terminal

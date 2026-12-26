@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=Comandos, com abas e PowerShell
+Comment[en]=Commands, with tabs and PowerShell
+Comment[es]=Comandos, con pestañas y PowerShell
+Exec=kairo-terminal
+Icon=/usr/local/share/kairo/icones/terminal.png
+Categories=System;TerminalEmulator;
+Keywords=terminal;comando;powershell;shell;prompt;cmd;console;ssh;
+StartupWMClass=kairo-terminal
+Actions=PowerShell;
+
+[Desktop Action PowerShell]
+Name=PowerShell
+Exec=kairo-terminal --perfil=powershell

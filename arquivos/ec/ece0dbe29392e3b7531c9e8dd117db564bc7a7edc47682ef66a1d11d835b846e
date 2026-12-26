@@ -1,3 +1,0 @@
-# Kairo OS: programas do canal mais recente. O canal comum só recebe versões novas a cada três meses
-FreeBSD-ports: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest" }
-FreeBSD-ports-kmods: { url: "pkg+https://pkg.FreeBSD.org/${ABI}/kmods_latest" }
