@@ -1,0 +1,95 @@
+{
+ "arquivos": {
+  "nome": "Arquivos",
+  "versao": "1.0",
+  "desc": "Suas pastas, discos e a Lixeira",
+  "icone": "/usr/local/share/kairo/icones/arquivos.png",
+  "abrir": "kairo-arquivos",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_arquivos.py",
+   "usr/local/share/kairo/kairo_arquivos_mais.py",
+   "usr/local/bin/kairo-arquivos",
+   "usr/local/share/applications/kairo-arquivos.desktop",
+   "usr/local/share/kairo/icones/arquivos.png"
+  ]
+ },
+ "calculadora": {
+  "nome": "Calculadora",
+  "versao": "1.0",
+  "desc": "Contas, funções científicas, programador e medidas",
+  "icone": "/usr/local/share/kairo/icones/calculadora.png",
+  "abrir": "kairo-calculadora",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_calculadora.py",
+   "usr/local/bin/kairo-calculadora",
+   "usr/local/share/applications/kairo-calculadora.desktop",
+   "usr/local/share/kairo/icones/calculadora.png"
+  ]
+ },
+ "terminal": {
+  "nome": "Terminal",
+  "versao": "1.0",
+  "desc": "Comandos, com abas e PowerShell",
+  "icone": "/usr/local/share/kairo/icones/terminal.png",
+  "abrir": "kairo-terminal",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_terminal.py",
+   "usr/local/bin/kairo-terminal",
+   "usr/local/share/applications/kairo-terminal.desktop",
+   "usr/local/share/kairo/icones/terminal.png"
+  ]
+ },
+ "tarefas": {
+  "nome": "Gerenciador de Tarefas",
+  "versao": "1.0",
+  "desc": "Veja o que está aberto e quanto cada programa usa",
+  "icone": "/usr/local/share/kairo/icones/tarefas.png",
+  "abrir": "kairo-tarefas",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_tarefas.py",
+   "usr/local/bin/kairo-tarefas",
+   "usr/local/share/applications/kairo-tarefas.desktop",
+   "usr/local/share/kairo/icones/tarefas.png"
+  ]
+ },
+ "jogos": {
+  "nome": "Kairo Game Library",
+  "versao": "1.0",
+  "desc": "Faz os jogos de Linux rodarem no Kairo OS",
+  "icone": "/usr/local/share/kairo/icones/jogos.png",
+  "abrir": "kairo-jogos",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_biblioteca.py",
+   "usr/local/share/kairo/kairo_jogo.py",
+   "usr/local/bin/kairo-jogos",
+   "usr/local/share/applications/kairo-jogos.desktop",
+   "usr/local/share/kairo/icones/jogos.png"
+  ]
+ },
+ "optimize": {
+  "nome": "Kairo Optimize",
+  "versao": "1.0",
+  "desc": "Libera espaço e deixa o computador mais rápido",
+  "icone": "/usr/local/share/kairo/icones/optimize.png",
+  "abrir": "kairo-optimize",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_optimize.py",
+   "usr/local/bin/kairo-optimize",
+   "usr/local/share/applications/kairo-optimize.desktop",
+   "usr/local/share/kairo/icones/optimize.png"
+  ]
+ },
+ "compativel": {
+  "nome": "Assistente de Compatibilidade",
+  "versao": "1.0",
+  "desc": "Abre jogos e programas do Windows e do Linux",
+  "icone": "/usr/local/share/kairo/icones/compativel.png",
+  "abrir": "kairo-compativel",
+  "arquivos": [
+   "usr/local/share/kairo/kairo_compativel.py",
+   "usr/local/bin/kairo-compativel",
+   "usr/local/share/applications/kairo-compativel.desktop",
+   "usr/local/share/kairo/icones/compativel.png"
+  ]
+ }
+}

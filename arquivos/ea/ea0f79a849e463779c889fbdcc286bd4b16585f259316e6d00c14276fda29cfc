@@ -1,0 +1,125 @@
+"""Aplicativos da Kairoware: cada um se atualiza sozinho pela App Store, sem esperar uma versão nova do Kairo OS.
+O repositório (servidor-apps) guarda um manifesto assinado e cada arquivo com o nome do próprio SHA-256, como o das atualizações do sistema, e a chave é a mesma.
+Um aplicativo só escreve nos lugares dele: nunca em libexec, sudoers ou configurações do sistema. Quem publica é ferramentas/publicar-apps.py.
+Uso: ver (qualquer conta) | instalar ID | tirar ID | tudo | sozinho (só os que estão fechados)"""
+import fcntl, hashlib, json, os, re, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))          # com -I o Python não olha a própria pasta
+import kairo_atualizar as k
+from kairo_atualizar import Falha, andar, cam, numero, resumo
+
+DE_FABRICA = k.AQUI + "aplicativos.json"; ESTADO = k.DADOS + "/nossos.json"; ID = re.compile(r"[a-z][a-z0-9-]{1,30}"); VERSAO = re.compile(r"\d{1,4}(\.\d{1,4}){1,3}")
+LUGAR = re.compile(r"usr/local/(share/kairo/(kairo_\w+\.py|icones/[\w-]+\.png)|bin/[a-z][\w.-]*|share/applications/[\w.-]+\.desktop)")
+def ler_json(p):
+    try: d = json.loads(k.ler(p)); return d if isinstance(d, dict) else {}
+    except (OSError, ValueError): return {}
+def instalados():
+    """{id: ficha} do que está neste computador, com a versão certa: a da App Store só vale se os arquivos dela ainda são os que estão no disco."""
+    fab, est = ler_json(DE_FABRICA), ler_json(ESTADO); r = {i: {**a, "fabrica": True} for i, a in fab.items()}
+    for i, a in est.items():
+        inteiro = all(resumo(p) == s for p, s in a["arquivos"].items())
+        if inteiro and (i not in r or numero(a["versao"]) > numero(r[i]["versao"])): r[i] = {**a, "fabrica": i in fab}
+        elif not inteiro and i not in r: r[i] = {**a, "versao": "0.0", "fabrica": False}          # estragado: a App Store oferece de novo
+    return r
+def catalogo():
+    """(servidor, {id: ficha}) do repositório. Levanta Falha sem internet; ({}) enquanto o repositório não existe."""
+    erro = None
+    for serv in k.ler(k.AQUI + "servidor-apps").decode().split():
+        try: m = k.assinado(k.pegar(serv + "/manifesto", 8 << 20), cam(k.AQUI + "atualizacao.pub")); break
+        except OSError as e:
+            if getattr(e, "code", 0) == 404: return serv, {}
+            erro = e
+    else: raise Falha(f"sem acesso ao repositório de aplicativos. ({erro})")
+    if m.get("tipo") != "aplicativos" or m.get("formato") != "aplicativos-1": raise Falha("o repositório de aplicativos pede um Kairo OS mais novo.")
+    fab = ler_json(DE_FABRICA); sistema = ler_json(k.AQUI + "originais")
+    for i, a in m["aplicativos"].items():
+        if not ID.fullmatch(i) or not VERSAO.fullmatch(a["versao"]) or not VERSAO.fullmatch(a["pede"]) or not a["arquivos"] or not all(isinstance(a[c], str) for c in ("nome", "desc", "icone", "abrir")) or not re.fullmatch(r"[a-z][\w.-]*", a["abrir"]): raise Falha(f"o repositório traz um aplicativo inválido: {i}")
+        dele = set(fab.get(i, {}).get("arquivos", ()))
+        for p, (s, modo, tam) in a["arquivos"].items():
+            certo = LUGAR.fullmatch(p) or re.fullmatch(rf"usr/local/share/kairo-apps/{i}/[\w./ -]+", p) and ".." not in p
+            if not certo or os.path.normpath(p) != p or not re.fullmatch(r"[0-9a-f]{64}", s) or modo not in (0o644, 0o755) or not 0 <= tam < 200 << 20: raise Falha(f"o repositório traz um arquivo inválido: {p}")
+            if p not in dele and (p in sistema or any(p in b["arquivos"] for j, b in fab.items() if j != i)): raise Falha(f"o aplicativo {i} tenta trocar uma parte do sistema: {p}")          # nem assinado: é engano de quem publicou
+    return serv, m["aplicativos"]
+def cabe(a): return numero(a["pede"]) <= numero(k.ler(k.VERSAO).decode().strip())
+def fila(cat, inst, quer):
+    """O que atualizar, na ordem: antes de cada um, os outros aplicativos da Kairoware cujas partes ele usa."""
+    r = []
+    for i in quer: r += [j for j in cat[i].get("junto", []) if j in inst and j in cat and j not in r and cabe(cat[j]) and numero(cat[j]["versao"]) > numero(inst[j]["versao"])]; i in r or r.append(i)
+    return r
+def novos(cat, inst): return [i for i, a in cat.items() if i in inst and numero(a["versao"]) > numero(inst[i]["versao"]) and cabe(a)]
+def ver():
+    inst = instalados()
+    try: _, cat = catalogo(); erro = ""
+    except Falha as e: cat, erro = {}, str(e)
+    r = []
+    for i in dict.fromkeys([*inst, *cat]):
+        a, b = cat.get(i), inst.get(i); x = a or b
+        r.append({"id": i, "nome": x["nome"], "desc": x["desc"], "icone": x["icone"], "abrir": x["abrir"], "tem": b["versao"] if b else "", "nova": a["versao"] if a and (not b or numero(a["versao"]) > numero(b["versao"])) else "", "pede": "" if not a or cabe(a) else a["pede"],
+                  "novidades": [str(n) for n in a.get("novidades", [])][:8] if a else [], "tamanho": sum(t for p, (s, _, t) in a["arquivos"].items() if resumo(p) != s) if a else 0, "fabrica": bool(b and b["fabrica"])})
+    print(json.dumps({"apps": r, "erro": erro}, ensure_ascii=False))
+def gravar(est):
+    d = cam(ESTADO)
+    with open(d + ".novo", "w", encoding="utf-8") as f: json.dump(est, f, ensure_ascii=False); f.flush(); os.fsync(f.fileno())
+    os.chmod(d + ".novo", 0o644); os.replace(d + ".novo", d)
+def por_um(serv, i, a, de, ate):
+    """Baixa, confere e só então troca. Se a gravação falhar no meio, o aplicativo volta a ser como era."""
+    arqs = a["arquivos"]; falta = {p: v for p, v in arqs.items() if resumo(p) != v[0]}; pasta = cam(f"{k.DADOS}/nossos-baixado"); shutil.rmtree(pasta, ignore_errors=True); os.makedirs(pasta, 0o700)
+    if shutil.disk_usage(pasta).free < 3*sum(v[2] for v in falta.values()) + (20 << 20): raise Falha("não há espaço livre no disco.")
+    def baixar(p):
+        s, _, tam = falta[p]
+        for x in range(3):
+            try: b = k.pegar(f"{serv}/arquivos/{s[:2]}/{s}", tam); break
+            except OSError:
+                if x == 2: raise Falha("a internet caiu durante o download. Nada foi mudado.") from None
+        if hashlib.sha256(b).hexdigest() != s: raise Falha("um arquivo chegou com defeito. Nada foi mudado. Tente de novo em alguns minutos.")
+        with open(os.path.join(pasta, s), "wb") as f: f.write(b)
+        k.conferir(p, os.path.join(pasta, s)); return p
+    with ThreadPoolExecutor(8) as ex:
+        for n, _ in enumerate(ex.map(baixar, falta), 1): andar(de + (ate - de)*8*n//(10*len(falta)), f"Baixando {a['nome']} {a['versao']}")
+    def novo(p):
+        with open(os.path.join(pasta, falta[p][0]), "rb") as f: return f.read()
+    velhos = [(p, k.ler(p), os.stat(cam(p)).st_mode & 0o777) for p in falta if os.path.isfile(cam(p))]; est = ler_json(ESTADO); antes = est.get(i, {}).get("arquivos", {})
+    try: k.por([(p, lambda p=p: novo(p), falta[p][1]) for p in falta])
+    except OSError as e:
+        [k.tirar(p + ".kairo-novo") for p in falta]; k.por([(p, lambda d=d: d, m) for p, d, m in velhos]); [k.tirar(p) for p in falta if p not in {v[0] for v in velhos}]
+        raise Falha(f"não foi possível gravar ({e}). O aplicativo ficou como estava.") from None
+    fab = ler_json(DE_FABRICA)
+    for p, s in antes.items():          # arquivos que a versão nova não usa mais
+        if p not in arqs and p not in fab.get(i, {}).get("arquivos", ()) and resumo(p) == s: k.tirar(p)
+    est[i] = {**{c: a[c] for c in ("nome", "desc", "icone", "abrir", "versao")}, "arquivos": {p: v[0] for p, v in arqs.items()}}; os.sync(); gravar(est); shutil.rmtree(pasta, ignore_errors=True); andar(ate, f"{a['nome']} {a['versao']}")
+def aberto(a):
+    """Se algum programa dele está rodando agora."""
+    py = [os.path.basename(p) for p in a["arquivos"] if p.endswith(".py")]; return bool(py) and subprocess.run(["pgrep", "-qf", "|".join(map(re.escape, py))]).returncode == 0
+def instalar(i):
+    serv, cat = catalogo()
+    if i not in cat: raise Falha("este aplicativo não está no repositório.")
+    if not cabe(cat[i]): raise Falha(f"{cat[i]['nome']} {cat[i]['versao']} precisa do Kairo OS {cat[i]['pede']}. Atualize o Kairo OS primeiro.")
+    inst = instalados()
+    if i in inst and numero(inst[i]["versao"]) >= numero(cat[i]["versao"]): print("Este aplicativo já está na versão mais nova."); return
+    f = fila(cat, inst, [i]); [por_um(serv, j, cat[j], 5 + 93*x//len(f), 5 + 93*(x + 1)//len(f)) for x, j in enumerate(f)]; andar(100, "Pronto")
+    if i in inst and aberto(cat[i]): print(f"AVISO: feche e abra {cat[i]['nome']} para usar a versão nova.")
+def tudo(so_fechados=False):
+    serv, cat = catalogo(); inst = instalados(); n = fila(cat, inst, novos(cat, inst)); n = [] if so_fechados and any(aberto(cat[i]) for i in n) else n
+    for x, i in enumerate(n): por_um(serv, i, cat[i], 5 + 90*x//len(n), 5 + 90*(x + 1)//len(n))
+    print(f"Aplicativos da Kairoware atualizados: {len(n)}" if n else "Os aplicativos da Kairoware já estão atualizados.")
+def tirar(i):
+    est = ler_json(ESTADO)
+    if i in ler_json(DE_FABRICA): raise Falha("este aplicativo faz parte do Kairo OS.")
+    if i not in est: raise Falha("este aplicativo não está instalado.")
+    andar(30, f"Removendo {est[i]['nome']}")
+    for p in est[i]["arquivos"]: k.tirar(p)
+    shutil.rmtree(cam(f"usr/local/share/kairo-apps/{i}"), ignore_errors=True); del est[i]; gravar(est); andar(100, "Pronto")
+def main(acao, i=""):
+    try:
+        if acao == "ver": ver(); return 0
+        if os.getuid(): raise Falha("precisa de administrador.")
+        if acao in ("instalar", "tirar") and not ID.fullmatch(i): raise Falha("aplicativo inválido.")
+        os.makedirs(cam(k.DADOS), exist_ok=True)
+        with open(cam(k.DADOS + "/trava"), "w") as t:          # a mesma do sistema: os dois nunca trocam arquivos juntos
+            try: fcntl.flock(t, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError: raise Falha("outra atualização está em andamento.") from None
+            {"instalar": lambda: instalar(i), "tirar": lambda: tirar(i), "tudo": tudo, "sozinho": lambda: tudo(True)}[acao]()
+        return 0
+    except Falha as e: print(f"ERRO: {e}"); return 1
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e: print(f"ERRO: não foi possível concluir ({type(e).__name__}: {e})."); return 1
+if __name__ == "__main__": sys.exit(main(*sys.argv[1:3]))

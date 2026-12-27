@@ -1,0 +1,26 @@
+#!/bin/sh
+# Ajustes do carregador para o Kairo ligar mais depressa. Roda como administrador, uma vez por versão (rc.d/kairo_drivers) e depois de cada atualização.
+#   USB: o núcleo não espera todos os aparelhos USB se apresentarem antes de abrir o disco. Só quando o sistema está num disco interno.
+#   Medição: o núcleo anota quanto cada etapa demorou (sysctl kern.boottrace.log). Custa quase nada e mostra o que ainda atrasa.
+PATH=/sbin:/bin:/usr/sbin:/usr/bin; export PATH
+C=${KAIRO_LOADER:-/boot/loader.conf}; F=${KAIRO_FSTAB:-/etc/fstab}
+[ -w "$C" ] || exit 0
+# O disco de verdade por trás de um nome como /dev/gpt/kairo1a2b
+disco() { case "$1" in /dev/gpt/*|/dev/gptid/*|/dev/ufs/*|/dev/msdosfs/*|/dev/label/*|/dev/diskid/*) glabel status -s | awk -v l="${1#/dev/}" '$1 == l {print $3; exit}' ;; /dev/*) echo "${1#/dev/}" ;; esac; }
+interno=sim; n=0
+for d in $(awk '$1 ~ /^\/dev\// {print $1}' "$F"); do
+	case "$(disco "$d")" in ada[0-9]*|nda[0-9]*|nvd[0-9]*|vtbd[0-9]*|mmcsd[0-9]*) n=$((n + 1)) ;; *) interno= ;; esac
+done
+[ $n -gt 0 ] || interno=
+# Numa máquina virtual a espera é curta, e rc.d/kairo_drivers precisa do mouse USB já apresentado para escolher como usá-lo
+[ "$(sysctl -n kern.vm_guest 2>/dev/null)" = none ] || interno=
+NOSSAS='^(hw\.usb\.no_boot_wait|kern\.boottrace\.enabled|vfs\.mountroot\.timeout)='
+{	grep -vE "$NOSSAS" "$C"
+	echo 'kern.boottrace.enabled="1"'
+	echo 'vfs.mountroot.timeout="30"'	# se o disco demorar a aparecer, espera por ele em vez de desistir
+	[ -z "$interno" ] || echo 'hw.usb.no_boot_wait="1"'
+} > "$C.kairo"
+# Troca só se mudou e se nada do que havia se perdeu: sem este arquivo o computador não liga
+if cmp -s "$C.kairo" "$C" || [ "$(grep -vcE "$NOSSAS" "$C.kairo")" != "$(grep -vcE "$NOSSAS" "$C")" ]; then rm -f "$C.kairo"; exit 0; fi
+chmod 644 "$C.kairo"; fsync "$C.kairo" 2>/dev/null; mv -f "$C.kairo" "$C"; fsync "$C" "${C%/*}" 2>/dev/null
+exit 0

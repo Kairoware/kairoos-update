@@ -1,0 +1,185 @@
+-- Tela de boot do Kairo OS. O carregador inclui este arquivo antes do menu em texto.
+-- Instalado: mostra a logo com uma barra de progresso e segue direto; uma tecla no primeiro segundo abre o menu.
+-- No pendrive: abre o menu "Testar" ou "Instalar". A escolha chega ao sistema em kairo.modo.
+-- O núcleo e depois kairo-abertura continuam a mesma imagem.
+local core = require("core")
+local hook = require("hook")
+
+-- ATENÇÃO: o Lua do carregador é reduzido. Não existem math, table nem os; use // para dividir inteiros.
+-- ATENÇÃO: o carregador e o núcleo só aceitam PNG com canal de transparência (RGBA). Sem ele, recusam a imagem calados.
+local LARG, ALT = 600, 400
+
+-- Computador real: usa a resolução do próprio monitor. O limite de 1280x800 é só o começo das máquinas virtuais;
+-- se a pessoa escolheu outra nas Configurações, a escolha dela vale.
+pcall(function()
+	local produto = loader.getenv("smbios.system.product") or ""
+	local virtual = produto:find("VirtualBox") or produto:find("VMware") or produto:find("Virtual Machine") or produto:find("QEMU")
+		or produto:find("Standard PC") or produto:find("KVM") or produto:find("Parallels")
+	if not virtual and core.isUEFIBoot() and loader.getenv("efi_max_resolution") == "1280x800" then
+		loader.unsetenv("efi_max_resolution")
+		loader.perform("efi-autoresizecons")
+	end
+end)
+
+local function numero(nome)
+	return tonumber(loader.getenv(nome) or "")
+end
+
+-- Desenha no tamanho original e no centro, onde o núcleo também desenha. A posição é dada em letras.
+local function logo(arquivo)
+	local put = (gfx and gfx.term_putimage) or loader.term_putimage
+	local cols, lins = numero("COLUMNS"), numero("LINES")
+	local w, h = numero("screen.width"), numero("screen.height")
+	if not put or not cols or not lins or not w or not h then
+		error("medidas da tela desconhecidas")
+	end
+	local lw, lh = w // cols, h // lins	-- tamanho de uma letra, em pontos
+	local x = ((w - LARG) // 2 + lw // 2) // lw
+	local y = ((h - ALT) // 2 - (h - lins * lh) // 2 + lh // 2) // lh
+	if not put(arquivo, x, y, 0, 0, 0) then
+		error("imagem recusada: " .. arquivo)
+	end
+end
+
+local function limpar()
+	-- texto preto sobre preto: as mensagens do carregador não cobrem a logo
+	loader.printc("\027[30;40m\027[2J\027[1;1H")
+end
+
+-- Volta ao texto normal, para o menu avançado e para as mensagens
+local function texto()
+	loader.printc("\027[m\027[2J\027[H")
+end
+
+-- Em muitos notebooks o firmware avisa que há uma tecla sem ninguém ter tocado no teclado. Só vale a que chega de verdade.
+local function apertou()
+	if not io.ischar() then return nil end
+	local t = io.getchar()
+	if not t or t <= 0 then return nil end
+	return t
+end
+
+-- Joga fora o que sobrou do teclado antes de começar. Tem fim, porque o aviso falso pode nunca parar
+local function esvaziar()
+	for _ = 1, 32 do
+		if not io.ischar() then return end
+		io.getchar()
+	end
+end
+
+-- A tecla já traduzida. As setas chegam em três partes: Esc, [ e uma letra
+local function tecla(t)
+	if t == 27 then
+		loader.delay(20000)
+		if not apertou() then return "esc" end
+		t = apertou() or 0
+		if t == 65 or t == 68 then return "cima" end
+		if t == 66 or t == 67 then return "baixo" end
+		return ""
+	end
+	if t == 13 or t == 10 or t == 32 then return "enter" end
+	if t == 9 then return "baixo" end
+	if t >= 49 and t <= 57 then return t - 48 end
+	return ""
+end
+
+-- Mostra o menu em imagens e devolve o número escolhido. segundos = nil espera para sempre
+local function menu(nome, total, segundos)
+	local sel, resta = 1, segundos and segundos * 20
+	limpar()
+	logo("/boot/images/menu-" .. nome .. "-1.png")
+	while true do
+		loader.printc("\027[1;1H")
+		local bruta = apertou()
+		local t, antes = bruta and tecla(bruta) or "", sel
+		if t ~= "" then
+			resta = nil	-- a pessoa está aqui: não escolhe por ela
+			if t == "enter" then return sel end
+			if t == "cima" then sel = sel > 1 and sel - 1 or total end
+			if t == "baixo" then sel = sel < total and sel + 1 or 1 end
+			if tonumber(t) and t >= 1 and t <= total then sel = t end
+			if sel ~= antes then logo("/boot/images/menu-" .. nome .. "-" .. sel .. ".png") end
+		else
+			loader.delay(50000)
+			if resta then
+				resta = resta - 1
+				if resta <= 0 then return sel end
+			end
+		end
+	end
+end
+
+-- Segue para o núcleo com a logo na tela
+local function seguir()
+	-- Carregar o núcleo escreve algumas linhas; redesenha por cima delas
+	hook.register("modules.loaded", function()
+		pcall(logo, "/boot/images/kairo.png")
+	end)
+	loader.setenv("autoboot_delay", "-1")
+	loader.setenv("beastie_disable", "YES")
+end
+
+local function do_disco()
+	local n = menu("disco", 4, 20)	-- sem escolha, segue sozinho
+	if n == 4 then
+		texto()
+		loader.setenv("autoboot_delay", "NO")	-- o menu em texto espera a escolha
+		return
+	end
+	if n == 3 then
+		texto()
+		core.setVerbose(true)
+		loader.unsetenv("boot_mute")
+		loader.setenv("autoboot_delay", "-1")
+		loader.setenv("beastie_disable", "YES")
+		return
+	end
+	if n == 2 then core.setSafeMode(true) end
+	limpar()
+	logo("/boot/images/kairo-8.png")
+	seguir()
+end
+
+local function andar()
+	-- O pendrive traz a pasta /kairo com o sistema a instalar
+	if lfs.attributes("/kairo/sistema.uzip", "mode") == "file" then
+		local n = menu("midia", 2, 60)
+		loader.setenv("kairo.modo", n == 1 and "testar" or "instalar")
+		limpar()
+		logo("/boot/images/kairo-8.png")
+		seguir()
+		return
+	end
+	limpar()
+	logo("/boot/images/kairo-1.png")
+	esvaziar()
+	loader.printc("\027[1;1H")
+	local quadro = 1	-- são 8 quadros da barra; mostra 4, porque desenhar também leva tempo
+	for passo = 1, 20 do	-- 20 pausas de 0,05 s; o relógio do carregador só conta segundos inteiros
+		if apertou() then
+			esvaziar()
+			do_disco()
+			return
+		end
+		local alvo = 1 + (passo // 6) * 3
+		if alvo > 8 then
+			alvo = 8
+		end
+		if alvo > quadro then
+			quadro = alvo
+			logo("/boot/images/kairo-" .. quadro .. ".png")
+			loader.printc("\027[1;1H")
+		end
+		loader.delay(50000)
+	end
+	seguir()
+end
+
+if core.isFramebufferConsole() then
+	local ok, erro = pcall(andar)
+	if not ok then
+		-- Nunca impedir o sistema de ligar por causa da logo, mas deixar o motivo visível
+		loader.printc("\027[m\027[2J\027[HTela de boot: " .. tostring(erro) .. "\n")
+		loader.delay(3000000)
+	end
+end

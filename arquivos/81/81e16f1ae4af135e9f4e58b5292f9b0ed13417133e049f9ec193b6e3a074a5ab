@@ -1,0 +1,26 @@
+#!/bin/sh
+# Roda como administrador depois que os arquivos do Kairo mudam (atualização ou "Enviar para o Kairo Dev"). Pode rodar várias vezes.
+# Só coisas rápidas: a pessoa está olhando a barra. O que precisa baixar vai em kairo_programas.py, função completar
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+/usr/local/libexec/kairo-identidade
+service kairo_drivers video
+service cron onestatus >/dev/null 2>&1 || service cron start >/dev/null 2>&1
+echo "@96 Terminando"
+# A tela de entrada já abre na resolução escolhida
+/usr/local/libexec/kairo-tela-inicial guardar
+# O lightdm só lê a configuração quando começa
+c=/usr/local/etc/lightdm/lightdm.conf.d/50-kairo.conf; p=$(cat /var/run/lightdm.pid 2>/dev/null)
+if [ -n "$p" ] && [ -n "$(find $c -newer /var/run/lightdm.pid 2>/dev/null)" ]; then echo "AVISO: a tela de entrada nova aparece depois de reiniciar o computador."; fi
+[ ! -d /usr/local/steam-utils ] || /usr/local/libexec/kairo-loja-motor lancador || echo "AVISO: o lançador da Steam não foi atualizado."
+# A Steam passou a rodar na conta da pessoa
+/usr/local/libexec/kairo-steam-trazer
+/usr/local/libexec/kairo-otimizar ajustar >/dev/null 2>&1
+/usr/local/libexec/kairo-inicio-rapido
+/usr/local/libexec/kairo-linux-video
+# Programas Linux mais rápidos em quem já tem a camada
+[ ! -d /compat/linux/var/db/kairo ] || /usr/local/libexec/kairo-linux-afinar >/dev/null 2>&1
+# Os downloads grandes ficam para depois, em segundo plano: a atualização não espera por eles
+pkg info -e chromium || echo "AVISO: o Kairo Internet, o navegador do sistema, está sendo baixado em segundo plano. Você já pode usar o computador; espere alguns minutos antes de reiniciar."
+pkg info -e powershell || echo "AVISO: o PowerShell, que agora faz parte do sistema, está sendo baixado em segundo plano."
+/usr/local/libexec/kairo-completar
+exit 0

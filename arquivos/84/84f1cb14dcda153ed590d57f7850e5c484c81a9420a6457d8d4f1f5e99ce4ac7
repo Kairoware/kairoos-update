@@ -1,0 +1,9 @@
+#!/bin/sh
+# Aplicativos da Kairoware (kairo_nossos.py). ver: qualquer conta; o resto: administrador
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin; export PATH
+case "$1" in
+ver) ;;
+instalar|tirar|tudo|sozinho) [ ! -e /etc/kairo-teste ] || { echo "ERRO: isto só funciona com o Kairo OS instalado."; exit 1; } ;;
+*) echo "ERRO: ação desconhecida."; exit 1 ;;
+esac
+exec kairo-python -I -B /usr/local/share/kairo/kairo_nossos.py "$1" "$2"

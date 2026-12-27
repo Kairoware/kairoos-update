@@ -1,0 +1,173 @@
+"""Atualização das partes próprias do Kairo OS (o núcleo e os programas são atualizados pelo pkg).
+O servidor só guarda arquivos: um manifesto assinado e cada arquivo com o nome do próprio resumo SHA-256. Baixa só o que mudou.
+A assinatura é conferida com a chave que veio na instalação: quem invadir o servidor não consegue publicar uma atualização falsa."""
+import base64, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+RAIZ = "/"; AQUI = "usr/local/share/kairo/"; DADOS = "var/db/kairo"
+PASTAS = ("usr/local/", "etc/", "boot/lua/", "boot/images/"); VERSAO = AQUI + "versao"
+class Falha(Exception): pass
+def cam(p): return os.path.join(RAIZ, p)
+def ler(p):
+    with open(cam(p), "rb") as f: return f.read()
+def resumo(p):
+    try: return hashlib.sha256(ler(p)).hexdigest()
+    except (FileNotFoundError, NotADirectoryError): return None
+def numero(v): return tuple(int(x) for x in v.split("."))
+def ajuste(p): return p.startswith(("etc/", "usr/local/etc/")) and not p.startswith(("usr/local/etc/rc.d/", "usr/local/etc/sudoers.d/"))          # o usuário pode ter mudado
+def andar(n, t): print(f"@{n} {t}", flush=True)
+def pegar(url, limite):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "KairoOS"}), timeout=30) as r: d = r.read(limite + 1)
+    if len(d) > limite: raise Falha("o servidor mandou um arquivo maior que o combinado.")
+    return d
+
+def assinado(bruto, chave):
+    """Confere a assinatura e só depois lê o conteúdo."""
+    ass, _, dados = bruto.partition(b"\n")
+    with tempfile.TemporaryDirectory() as t:
+        a, d = os.path.join(t, "a"), os.path.join(t, "d")
+        try:
+            with open(a, "wb") as f: f.write(base64.b64decode(ass, validate=True))
+        except ValueError: raise Falha("a atualização não tem uma assinatura válida.") from None
+        with open(d, "wb") as f: f.write(dados)
+        if subprocess.run(["openssl", "dgst", "-sha256", "-verify", chave, "-signature", a, d], capture_output=True).returncode: raise Falha("a assinatura da atualização não confere. Nada foi mudado.")
+    return json.loads(dados)
+def abrir_manifesto(bruto, chave):
+    m = assinado(bruto, chave)
+    if m.get("formato") != 1: raise Falha("esta atualização pede um Kairo OS mais novo. Baixe a ISO atual.")
+    if not re.fullmatch(r"\d+(\.\d+){1,3}", m["versao"]) or VERSAO not in m["arquivos"]: raise Falha("a atualização veio incompleta.")
+    for p, (s, modo, tam) in m["arquivos"].items():
+        if not p.startswith(PASTAS) or os.path.normpath(p) != p or "\0" in p or not re.fullmatch(r"[0-9a-f]{64}", s) or modo not in (0o644, 0o755, 0o440) or not 0 <= tam < 200 << 20: raise Falha(f"a atualização traz um arquivo inválido: {p}")
+    return m
+def buscar():
+    """(servidor, manifesto) ou None, se este Kairo ainda não tem servidor."""
+    if not os.path.exists(cam(AQUI + "atualizacao.pub")): return None
+    erro = None
+    for s in ler(AQUI + "servidor").decode().split():
+        try: return s, abrir_manifesto(pegar(s + "/manifesto", 8 << 20), cam(AQUI + "atualizacao.pub"))
+        except OSError as e: erro = e
+    raise Falha(f"sem acesso ao servidor de atualizações. ({erro})")
+def da_loja(m):
+    """Arquivos de um aplicativo da Kairoware que a App Store já pôs numa versão mais nova que a desta atualização: ficam como estão (kairo_nossos.py)."""
+    try: est = json.loads(ler(DADOS + "/nossos.json"))
+    except (OSError, ValueError): return set()
+    vem = m.get("aplicativos", {}); return {p for i, a in est.items() if numero(a["versao"]) > numero(vem.get(i, "0")) and all(resumo(p) == s for p, s in a["arquivos"].items()) for p in a["arquivos"]}
+def plano(m):
+    """O que baixar e trocar, o que apagar e os ajustes do usuário que ficam como estão."""
+    try: orig = json.loads(ler(AQUI + "originais"))
+    except (OSError, ValueError): orig = {}
+    trocar, ficam = [], []; loja = da_loja(m)
+    for p, (s, modo, tam) in m["arquivos"].items():
+        if p in loja: continue
+        h = resumo(p)
+        if h == s and os.stat(cam(p)).st_mode & 0o777 == modo: continue
+        if h and h != s and ajuste(p) and h != orig.get(p): ficam.append(p); continue
+        trocar.append(p)
+    apagar = [p for p, s in orig.items() if p not in m["arquivos"] and p not in loja and p.startswith(PASTAS) and os.path.normpath(p) == p and resumo(p) == s]
+    return sorted(trocar, key=lambda p: (p == VERSAO, p)), apagar, ficam
+def novidade():
+    b = buscar(); atual = ler(VERSAO).decode().strip()
+    return (*b, atual) if b and numero(b[1]["versao"]) > numero(atual) else None
+def ver():
+    n = novidade()
+    if not n: print("{}"); return
+    _, m, atual = n; tr, _, _ = plano(m)
+    print(json.dumps({"versao": m["versao"], "atual": atual, "novidades": m.get("novidades", []), "tamanho": sum({m["arquivos"][p][0]: m["arquivos"][p][2] for p in tr}.values())}, ensure_ascii=False))
+
+def conferir(p, arq):
+    """Um arquivo com erro de escrita não pode chegar ao sistema."""
+    with open(arq, "rb") as f: d = f.read()
+    if p.startswith("usr/local/etc/sudoers.d/"): ok = subprocess.run(["visudo", "-cf", arq], capture_output=True).returncode == 0
+    elif d.startswith(b"#!/bin/sh"): ok = subprocess.run(["/bin/sh", "-n", arq], capture_output=True).returncode == 0
+    elif p.endswith(".py"):
+        try: compile(d, p, "exec"); ok = True
+        except (SyntaxError, ValueError): ok = False
+    else: ok = True
+    if not ok: raise Falha(f"um arquivo da atualização está com defeito: {p}. Nada foi mudado.")
+def por(lista):
+    """Troca (caminho, ler o conteúdo, permissão). Escreve todos ao lado, manda o disco gravar uma vez só e então troca: quem usa o arquivo antigo
+    continua com ele, e uma queda de energia não deixa metade. Esperar o disco a cada arquivo levava minutos num HD."""
+    for p, dados, _ in lista:
+        d = cam(p); os.makedirs(os.path.dirname(d), exist_ok=True)
+        with open(os.open(d + ".kairo-novo", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f: f.write(dados())
+    os.sync()
+    for p, _, modo in lista: d = cam(p); t = d + ".kairo-novo"; os.chown(t, 0, 0); os.chmod(t, modo); os.replace(t, d)
+def tirar(p):
+    try: os.unlink(cam(p))
+    except (FileNotFoundError, NotADirectoryError): pass
+def depois():
+    s = cam("usr/local/libexec/kairo-depois-atualizar")
+    if os.access(s, os.X_OK) and subprocess.run([s]).returncode: print("AVISO: a atualização entrou, mas um ajuste final falhou.")
+def guardar(trocar, apagar, atual):
+    """Cópia do que vai mudar, para o "desfazer". Só vale depois de inteira."""
+    base = cam(DADOS + "/anterior.tar"); novos = [p for p in trocar if not os.path.lexists(cam(p))]
+    with tarfile.open(base + ".novo", "w") as t:
+        for p in [*trocar, *apagar]:
+            if p not in novos: t.add(cam(p), p, recursive=False)
+        i = tarfile.TarInfo("indice"); d = json.dumps({"versao": atual, "novos": novos}).encode(); i.size = len(d); import io; t.addfile(i, io.BytesIO(d))
+    os.replace(base + ".novo", base); os.sync()
+def restaurar():
+    with tarfile.open(cam(DADOS + "/anterior.tar")) as t:
+        ind = json.loads(t.extractfile("indice").read())
+        velhos = sorted((x for x in t if x.isfile() and x.name != "indice"), key=lambda x: x.name == VERSAO)
+        for p in [*ind["novos"], *(i.name for i in velhos)]: tirar(p + ".kairo-novo")          # sobras de uma troca interrompida
+        por([(i.name, lambda i=i: t.extractfile(i).read(), i.mode & 0o777) for i in velhos])
+    for p in ind["novos"]: tirar(p)
+    os.sync(); return ind["versao"]
+def aplicar():
+    andar(2, "Procurando atualização do Kairo OS"); marca = cam(DADOS + "/aplicando")
+    if os.path.exists(marca): restaurar(); os.unlink(marca); print("Uma atualização interrompida foi desfeita. Começando de novo.")
+    n = novidade()
+    if not n: print("O Kairo OS já está atualizado."); return
+    serv, m, atual = n; arqs = m["arquivos"]; trocar, apagar, ficam = plano(m); tam = {arqs[p][0]: arqs[p][2] for p in trocar}; total = sum(tam.values()) or 1
+    if shutil.disk_usage(cam(DADOS)).free < 3 * total + (50 << 20): raise Falha("não há espaço livre no disco para a atualização.")
+    pasta = cam(DADOS + "/baixado"); os.makedirs(pasta, exist_ok=True); feito = 0
+    def baixar(s):
+        d = os.path.join(pasta, s)
+        try:
+            with open(d, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() == s: return s          # de uma tentativa anterior
+        except FileNotFoundError: pass
+        for x in range(3):
+            try: b = pegar(f"{serv}/arquivos/{s[:2]}/{s}", tam[s]); break
+            except OSError:
+                if x == 2: raise Falha("a internet caiu durante o download. Tente de novo: o que já veio não se perde.") from None
+        if hashlib.sha256(b).hexdigest() != s: raise Falha("um arquivo chegou com defeito. Nada foi mudado. Tente de novo em alguns minutos.")
+        with open(d + ".novo", "wb") as f: f.write(b)
+        os.replace(d + ".novo", d); return s
+    with ThreadPoolExecutor(16) as ex:
+        for s in ex.map(baixar, tam): feito += tam[s]; andar(5 + 75*feito//total, f"Baixando o Kairo OS {m['versao']}")
+    andar(82, "Conferindo")
+    for p in trocar: conferir(p, os.path.join(pasta, arqs[p][0]))
+    andar(86, "Instalando"); guardar(trocar, apagar, atual); open(marca, "w").close(); os.sync()
+    def baixado(p):
+        with open(os.path.join(pasta, arqs[p][0]), "rb") as f: return f.read()
+    try:
+        por([(p, lambda p=p: baixado(p), arqs[p][1]) for p in trocar])
+        for p in apagar: os.unlink(cam(p))
+    except OSError as e: restaurar(); os.unlink(marca); raise Falha(f"não foi possível gravar ({e}). A versão anterior foi mantida.") from None
+    os.sync(); os.unlink(marca); shutil.rmtree(pasta); andar(92, "Terminando"); depois()
+    if ficam: print("Mantidos como você deixou: " + ", ".join("/" + p for p in ficam))
+    andar(100, "Pronto"); print(f"AVISO: o Kairo OS foi atualizado para a versão {m['versao']}. Reinicie quando puder para ver tudo.")
+def desfazer():
+    if not os.path.exists(cam(DADOS + "/anterior.tar")): raise Falha("não há uma versão anterior guardada.")
+    marca = cam(DADOS + "/aplicando"); v = restaurar()
+    if os.path.exists(marca): os.unlink(marca)
+    os.unlink(cam(DADOS + "/anterior.tar")); depois(); print(f"O Kairo OS voltou para a versão {v}. Reinicie para ver tudo.")
+def consertar():
+    """Ao ligar: se a energia caiu no meio de uma atualização, volta à versão anterior."""
+    marca = cam(DADOS + "/aplicando")
+    if os.path.exists(marca): restaurar(); os.unlink(marca); print("Uma atualização interrompida foi desfeita.")
+def main(acao):
+    try:
+        if acao == "ver": ver(); return 0
+        if os.getuid(): raise Falha("precisa de administrador.")
+        os.makedirs(cam(DADOS), exist_ok=True)
+        with open(cam(DADOS + "/trava"), "w") as t:
+            try: fcntl.flock(t, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError: raise Falha("outra atualização está em andamento.") from None
+            {"aplicar": aplicar, "desfazer": desfazer, "consertar": consertar}[acao]()
+        return 0
+    except Falha as e: print(f"ERRO: {e}"); return 1
+    except (OSError, ValueError, KeyError, TypeError) as e: print(f"ERRO: a atualização falhou ({type(e).__name__}: {e})."); return 1
+if __name__ == "__main__": sys.exit(main(sys.argv[1]))
