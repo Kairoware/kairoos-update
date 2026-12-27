@@ -1,5 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Kairo OS
-Comment=Tela de entrada do Kairo OS
-Exec=/usr/local/libexec/kairo-login

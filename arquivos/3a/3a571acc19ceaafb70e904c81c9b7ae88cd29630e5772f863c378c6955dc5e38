@@ -1,3 +1,0 @@
-#!/bin/sh
-# Chamado pela tecla Super
-exec pkill -USR1 -u "$(id -u)" -f kairo_shell.py

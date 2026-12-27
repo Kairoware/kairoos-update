@@ -1,3 +1,0 @@
-#!/bin/sh
-# Assistente de Compatibilidade. Com um arquivo, analisa e abre
-exec kairo-python /usr/local/share/kairo/kairo_compativel.py "$@"
